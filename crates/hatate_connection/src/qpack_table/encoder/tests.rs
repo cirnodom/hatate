@@ -161,6 +161,107 @@ fn try_insert_encodes_static_relative_and_literal_names_and_syncs_with_decoder()
 }
 
 #[test]
+fn dynamic_lookups_respect_acknowledgments_at_every_split() {
+    fn check(
+        encoder: &EncoderTable<AllowAllPolicy>,
+        newest_known_name: Option<AbsoluteIndex>,
+        known_exact: [Option<AbsoluteIndex>; 3],
+    ) {
+        let values = [
+            (b"".as_slice(), true, known_exact[0]),
+            (b"NextValue", true, known_exact[1]),
+            (b"NewestValue", true, known_exact[2]),
+            (b"nextValue", false, None),
+        ];
+
+        for (name_bytes, name_matches) in [(b"x-custom".as_slice(), true), (b"X-custom", false)] {
+            for name_split in 0..=name_bytes.len() {
+                let (first, last) = name_bytes.split_at(name_split);
+                let name = first.chain(last);
+                assert_eq!(
+                    encoder.find_any_name(&name),
+                    name_matches.then_some(AbsoluteIndex::new(2)),
+                    "{name_bytes:?} at {name_split}",
+                );
+                assert_eq!(
+                    encoder.find_known_name(&name),
+                    newest_known_name.filter(|_| name_matches),
+                    "{name_bytes:?} at {name_split}",
+                );
+                for (value_bytes, value_matches, known_match) in values {
+                    for value_split in 0..=value_bytes.len() {
+                        let (first, last) = value_bytes.split_at(value_split);
+                        let value = first.chain(last);
+                        assert_eq!(
+                            encoder.has_exact(&name, &value),
+                            name_matches && value_matches,
+                            "{name_bytes:?} at {name_split}, {value_bytes:?} at {value_split}",
+                        );
+                        assert_eq!(
+                            encoder.find_known_exact(&name, &value),
+                            known_match.filter(|_| name_matches),
+                            "{name_bytes:?} at {name_split}, {value_bytes:?} at {value_split}",
+                        );
+                        assert_eq!(value.remaining(), value_bytes.len());
+                    }
+                }
+                assert_eq!(name.remaining(), name_bytes.len());
+            }
+        }
+    }
+
+    let mut encoder = allow_all_table(256);
+    assert!(encoder.try_insert(b"x-custom", b"", true).is_some());
+    assert!(
+        encoder
+            .try_insert(b"x-custom", b"NextValue", true)
+            .is_some()
+    );
+    assert!(
+        encoder
+            .try_insert(b"x-custom", b"NewestValue", true)
+            .is_some()
+    );
+
+    check(&encoder, None, [None, None, None]);
+    encoder.apply(&increment(2)).unwrap();
+    check(
+        &encoder,
+        Some(AbsoluteIndex::new(1)),
+        [
+            Some(AbsoluteIndex::new(0)),
+            Some(AbsoluteIndex::new(1)),
+            None,
+        ],
+    );
+}
+
+#[test]
+fn dynamic_lookups_borrow_the_remainder_of_advanced_chains() {
+    let mut encoder = allow_all_table(128);
+    assert!(
+        encoder
+            .try_insert(b"x-custom", b"NextValue", true)
+            .is_some()
+    );
+    encoder.apply(&increment(1)).unwrap();
+
+    let mut name = b"_x-cu".as_slice().chain(b"stom".as_slice());
+    let mut value = b"_Next".as_slice().chain(b"Value".as_slice());
+    name.advance(1);
+    value.advance(1);
+    let index = Some(AbsoluteIndex::new(0));
+    assert_eq!(encoder.find_known_exact(&name, &value), index);
+    assert_eq!(encoder.find_known_name(&name), index);
+    assert!(encoder.has_exact(&name, &value));
+    assert_eq!(encoder.find_any_name(&name), index);
+    assert_eq!(name.chunk(), b"x-cu");
+    assert_eq!(name.remaining(), b"x-custom".len());
+    assert_eq!(value.chunk(), b"Next");
+    assert_eq!(value.remaining(), b"NextValue".len());
+}
+
+#[test]
 fn deduplicates_unacknowledged_and_respects_allow_insert_and_policy() {
     let policy = NameListPolicy::new([Bytes::from_static(b"x-ok")])
         .with_max_entry_divisor(NonZeroU64::new(1).unwrap());

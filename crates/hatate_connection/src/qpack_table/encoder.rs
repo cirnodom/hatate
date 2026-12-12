@@ -24,12 +24,13 @@ use hatate_qpack::{
     static_table,
     string_literal::StringLiteral,
 };
+use nitori_bytes::AsBuf;
 use nitori_codec::{KnownLen, Widen};
 use nitori_io::Value;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-use super::encoder_instructions::WriteEncoderInstructionHostExt as _;
+use super::{encoder_instructions::WriteEncoderInstructionHostExt as _, wire_eq};
 use crate::{
     policy::{DynamicTablePolicy, InsertCandidate},
     quic::StreamId,
@@ -243,45 +244,53 @@ impl<P> EncoderTable<P> {
 
     /// Searches acknowledged entries (`abs_idx < known_received`) from newest
     /// to oldest for an exact `(name, value)` match.
-    pub(crate) fn find_known_exact(&self, name: &[u8], value: &[u8]) -> Option<AbsoluteIndex> {
+    pub(crate) fn find_known_exact(
+        &self,
+        name: &(impl AsBuf + ?Sized),
+        value: &(impl AsBuf + ?Sized),
+    ) -> Option<AbsoluteIndex> {
         self.entries
             .iter()
             .rev()
             .find(|entry| {
                 entry.absolute_index.is_before(self.known_received)
-                    && entry.name.as_ref() == name
-                    && entry.value.as_ref() == value
+                    && wire_eq(name, &entry.name)
+                    && wire_eq(value, &entry.value)
             })
             .map(|entry| entry.absolute_index)
     }
 
     /// Searches acknowledged entries (`abs_idx < known_received`) from newest
     /// to oldest for a matching `name`.
-    pub(crate) fn find_known_name(&self, name: &[u8]) -> Option<AbsoluteIndex> {
+    pub(crate) fn find_known_name(&self, name: &(impl AsBuf + ?Sized)) -> Option<AbsoluteIndex> {
         self.entries
             .iter()
             .rev()
             .find(|entry| {
-                entry.absolute_index.is_before(self.known_received) && entry.name.as_ref() == name
+                entry.absolute_index.is_before(self.known_received) && wire_eq(name, &entry.name)
             })
             .map(|entry| entry.absolute_index)
     }
 
     /// Returns whether any entry currently in the dynamic table (including the
     /// unacknowledged range) matches `(name, value)`.
-    pub(crate) fn has_exact(&self, name: &[u8], value: &[u8]) -> bool {
+    pub(crate) fn has_exact(
+        &self,
+        name: &(impl AsBuf + ?Sized),
+        value: &(impl AsBuf + ?Sized),
+    ) -> bool {
         self.entries
             .iter()
-            .any(|entry| entry.name.as_ref() == name && entry.value.as_ref() == value)
+            .any(|entry| wire_eq(name, &entry.name) && wire_eq(value, &entry.value))
     }
 
     /// Searches all live entries (including unacknowledged ones) from newest to
     /// oldest for a matching `name`.
-    pub(crate) fn find_any_name(&self, name: &[u8]) -> Option<AbsoluteIndex> {
+    pub(crate) fn find_any_name(&self, name: &(impl AsBuf + ?Sized)) -> Option<AbsoluteIndex> {
         self.entries
             .iter()
             .rev()
-            .find(|entry| entry.name.as_ref() == name)
+            .find(|entry| wire_eq(name, &entry.name))
             .map(|entry| entry.absolute_index)
     }
 

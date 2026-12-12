@@ -31,11 +31,12 @@ mod instructions;
 use alloc::vec::Vec;
 use core::task::{Context, Poll};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use hatate_qpack::{
     encoder_instruction::EncoderInstruction,
     section::{DynamicTable as _, SectionPrefix, SectionStatus, read_section},
 };
+use nitori_bytes::AsBuf;
 use nitori_driver::id::Numbered;
 use sakuya_var_int::VarInt;
 
@@ -54,6 +55,27 @@ use crate::{
     quic::StreamId,
     state::Closing,
 };
+
+// Compare exactly the bytes that will be written. Domain equality may
+// ignore case or normalize a spelling that QPACK must distinguish.
+// Each candidate borrows a fresh cursor, without joining its chunks.
+fn wire_eq(data: &(impl AsBuf + ?Sized), mut entry: &[u8]) -> bool {
+    let mut cursor = data.as_buf();
+    if cursor.remaining() != entry.len() {
+        return false;
+    }
+    loop {
+        let chunk = cursor.chunk();
+        if chunk.len() == entry.len() {
+            return chunk == entry;
+        }
+        let Some(rest) = entry.strip_prefix(chunk) else {
+            return false;
+        };
+        entry = rest;
+        cursor.advance(chunk.len());
+    }
+}
 
 /// Why a field section could not be decoded against the dynamic table.
 #[derive(Debug)]

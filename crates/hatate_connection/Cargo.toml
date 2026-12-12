@@ -21,6 +21,7 @@ hatate_wire.workspace = true
 hatate_wire_qpack.workspace = true
 iku_semantics.workspace = true
 iku_uri.workspace = true
+nitori_bytes.workspace = true
 nitori_call.workspace = true
 nitori_clock.workspace = true
 nitori_codec.workspace = true

@@ -17,10 +17,12 @@ use hatate_qpack::{
 };
 use hatate_wire::frame::{Frame, Http3FrameType, NewFrameError};
 use iku_semantics::field::FieldIndexing;
+use nitori_bytes::AsBuf;
 
 use super::{
     QpackTables,
     encoder::{EncoderTable, SectionToken, shortest_literal},
+    wire_eq,
 };
 use crate::{
     headers::{FlattenedField, Headers, flatten_headers},
@@ -248,14 +250,17 @@ fn retain_once<P>(
     }
 }
 
-fn lookup_static(name: &[u8], value: &[u8]) -> (Option<usize>, Option<usize>) {
+fn lookup_static(
+    name: &(impl AsBuf + ?Sized),
+    value: &(impl AsBuf + ?Sized),
+) -> (Option<usize>, Option<usize>) {
     let mut named = None;
     for (pos, (entry_name, entry_value)) in static_table::ENTRIES.iter().enumerate() {
-        if *entry_name != name {
+        if !wire_eq(name, entry_name) {
             continue;
         }
         named.get_or_insert(pos);
-        if *entry_value == value {
+        if wire_eq(value, entry_value) {
             return (Some(pos), named);
         }
     }

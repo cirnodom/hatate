@@ -49,6 +49,7 @@ dependencies = [
  "hatate_wire_qpack",
  "iku_semantics",
  "iku_uri",
+ "nitori_bytes",
  "nitori_call",
  "nitori_clock",
  "nitori_codec",
@@ -154,6 +155,14 @@ source = "git+https://github.com/opengensokyonet/iku?rev=4c97dd32efc6decc7321dfe
 dependencies = [
  "bytes",
  "snafu",
+]
+
+[[package]]
+name = "nitori_bytes"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=c6c9960ad1ecf693be4b3030b82e290b12fd7821#c6c9960ad1ecf693be4b3030b82e290b12fd7821"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]

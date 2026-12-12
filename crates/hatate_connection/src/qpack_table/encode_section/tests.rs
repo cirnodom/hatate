@@ -2,7 +2,7 @@ use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
 use core::task::{Context, Poll, Waker};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use hatate_qpack::{
     decoder_instruction::{
         DecoderInstruction, Increment, InsertCountIncrement, SectionAcknowledgment,
@@ -191,6 +191,52 @@ fn trailers_with(extra: &[(&'static str, &'static str, FieldIndexing)]) -> Heade
         pseudo: PseudoHeaders::Trailers,
         fields,
     }
+}
+
+#[test]
+fn static_lookup_matches_wire_bytes_at_every_split() {
+    let cases = [
+        (
+            b"content-type".as_slice(),
+            b"application/json".as_slice(),
+            (Some(46), Some(44)),
+        ),
+        (b"content-type", b"application/JSON", (None, Some(44))),
+        (b"Content-Type", b"application/json", (None, None)),
+        (b"content-type", b"", (None, Some(44))),
+        (b":authority", b"", (Some(0), Some(0))),
+    ];
+    for (name_bytes, value_bytes, expected) in cases {
+        for name_split in 0..=name_bytes.len() {
+            let (first, last) = name_bytes.split_at(name_split);
+            let name = first.chain(last);
+            for value_split in 0..=value_bytes.len() {
+                let (first, last) = value_bytes.split_at(value_split);
+                let value = first.chain(last);
+                assert_eq!(
+                    lookup_static(&name, &value),
+                    expected,
+                    "{name_bytes:?} at {name_split}, {value_bytes:?} at {value_split}",
+                );
+                assert_eq!(value.remaining(), value_bytes.len());
+            }
+            assert_eq!(name.remaining(), name_bytes.len());
+        }
+    }
+}
+
+#[test]
+fn static_lookup_borrows_the_remainder_of_advanced_chains() {
+    let mut name = b"_content".as_slice().chain(b"-type".as_slice());
+    let mut value = b"_application/".as_slice().chain(b"json".as_slice());
+    name.advance(1);
+    value.advance(1);
+
+    assert_eq!(lookup_static(&name, &value), (Some(46), Some(44)));
+    assert_eq!(name.chunk(), b"content");
+    assert_eq!(name.remaining(), b"content-type".len());
+    assert_eq!(value.chunk(), b"application/");
+    assert_eq!(value.remaining(), b"application/json".len());
 }
 
 #[test]
