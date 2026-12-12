@@ -38,13 +38,13 @@ use sakuya_var_int::{VarInt, VarIntField};
 use crate::{
     config::ConnectionChoices,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
+    protocol::SettingList as Settings,
     qpack_table::QpackTables,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
     state::{CloseReason, Closing, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
 
-type Settings = crate::state::PeerSettingList;
 type SettingItem = Setting<<Settings as SettingList>::Setting>;
 
 fn setting<T: KeyedSetting, I>(value: T) -> SettingItem

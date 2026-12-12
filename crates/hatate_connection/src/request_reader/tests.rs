@@ -26,7 +26,7 @@ use crate::{
     codeless::CodelessReceiveStream,
     error::{ConnectionEnd, ConnectionError, FrameOrderError},
     head::test_support::section,
-    peer::Parts,
+    protocol::WireParts,
     quic::ReceiveStream as _,
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryReadError, MemoryReceiveStream,

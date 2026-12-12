@@ -3,12 +3,11 @@
 use alloc::{collections::VecDeque, vec::Vec};
 use core::task::{Context, Poll, Waker};
 
-use frunk_core::HList;
 use hatate_wire::{
-    Part, Role,
+    Role,
     error_code::ErrorCode,
     frame::{GoawayId, PushId},
-    settings::set::{Settings, SettingsOf},
+    settings::set::Settings,
     stream::{FrameStream, kind::RequestStreamKind},
 };
 use nitori_driver::id::Numbered;
@@ -16,11 +15,9 @@ use nitori_driver::id::Numbered;
 use crate::{
     codeless::StoppedOnDrop,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
+    protocol::{SettingList, WireParts},
     quic::{QuicLayer, SendStream as _, StreamId},
 };
-
-/// The setting types of this connection's list of parts.
-pub type PeerSettingList = <HList![Part] as SettingsOf>::Settings;
 
 #[derive(Numbered)]
 pub struct QuicTag;
@@ -101,7 +98,7 @@ pub struct PeerSide {
     pub(crate) control: bool,
     pub(crate) qpack_encoder: bool,
     pub(crate) qpack_decoder: bool,
-    pub(crate) settings: Option<Settings<PeerSettingList>>,
+    pub(crate) settings: Option<Settings<SettingList>>,
     pub(crate) goaway: Option<GoawayId>,
     pub(crate) max_push_id: Option<PushId>,
 }
@@ -303,12 +300,8 @@ impl LocalSide {
 /// The frames of a request stream, at the first frame that the dispatch of the
 /// stream read: its type and its Length, not its payload. The receiving end
 /// stops the peer when it is dropped.
-pub(crate) type RequestFrames<Y> = FrameStream<
-    HList![Part],
-    RequestStreamKind,
-    StoppedOnDrop<<Y as QuicLayer>::ReceiveStream>,
-    (),
->;
+pub(crate) type RequestFrames<Y> =
+    FrameStream<WireParts, RequestStreamKind, StoppedOnDrop<<Y as QuicLayer>::ReceiveStream>, ()>;
 
 /// A request stream the connection dispatched: what the application takes
 /// over, or what is turned away.

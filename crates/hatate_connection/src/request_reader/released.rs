@@ -2,7 +2,7 @@
 //! connection no longer reads.
 use hatate_wire::stream::{FrameStream, kind::RequestStreamKind};
 
-use crate::peer::Parts;
+use crate::protocol::WireParts;
 
 /// The receiving end of a request stream that its reader gave up
 /// ([`RequestStreamReader::into_stream`](crate::RequestStreamReader::into_stream)), over the stream `R` of the QUIC
@@ -16,5 +16,5 @@ pub enum ReleasedReceiveStream<R> {
     Unread(R),
     /// The reader was at a frame: the frames of the stream, read from the
     /// next head on with the poison state the heads are read on.
-    Frames(FrameStream<Parts, RequestStreamKind, R, ()>),
+    Frames(FrameStream<WireParts, RequestStreamKind, R, ()>),
 }

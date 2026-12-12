@@ -319,15 +319,19 @@ fn informational_responses_come_before_the_final_one_and_101_is_malformed() {
     assert_eq!(rig.closed_with(), None);
 }
 
-#[test]
-fn a_request_with_a_protocol_is_malformed_unless_extended_connect_is_enabled() {
-    let extended = headers_frame(&section(&[
+fn extended_connect() -> Vec<u8> {
+    headers_frame(&section(&[
         (":method", "CONNECT"),
         (":protocol", "websocket"),
         (":scheme", "https"),
         (":authority", "example.com"),
         (":path", "/chat"),
-    ]));
+    ]))
+}
+
+#[test]
+fn a_request_with_a_protocol_is_malformed_unless_extended_connect_is_enabled() {
+    let extended = extended_connect();
     let (rig, error, raw) = error_of(Role::Server, &extended);
     assert!(
         matches!(error, ReadRequestStreamError::Malformed { .. }),
@@ -349,4 +353,28 @@ fn a_request_with_a_protocol_is_malformed_unless_extended_connect_is_enabled() {
     };
     assert_eq!(protocol, Protocol::from_static("websocket").unwrap());
     assert_eq!(path.as_bytes(), b"/chat");
+}
+
+#[test]
+fn a_peer_setting_does_not_enable_extended_connect_for_a_base_server() {
+    let mut rig = Rig::new();
+    let control = rig.peer.open_unidirectional();
+    control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);
+    rig.settle();
+    let handle = crate::ConnectionHandle::new(rig.shared.clone());
+    assert!(handle.peer_settings_received());
+
+    let raw = rig.peer.open_bidirectional();
+    raw.send.write(&extended_connect());
+    let mut reader = rig
+        .run(handle.accept_request())
+        .expect("the request stream")
+        .receive;
+    let result = rig.run(read_frame(&mut reader));
+    assert!(
+        matches!(result, Err(ReadRequestStreamError::Malformed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+    assert_eq!(rig.closed_with(), None);
 }

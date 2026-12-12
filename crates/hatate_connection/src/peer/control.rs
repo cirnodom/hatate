@@ -16,13 +16,13 @@ use nitori_driver::{
 use nitori_io::Value;
 use sakuya_var_int::{VarInt, VarIntField};
 
-use super::{Parts, PeerStream, code_or_closed};
+use super::{PeerStream, code_or_closed};
 use crate::{
     codeless::CodelessReceiveStream,
     config::ConnectionChoices,
     error::ConnectionError,
+    protocol::{SettingList, WireParts},
     quic::QuicLayer,
-    state::PeerSettingList,
     structure::{PeerUnidirectional, WakePriority},
 };
 
@@ -37,7 +37,7 @@ pub(super) async fn read<T, W>(
     role: Role,
     host: &mut impl LentAccess<Family = W>,
     mut stream: ControlStream<
-        Parts,
+        WireParts,
         CodelessReceiveStream<<T::Layer as QuicLayer>::ReceiveStream>,
         (),
     >,
@@ -50,7 +50,7 @@ where
             Q: Composition<Priority = WakePriority>,
         >,
 {
-    let mut settings = Settings::<PeerSettingList>::new();
+    let mut settings = Settings::<SettingList>::new();
     {
         let mut payload = stream.frame().into_payload();
         while payload.remaining() > 0 {

@@ -26,7 +26,7 @@ use crate::{
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     config::ConnectionChoices,
     error::{ConnectionError, FrameOrderError},
-    peer::Parts,
+    protocol::WireParts,
     qpack_table::QpackTables,
     quic::{QuicLayer, ReceiveStream, SendStream},
     request_reader::stop_on_drop,
@@ -77,12 +77,13 @@ async fn read_stream_start<Y: QuicLayer>(
     receive: Y::ReceiveStream,
 ) -> Result<RequestFrames<Y>, Refusal> {
     type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
-    let start =
-        <ReceivedBidirectionalStream<Parts, ClientInitiatedBidirectional, Stream<Y>, ()> as DecodeFrom<
-            Stream<Y>,
-            OnReceiver,
-        >>::decode_from(CodelessReceiveStream::new(receive))
-        .await;
+    let start = <ReceivedBidirectionalStream<
+        WireParts,
+        ClientInitiatedBidirectional,
+        Stream<Y>,
+        (),
+    > as DecodeFrom<Stream<Y>, OnReceiver>>::decode_from(CodelessReceiveStream::new(receive))
+    .await;
     let start = match start {
         Ok(start) => start,
         // The request is incomplete: nothing of it arrived.

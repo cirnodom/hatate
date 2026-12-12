@@ -44,6 +44,93 @@ fn the_settings_of_two_connections_arrive_at_each_other() {
 }
 
 #[test]
+fn unselected_extended_connect_setting_is_ignored_on_both_roles() {
+    for role in [Role::Client, Role::Server] {
+        for value in [1, 2] {
+            let mut played = played(role);
+            // SETTINGS with QPACK_MAX_TABLE_CAPACITY 32, setting 0x08, and
+            // QPACK_BLOCKED_STREAMS 4.
+            let _peer_control =
+                played.peer_stream(&[0x00, 0x04, 0x06, 0x01, 32, 0x08, value, 0x07, 4]);
+            assert!(!played.settle(), "{role:?} closed on setting 0x08={value}");
+            assert!(played.driver.peer_settings_received());
+            let capacity = played.driver.peer_qpack_max_table_capacity().expect("sent");
+            assert_eq!(capacity.value().get().get(), 32);
+            let blocked = played.driver.peer_qpack_blocked_streams().expect("sent");
+            assert_eq!(blocked.value().get().get(), 4);
+
+            let control = played.peer.accept_unidirectional().expect("control");
+            assert_eq!(control.read_available(), CONTROL_START);
+            assert_eq!(played.closed_with(), None);
+        }
+    }
+}
+
+#[test]
+fn a_peer_setting_does_not_enable_extended_connect_for_a_base_client() {
+    use common::{open, request_headers, run};
+    use hatate_connection::{
+        Headers, PseudoHeaders, RequestPseudoHeaders, WriteRequestStreamError,
+    };
+    use iku_semantics::{field::FieldSection, method::Method, protocol::Protocol};
+    use iku_uri::{Authority, PathAndQuery, Scheme};
+
+    let mut played = played(Role::Client);
+    let client = played.driver.handle();
+    let mut opened = None;
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            opened = Some(open(&client).await);
+        })],
+    );
+    let (_reader, mut writer) = opened.unwrap();
+    assert!(!client.peer_settings_received());
+
+    let headers = Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect {
+            protocol: Protocol::from_static("websocket").unwrap(),
+            scheme: Scheme::from_static("https").unwrap(),
+            authority: Some(Authority::new(b"example.com").unwrap()),
+            path: PathAndQuery::from_static("/chat").unwrap(),
+        }),
+        fields: FieldSection::new(),
+    };
+    let control = played.peer_stream(&[0x00, 0x04, 0x02, 0x08]);
+    for received in [false, true] {
+        if received {
+            control.write(&[0x01]);
+        }
+        assert!(!played.settle());
+        assert_eq!(client.peer_settings_received(), received);
+        run(
+            &mut [&mut played.driver],
+            vec![Box::pin(async {
+                let result = writer.write_headers(&headers).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(WriteRequestStreamError::ExtendedConnectNotEnabled)
+                    ),
+                    "{result:?}"
+                );
+            })],
+        );
+    }
+    // A rejected attempt leaves the stream at its initial HEADERS.
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            writer
+                .write_headers(&request_headers(Method::GET, "/", &[]))
+                .await
+                .unwrap();
+        })],
+    );
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
 fn a_connection_opens_its_control_and_qpack_streams_with_their_types() {
     let mut played = played(Role::Server);
     played.settle();

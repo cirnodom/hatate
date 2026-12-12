@@ -193,13 +193,13 @@ fn an_unread_reader_gives_up_the_raw_stream_without_stopping_the_peer() {
     // The application reads the frames from the start, on a poison state of its own.
     let mut poisonable = Poisonable::new(&mut receive);
     let state = rig
-        .run(FrameStream::<Parts, RequestStreamKind, _>::read::<
+        .run(FrameStream::<WireParts, RequestStreamKind, _>::read::<
             OnReceiver,
             _,
         >(&mut poisonable, Role::Client))
         .expect("the head is read")
         .expect("a first frame");
-    let frames = FrameStream::<Parts, RequestStreamKind, _>::from_parts(FrameStreamParts {
+    let frames = FrameStream::<WireParts, RequestStreamKind, _>::from_parts(FrameStreamParts {
         io: poisonable,
         state,
     });

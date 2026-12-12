@@ -1,11 +1,8 @@
 //! The node of a unidirectional stream the peer opened: what its first
 //! bytes say it is, and then reading it as that.
-use frunk_core::{
-    HList,
-    coproduct::{CNil, Coproduct},
-};
+use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire::{
-    Part, Role,
+    Role,
     error_code::{ErrorCode, ErrorCodeOf},
     stream::{
         ReceivedStream,
@@ -29,6 +26,7 @@ use crate::{
     codeless::CodelessReceiveStream,
     config::ConnectionChoices,
     error::{ConnectionError, SingleStreamKind},
+    protocol::WireParts,
     qpack_table::QpackTables,
     quic::QuicLayer,
     state::{Closing, PeerSide},
@@ -37,9 +35,6 @@ use crate::{
 
 mod control;
 mod qpack_streams;
-
-/// The list of parts a connection's streams are read with.
-pub(crate) type Parts = HList![Part];
 
 /// The code of a failure of a critical stream: the one the wire gives it, or
 /// H3_CLOSED_CRITICAL_STREAM when the stream itself failed or ended
@@ -180,7 +175,7 @@ macro_rules! read_class {
                 <<T as ConnectionChoices>::Layer as QuicLayer>::ReceiveStream,
             >;
             let start =
-                <ReceivedUnidirectionalStream<Parts, $class, Stream<T>, ()> as DecodeFrom<
+                <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, ()> as DecodeFrom<
                     Stream<T>,
                     OnReceiver,
                 >>::decode_from(CodelessReceiveStream::new(stream))

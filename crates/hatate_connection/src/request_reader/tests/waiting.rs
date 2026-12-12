@@ -130,5 +130,5 @@ fn the_reader_of_a_stream_and_its_family_are_what_the_application_reads_with() {
     fn assert_receiver<R: nitori_call::Receiver + Unpin>() {}
     assert_receiver::<DataPayload<'static, Shared>>();
     let _ = Bytes::new();
-    let _: Option<Parts> = None;
+    let _: Option<WireParts> = None;
 }

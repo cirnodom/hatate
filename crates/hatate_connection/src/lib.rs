@@ -26,6 +26,7 @@ mod message;
 mod method_slot;
 mod peer;
 mod policy;
+mod protocol;
 mod qpack_table;
 pub mod quic;
 mod request;
