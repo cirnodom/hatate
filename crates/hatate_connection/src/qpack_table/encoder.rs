@@ -385,12 +385,14 @@ pub(super) struct Insertion {
 
 impl<P: DynamicTablePolicy> EncoderTable<P> {
     /// Attempts to insert `(name, value)` into the dynamic table if
-    /// `allow_insert` is `true`, space is available without evicting any
-    /// referenced entry, the policy approves, and the resulting encoder
+    /// `allow_insert` is `true`, any necessary evictions are permitted by
+    /// [RFC 9204 §2.1.1], the policy approves, and the resulting encoder
     /// instruction fits the peer's `EncoderStreamLimits`.
     ///
-    /// Returns the instruction and shared field bytes on success. Returns `None` and
-    /// leaves the table completely unmodified otherwise.
+    /// Returns the instruction and shared field bytes on success. On failure,
+    /// returns `None` without evicting or inserting entries.
+    ///
+    /// [RFC 9204 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.1
     pub(super) fn try_insert(
         &mut self,
         name: &(impl AsBuf + ?Sized),
@@ -416,15 +418,15 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
             return None;
         }
 
-        // Check FIFO eviction feasibility without mutating the table. An entry
-        // with `ref_count > 0` blocks eviction of itself and all newer entries.
+        // Check the whole FIFO eviction prefix before asking the policy.
+        // Each insertion must be acknowledged, with no outstanding references.
         let mut free = self.capacity.get() - self.size;
         let mut evict_count = 0usize;
         for entry in &self.entries {
             if free >= entry_size_u64 {
                 break;
             }
-            if entry.ref_count > 0 {
+            if !entry.absolute_index.is_before(self.known_received) || entry.ref_count > 0 {
                 return None;
             }
             free += entry.size;

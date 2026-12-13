@@ -405,6 +405,49 @@ fn insertion_shares_existing_bytes_with_the_table_entry() {
 }
 
 #[test]
+fn insertion_waits_for_every_evicted_entry_to_be_acknowledged_before_asking_policy() {
+    struct CountingPolicy {
+        calls: usize,
+    }
+
+    impl DynamicTablePolicy for CountingPolicy {
+        fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+            &mut self,
+            _candidate: InsertCandidate<'_, N, V>,
+        ) -> bool {
+            self.calls += 1;
+            true
+        }
+    }
+
+    // Two 34-byte entries fill the table. The 35-byte candidate needs both gone.
+    let capacity = VarInt::from_u32(68);
+    let mut encoder = EncoderTable::new(capacity, CountingPolicy { calls: 0 });
+    assert_eq!(encoder.apply_peer_settings(capacity), Some(capacity));
+    assert!(encoder.try_insert(b"a", b"1", true).is_some());
+    assert!(encoder.try_insert(b"b", b"2", true).is_some());
+
+    for known in [InsertCount::ZERO, InsertCount::new(1)] {
+        assert_eq!(encoder.known_received(), known);
+        assert!(encoder.try_insert(b"c", b"33", true).is_none());
+        assert_eq!(encoder.policy.calls, 2);
+        assert_eq!(encoder.inserted(), InsertCount::new(2));
+        assert_eq!(encoder.size(), capacity.get());
+        assert!(encoder.has_exact(b"a", b"1"));
+        assert!(encoder.has_exact(b"b", b"2"));
+        encoder.apply(&increment(1)).unwrap();
+    }
+
+    assert!(encoder.try_insert(b"c", b"33", true).is_some());
+    assert_eq!(encoder.policy.calls, 3);
+    assert_eq!(encoder.inserted(), InsertCount::new(3));
+    assert_eq!(encoder.size(), 35);
+    assert!(!encoder.has_exact(b"a", b"1"));
+    assert!(!encoder.has_exact(b"b", b"2"));
+    assert!(encoder.has_exact(b"c", b"33"));
+}
+
+#[test]
 fn ref_count_blocks_eviction_and_acks_or_cancellations_release_and_advance_known() {
     // Each ("x", "1") has size 1 + 1 + 32 = 34. Capacity 70 fits 2 entries, not 3.
     let mut encoder = allow_all_table(70);
@@ -542,14 +585,20 @@ fn relative_name_reference_to_entry_evicted_by_same_insert_decodes_cleanly() {
     let i0 = encoder.try_insert(b"x-myhdr", b"a", true).unwrap();
     // Entry 1: "y-other" (7) + "b" (1) + 32 = 40
     let i1 = encoder.try_insert(b"y-other", b"b", true).unwrap();
+    Bytes::from([i0.instruction, i1.instruction].concat())
+        .sync_apply_to_decoder_unpin(&mut decoder, VarInt::from_u32(82))
+        .unwrap();
+    encoder.apply(&increment(1)).unwrap();
+
     // Entry 2: "x-myhdr" (7) + "ccc" (3) + 32 = 42 (uses entry 0 via relative index 1)
     let i2 = encoder.try_insert(b"x-myhdr", b"ccc", true).unwrap();
+    assert_eq!(i2.instruction.first(), Some(&0x81));
 
-    let all = [i0.instruction, i1.instruction, i2.instruction].concat();
-    Bytes::from(all)
+    Bytes::from(i2.instruction)
         .sync_apply_to_decoder_unpin(&mut decoder, VarInt::from_u32(82))
         .unwrap();
     assert_eq!(decoder.total_inserts(), InsertCount::new(3));
+    assert!(decoder.entry(AbsoluteIndex::new(0)).is_none());
     assert_eq!(
         decoder.entry(AbsoluteIndex::new(2)).unwrap().name.as_ref(),
         b"x-myhdr"
