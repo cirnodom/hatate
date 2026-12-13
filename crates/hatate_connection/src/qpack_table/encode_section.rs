@@ -21,7 +21,7 @@ use nitori_bytes::AsBuf;
 
 use super::{
     QpackTables,
-    encoder::{EncoderTable, SectionToken, shortest_literal},
+    encoder::{EncoderStore, EncoderTable, SectionToken, shortest_literal},
     wire_eq,
 };
 use crate::{
@@ -95,7 +95,7 @@ impl PendingLine {
     }
 }
 
-impl<P: DynamicTablePolicy> QpackTables<P> {
+impl<P: DynamicTablePolicy, S: EncoderStore> QpackTables<P, S> {
     /// Encodes `headers` for `stream` into a HEADERS [`Frame`] using static and
     /// acknowledged dynamic table entries, emitting at most one insertion batch
     /// onto the encoder instruction stream for unblocked future sections.
@@ -225,18 +225,13 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
             retain_once(&mut self.encoder, referenced, abs_idx);
             return PendingLine::DynamicIndexed(abs_idx);
         }
+        // The table copied the name and the value it inserted; the literal
+        // of this section is written from the input, like any other.
         if indexing == FieldIndexing::Allow
             && allow_insert
             && let Some(inserted) = self.encoder.try_insert(&name, &value, true)
         {
             insert_batch.extend_from_slice(&inserted.instruction);
-            return self.encode_literal_name(
-                false,
-                static_name,
-                &inserted.name,
-                inserted.value,
-                referenced,
-            );
         }
         self.encode_literal_name(false, static_name, &name, retain_bytes(&value), referenced)
     }
@@ -272,14 +267,16 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
     }
 }
 
-// A pending literal can outlive both this iteration step and the source.
+// A pending literal can outlive both this iteration step and the source: it
+// shares the input where that is one allocation, and the table, which copied
+// what it inserted, holds nothing of it.
 fn retain_bytes(data: &(impl AsBuf + ?Sized)) -> Bytes {
     let mut cursor = data.as_buf();
     cursor.copy_to_bytes(cursor.remaining())
 }
 
-fn retain_once<P>(
-    encoder: &mut EncoderTable<P>,
+fn retain_once<P, S: EncoderStore>(
+    encoder: &mut EncoderTable<P, S>,
     referenced: &mut Vec<AbsoluteIndex>,
     abs_idx: AbsoluteIndex,
 ) {

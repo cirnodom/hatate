@@ -27,7 +27,7 @@ use crate::{
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::{ConnectionError, FrameOrderError},
     protocol::WireParts,
-    qpack_table::QpackTables,
+    qpack_table::QpackTablesOf,
     quic::{QuicLayer, ReceiveStream, SendStream},
     request_reader::stop_on_drop,
     state::{Closing, DispatchedRequest, Incoming, LocalSide, RequestFrames},
@@ -139,7 +139,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, RequestStream<T>>
         Mut<Closing>,
         Ref<LocalSide>,
         Mut<Incoming<crate::LayerOf<T::Choices>>>,
-        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
+        Mut<QpackTablesOf<T::Choices>>,
         OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
         Requests<NodeRequest<Connection<T>, RequestStream<T>>>
     ];

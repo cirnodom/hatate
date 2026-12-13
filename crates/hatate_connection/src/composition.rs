@@ -32,7 +32,9 @@ use crate::{
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{Selected, Selection},
-    qpack_table::{DecodeFailure, DecoderTable, HeadersFrame, QpackTables, SectionToken},
+    qpack_table::{
+        DecodeFailure, DecoderTable, HeadersFrame, QpackTables, QpackTablesOf, SectionToken,
+    },
     quic::{QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
     session::{
@@ -93,7 +95,7 @@ part! {
 part! {
     impl<T: ConnectionComposition, L> Part<L> for Qpack<T> {
         type Args = ();
-        components [Connection<T>: [QpackTables<crate::EncoderPolicyOf<T::Choices>>]];
+        components [Connection<T>: [QpackTablesOf<T::Choices>]];
     }
 }
 
@@ -121,7 +123,7 @@ impl<T: ConnectionComposition, L: PartList<L>> Component<Core<T>, L, Connection<
 
 #[export_needs]
 impl<T: ConnectionComposition, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
-    for QpackTables<crate::EncoderPolicyOf<T::Choices>>
+    for QpackTablesOf<T::Choices>
 {
     fn build<P: Pos>(
         start: &mut ConnectionStart<T>,
@@ -140,7 +142,7 @@ impl<T: ConnectionComposition, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
 
 #[export_needs]
 impl<T: ConnectionComposition, L: PartList<L>> Component<Qpack<T>, L, Connection<T>>
-    for QpackTables<crate::EncoderPolicyOf<T::Choices>>
+    for QpackTablesOf<T::Choices>
 {
 }
 
@@ -465,8 +467,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return Poll::Ready(Err(end.clone()));
         }
         self.enter(|view| {
-            let list_pat![tables, closing] = view
-                .into_fields::<List![QpackTables<crate::EncoderPolicyOf<T::Choices>>, Closing]>();
+            let list_pat![tables, closing] =
+                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
             tables.poll_decode(closing, cx, stream, decode)
         })
         .map(Ok)
@@ -490,8 +492,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return Poll::Ready(Err(end.clone()));
         }
         self.enter(|view| {
-            let list_pat![tables, _] = view
-                .into_fields::<List![QpackTables<crate::EncoderPolicyOf<T::Choices>>, Closing]>();
+            let list_pat![tables, _] =
+                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
             tables.poll_section_ready(cx, stream, prefix)
         })
         .map(Ok)
@@ -501,8 +503,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     #[cfg(test)]
     pub(crate) fn blocked_streams(&mut self) -> usize {
         self.enter(|view| {
-            let list_pat![tables, _] = view
-                .into_fields::<List![QpackTables<crate::EncoderPolicyOf<T::Choices>>, Closing]>();
+            let list_pat![tables, _] =
+                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
             tables.blocked_streams()
         })
     }
@@ -520,8 +522,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return;
         }
         let _ = self.try_enter(|view| {
-            let list_pat![tables, closing] = view
-                .into_fields::<List![QpackTables<crate::EncoderPolicyOf<T::Choices>>, Closing]>();
+            let list_pat![tables, closing] =
+                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
             if closing.reason.is_none() {
                 tables.cancel_stream(closing, stream);
             }
@@ -554,8 +556,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             }
         }
         self.enter(|view| {
-            ViewField::<QpackTables<crate::EncoderPolicyOf<T::Choices>>>::into_field(view)
-                .encode_headers(stream, headers)
+            ViewField::<QpackTablesOf<T::Choices>>::into_field(view).encode_headers(stream, headers)
         })
         .map_err(EncodeHeadersError::PayloadTooLong)
     }
@@ -565,7 +566,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// was cancelled. Safe to call after an earlier driver panic.
     pub(crate) fn rollback_headers(&mut self, stream: StreamId, token: SectionToken) {
         let _ = self.try_enter(|view| {
-            ViewField::<QpackTables<crate::EncoderPolicyOf<T::Choices>>>::into_field(view)
+            ViewField::<QpackTablesOf<T::Choices>>::into_field(view)
                 .encoder
                 .rollback_outstanding(stream, token);
         });
@@ -651,10 +652,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.enter(|view| {
             ViewField::<Incoming<crate::LayerOf<T::Choices>>>::into_field(view).wake_all()
         });
-        self.enter(|view| {
-            ViewField::<QpackTables<crate::EncoderPolicyOf<T::Choices>>>::into_field(view)
-                .wake_blocked()
-        });
+        self.enter(|view| ViewField::<QpackTablesOf<T::Choices>>::into_field(view).wake_blocked());
         self.wake_enders();
     }
 

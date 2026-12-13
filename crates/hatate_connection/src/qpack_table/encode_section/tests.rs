@@ -21,6 +21,7 @@ use iku_semantics::{
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_buffer::record_queue::ring::RingRecordQueue;
 use nitori_bytes::AsBuf;
 use nitori_call::ReceiverAccess;
 use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
@@ -29,16 +30,20 @@ use sakuya_var_int::VarInt;
 
 use super::*;
 use crate::{
-    Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders,
+    EncoderEntryMeta, Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders,
     policy::{DynamicTablePolicy, InsertCandidate},
     qpack_table::decoder::{DecoderTable, EntryBytes},
     request_reader::tests::marked,
     test_support::{HeadersOutcome, decode_headers},
 };
 
+mod retention;
+
 fn stream(id: u32) -> StreamId {
     StreamId::new(VarInt::from_u32(id))
 }
+
+type Ring = RingRecordQueue<EncoderEntryMeta>;
 
 type SeenCandidates = Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>>;
 
@@ -94,7 +99,13 @@ where
     Ok(())
 }
 
-fn setup_tables(capacity: u32) -> (QpackTables<RecordingPolicy>, DecoderTable, SeenCandidates) {
+fn setup_tables(
+    capacity: u32,
+) -> (
+    QpackTables<RecordingPolicy, Ring>,
+    DecoderTable,
+    SeenCandidates,
+) {
     let cap = VarInt::from_u32(capacity);
     let (policy, seen) = RecordingPolicy::allow_all();
     let mut tables = QpackTables::new(cap, policy);
@@ -111,8 +122,8 @@ fn setup_tables(capacity: u32) -> (QpackTables<RecordingPolicy>, DecoderTable, S
     (tables, decoder, seen)
 }
 
-fn flush_encoder_instructions<P>(
-    tables: &mut QpackTables<P>,
+fn flush_encoder_instructions<P, S: EncoderStore>(
+    tables: &mut QpackTables<P, S>,
     decoder: &mut DecoderTable,
     peer_max: VarInt,
 ) -> Vec<u8> {
@@ -129,8 +140,8 @@ fn flush_encoder_instructions<P>(
     }
 }
 
-fn encode_payload<P: DynamicTablePolicy>(
-    tables: &mut QpackTables<P>,
+fn encode_payload<P: DynamicTablePolicy, S: EncoderStore>(
+    tables: &mut QpackTables<P, S>,
     id: StreamId,
     headers: &Headers,
 ) -> FieldSectionPayload<Bytes, Bytes> {

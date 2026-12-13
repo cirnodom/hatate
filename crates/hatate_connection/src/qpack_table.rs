@@ -45,7 +45,8 @@ pub use decoder::EncoderInstructionError;
 pub(crate) use decoder::{DecoderTable, EntryBytes};
 pub(crate) use encode_section::HeadersFrame;
 pub use encoder::DecoderInstructionError;
-pub(crate) use encoder::{EncoderTable, SectionToken};
+pub use encoder::EncoderEntryMeta;
+pub(crate) use encoder::{EncoderStore, EncoderTable, SectionToken};
 use encoder_instructions::EncoderInstructions;
 use instructions::DecoderInstructions;
 
@@ -120,11 +121,11 @@ pub struct QpackTablesTag;
 
 /// The state QPACK keeps for a connection.
 #[derive(Debug)]
-pub(crate) struct QpackTables<P> {
+pub(crate) struct QpackTables<P, S> {
     /// The decoder's dynamic table.
     pub(crate) decoder: DecoderTable,
     /// The encoder's dynamic table and outstanding section ledger.
-    pub(crate) encoder: EncoderTable<P>,
+    pub(crate) encoder: EncoderTable<P, S>,
     /// The streams that wait for the decoder's table.
     blocked: BlockedStreams,
     /// What the decoder owes the peer's encoder.
@@ -133,11 +134,15 @@ pub(crate) struct QpackTables<P> {
     encoder_instructions: EncoderInstructions,
 }
 
-impl<P> Numbered for QpackTables<P> {
+/// The QPACK state of a connection with the type choices `T`.
+pub(crate) type QpackTablesOf<T> =
+    QpackTables<crate::EncoderPolicyOf<T>, crate::EncoderTableStorageOf<T>>;
+
+impl<P, S> Numbered for QpackTables<P, S> {
     type Number = <QpackTablesTag as Numbered>::Number;
 }
 
-impl<P> QpackTables<P> {
+impl<P, S: EncoderStore> QpackTables<P, S> {
     /// The state of a connection that has exchanged no instruction: the
     /// decoder's table is empty, and the encoder's dynamic table starts at 0
     /// up to `encoder_max_capacity` governed by `encoder_policy`.
@@ -354,6 +359,7 @@ mod tests {
 
     use hatate_qpack::integer::{PrefixedField, PrefixedInt};
     use hatate_wire::error_code::ErrorCode;
+    use nitori_buffer::record_queue::ring::RingRecordQueue;
     use sakuya_var_int::VarInt;
 
     use super::{decoder::TableEntry, *};
@@ -371,14 +377,18 @@ mod tests {
         }
     }
 
-    fn poll<P>(tables: &mut QpackTables<P>, closing: &mut Closing, stream: StreamId) -> Poll<bool> {
+    fn poll<P, S: EncoderStore>(
+        tables: &mut QpackTables<P, S>,
+        closing: &mut Closing,
+        stream: StreamId,
+    ) -> Poll<bool> {
         let cx = Context::from_waker(Waker::noop());
         tables
             .poll_decode(closing, &cx, stream, blocked())
             .map(|read| read.is_ok())
     }
 
-    fn tables() -> QpackTables<crate::NameListPolicy> {
+    fn tables() -> QpackTables<crate::NameListPolicy, RingRecordQueue<EncoderEntryMeta>> {
         QpackTables::new(
             crate::MAXIMUM_TABLE_CAPACITY,
             crate::NameListPolicy::default(),
@@ -486,7 +496,7 @@ mod tests {
         .unwrap()
     }
 
-    fn insert_entry<P>(tables: &mut QpackTables<P>) {
+    fn insert_entry<P, S: EncoderStore>(tables: &mut QpackTables<P, S>) {
         tables.decoder.set_capacity(220).unwrap();
         tables
             .decoder

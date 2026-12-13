@@ -417,3 +417,59 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
     // Negotiated capacity = min(220, 128) = 128 -> SetDynamicTableCapacity(128) = [0x3f, 0x61].
     assert_eq!(local_encoder.read_available(), [0x02, 0x3f, 0x61]);
 }
+
+#[test]
+fn encoder_table_storage_chosen_by_the_choices_is_built_for_the_negotiated_capacity() {
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use hatate_connection::{
+        ConnectionChoices, ConnectionConfig, ConnectionDriver, EncoderEntryMeta, LayerChoices,
+        NameListPolicy, QpackConfig,
+        test_support::{MemoryLayer, memory_layers},
+    };
+    use nitori_buffer::record_queue::{block::BlockRecordQueue, boxed::BoxedRecordQueue};
+
+    // A host names the storage in its own choices, or as the third parameter
+    // of `LayerChoices`.
+    struct BoxedChoices;
+    impl ConnectionChoices for BoxedChoices {
+        type Layer = MemoryLayer;
+        type EncoderTableStorage = BoxedRecordQueue<EncoderEntryMeta>;
+    }
+    type BlockChoices =
+        LayerChoices<MemoryLayer, NameListPolicy, BlockRecordQueue<EncoderEntryMeta, 1024>>;
+
+    fn written_by_the_encoder<T: ConnectionChoices<Layer = MemoryLayer>>(
+        config: ConnectionConfig<T>,
+    ) -> Vec<u8> {
+        let (client_layer, server_layer) = memory_layers();
+        let mut driver = ConnectionDriver::<T>::with_config(client_layer, Role::Client, config);
+        let control = server_layer.open_unidirectional();
+        control.write(&[0x00, 0x04, 0x03, 0x01, 0x40, 0xdc]);
+        for _ in 0..30 {
+            let polled = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));
+            assert_eq!(polled, Poll::Pending);
+        }
+        let _local_control = server_layer.accept_unidirectional().expect("control");
+        let local_encoder = server_layer.accept_unidirectional().expect("encoder");
+        local_encoder.read_available()
+    }
+
+    let qpack = || QpackConfig {
+        encoder_table_capacity: VarInt::from_u32(2048),
+        encoder_policy: NameListPolicy::default(),
+    };
+    // The negotiated capacity is min(220, 2048) = 220, as SetDynamicTableCapacity(220).
+    let expected = [0x02, 0x3f, 0xbd, 0x01];
+    assert_eq!(
+        written_by_the_encoder::<BoxedChoices>(ConnectionConfig { qpack: qpack() }),
+        expected
+    );
+    assert_eq!(
+        written_by_the_encoder::<BlockChoices>(ConnectionConfig { qpack: qpack() }),
+        expected
+    );
+}

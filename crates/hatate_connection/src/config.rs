@@ -1,9 +1,13 @@
 //! Type choices and configuration for an HTTP/3 connection.
 use core::{fmt, marker::PhantomData};
 
+use nitori_buffer::record_queue::{
+    IndexedRecordQueue, RecordQueue, WithByteCapacity, ring::RingRecordQueue,
+};
 use sakuya_var_int::VarInt;
 
 use crate::{
+    EncoderEntryMeta,
     policy::{DynamicTablePolicy, NameListPolicy},
     quic::QuicLayer,
 };
@@ -11,24 +15,52 @@ use crate::{
 /// Associated types that parameterize a [`ConnectionDriver`](crate::ConnectionDriver)
 /// and its [`SharedConnection`](crate::SharedConnection).
 ///
-/// Most callers can use [`LayerChoices<Y>`] for the default configuration or
-/// [`LayerChoices<Y, P>`] to plug in a custom [`DynamicTablePolicy`].
+/// Most callers can use [`LayerChoices<Y>`] for the default configuration,
+/// [`LayerChoices<Y, P>`] to plug in a custom [`DynamicTablePolicy`], or
+/// [`LayerChoices<Y, P, S>`] to also choose where the encoder's dynamic table
+/// keeps the names and values of its entries.
 pub trait ConnectionChoices: 'static {
     /// The underlying QUIC layer.
     type Layer: QuicLayer + 'static;
     /// The QPACK encoder dynamic table insertion policy.
     type EncoderPolicy: DynamicTablePolicy + 'static = NameListPolicy;
+    /// Where the QPACK encoder dynamic table keeps its entries.
+    ///
+    /// The encoder copies the name and the value of a field it inserts into
+    /// this queue, one record per entry, the name followed by the value, so
+    /// that an entry holds nothing of the allocation its field arrived in. The
+    /// queue is built for the table capacity negotiated with the peer, as its
+    /// byte capacity, when the connection learns the capacity; the encoder
+    /// does not insert an entry the queue refuses, and writes the field as a
+    /// literal. The default [`RingRecordQueue`] keeps the entries in one
+    /// buffer that grows up to the table capacity; it takes every entry the
+    /// table has room for.
+    type EncoderTableStorage: RecordQueue<Meta = EncoderEntryMeta>
+        + IndexedRecordQueue
+        + WithByteCapacity
+        + 'static = RingRecordQueue<EncoderEntryMeta>;
 }
 
 /// A [`ConnectionChoices`] implementation pairing a QUIC layer `Y` with an
-/// encoder dynamic table policy `P` (defaulting to [`NameListPolicy`]).
-pub struct LayerChoices<Y, P = NameListPolicy>(PhantomData<fn() -> (Y, P)>);
+/// encoder dynamic table policy `P` (defaulting to [`NameListPolicy`]) and the
+/// storage `S` of the entries of the table (defaulting to a
+/// [`RingRecordQueue`]).
+pub struct LayerChoices<Y, P = NameListPolicy, S = RingRecordQueue<EncoderEntryMeta>>(
+    PhantomData<Choice<Y, P, S>>,
+);
 
-impl<Y: QuicLayer + 'static, P: DynamicTablePolicy + 'static> ConnectionChoices
-    for LayerChoices<Y, P>
+/// What a [`LayerChoices`] names, without owning any of it.
+type Choice<Y, P, S> = fn() -> (Y, P, S);
+
+impl<Y, P, S> ConnectionChoices for LayerChoices<Y, P, S>
+where
+    Y: QuicLayer + 'static,
+    P: DynamicTablePolicy + 'static,
+    S: RecordQueue<Meta = EncoderEntryMeta> + IndexedRecordQueue + WithByteCapacity + 'static,
 {
     type Layer = Y;
     type EncoderPolicy = P;
+    type EncoderTableStorage = S;
 }
 
 /// The QUIC layer selected by `T`.
@@ -36,6 +68,9 @@ pub type LayerOf<T> = <T as ConnectionChoices>::Layer;
 
 /// The QPACK encoder dynamic table policy selected by `T`.
 pub type EncoderPolicyOf<T> = <T as ConnectionChoices>::EncoderPolicy;
+
+/// The storage of the QPACK encoder dynamic table's entries selected by `T`.
+pub type EncoderTableStorageOf<T> = <T as ConnectionChoices>::EncoderTableStorage;
 
 /// QPACK configuration for a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]

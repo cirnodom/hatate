@@ -27,7 +27,7 @@ use crate::{
     codeless::CodelessReceiveStream,
     error::{ConnectionError, SingleStreamKind},
     protocol::WireParts,
-    qpack_table::QpackTables,
+    qpack_table::QpackTablesOf,
     quic::QuicLayer,
     state::{Closing, PeerSide},
     structure::{Connection, PeerAsk, PeerStart, PeerUnidirectional, WakePriority},
@@ -77,7 +77,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, PeerUnidirectional<T>
     type Needs = List![
         Mut<PeerSide<T>>,
         Mut<Closing>,
-        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
+        Mut<QpackTablesOf<T::Choices>>,
         OwnAddress<KeyAddress<Connection<T>, PeerUnidirectional<T>>>,
         Requests<NodeRequest<Connection<T>, PeerUnidirectional<T>>>
     ];

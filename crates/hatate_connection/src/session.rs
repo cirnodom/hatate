@@ -39,7 +39,7 @@ use crate::{
     ConnectionComposition,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     protocol::{Offer, Selected, Selection, SettingList as Settings},
-    qpack_table::QpackTables,
+    qpack_table::QpackTablesOf,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
     state::{CloseReason, Closing, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
@@ -138,7 +138,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Lo
     type Needs = List![
         Mut<Quic<crate::LayerOf<T::Choices>>>,
         Mut<LocalSide>,
-        Ref<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
+        Ref<QpackTablesOf<T::Choices>>,
         Mut<Closing>
     ];
     type Plan = Declared<Self>;
@@ -237,7 +237,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
     type Needs = List![
         Mut<Quic<crate::LayerOf<T::Choices>>>,
         Mut<LocalSide>,
-        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
+        Mut<QpackTablesOf<T::Choices>>,
         Mut<Closing>
     ];
     type Plan = Declared<Self>;
@@ -332,7 +332,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
     type Needs = List![
         Mut<Quic<crate::LayerOf<T::Choices>>>,
         Mut<LocalSide>,
-        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
+        Mut<QpackTablesOf<T::Choices>>,
         Mut<Closing>
     ];
     type Plan = Declared<Self>;
@@ -474,7 +474,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
         Mut<Quic<crate::LayerOf<T::Choices>>>,
         Ref<LocalSide>,
         Mut<Closing>,
-        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
+        Mut<QpackTablesOf<T::Choices>>,
         Requests<NodeRequest<Connection<T>, Connection<T>>>
     ];
     type Plan = Declared<Self>;
@@ -528,7 +528,7 @@ fn accepted_bidirectional<T: ConnectionComposition>(
     role: Role,
     local: &LocalSide,
     closing: &mut Closing,
-    tables: &mut QpackTables<crate::EncoderPolicyOf<T::Choices>>,
+    tables: &mut QpackTablesOf<T::Choices>,
     requests: RequestBox<'_, NodeRequest<Connection<T>, Connection<T>>>,
     mut receive: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
     mut send: <crate::LayerOf<T::Choices> as QuicLayer>::SendStream,

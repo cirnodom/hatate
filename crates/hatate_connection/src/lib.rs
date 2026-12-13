@@ -41,7 +41,8 @@ pub mod test_support;
 
 pub use composition::ConnectionDriver;
 pub use config::{
-    ConnectionChoices, ConnectionConfig, EncoderPolicyOf, LayerChoices, LayerOf, QpackConfig,
+    ConnectionChoices, ConnectionConfig, EncoderPolicyOf, EncoderTableStorageOf, LayerChoices,
+    LayerOf, QpackConfig,
 };
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
@@ -50,6 +51,7 @@ pub use headers::{
 };
 pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
 pub use protocol::{Compose, ConnectionComposition};
+pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
     BuildHeaders, Data, DataPayload, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
     ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,

@@ -1,7 +1,7 @@
 use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroU64};
 
-use bytes::buf::Chain;
+use bytes::{Bytes, buf::Chain};
 use hatate_qpack::{
     decoder_instruction::{
         Increment, InsertCountIncrement, SectionAcknowledgment, StreamCancellation,
@@ -10,13 +10,19 @@ use hatate_qpack::{
     encoder_instruction::{EncoderStream, EncoderStreamLimits},
     section::DynamicTable as _,
 };
+use nitori_buffer::record_queue::{IndexedRecordQueue as _, ring::RingRecordQueue};
 use nitori_call::ReceiverAccess;
 use nitori_io::{Read, ReadChunk};
+
+mod storage;
 
 use super::*;
 use crate::{
     policy::NameListPolicy,
-    qpack_table::decoder::{DecoderTable, EntryBytes},
+    qpack_table::{
+        decoder::{DecoderTable, EntryBytes},
+        wire_eq,
+    },
 };
 
 fn stream(id: u32) -> StreamId {
@@ -47,8 +53,14 @@ fn increment(count: u64) -> DecoderInstruction<()> {
     })
 }
 
-fn allow_all_table(capacity: u32) -> EncoderTable<AllowAllPolicy> {
-    let mut table = EncoderTable::new(VarInt::from_u32(capacity), AllowAllPolicy);
+type Ring = RingRecordQueue<EncoderEntryMeta>;
+
+fn new_table<P>(capacity: VarInt, policy: P) -> EncoderTable<P, Ring> {
+    EncoderTable::new(capacity, policy)
+}
+
+fn allow_all_table(capacity: u32) -> EncoderTable<AllowAllPolicy, Ring> {
+    let mut table = new_table(VarInt::from_u32(capacity), AllowAllPolicy);
     table.apply_peer_settings(VarInt::from_u32(capacity));
     table
 }
@@ -152,7 +164,7 @@ where
 
 #[test]
 fn the_encoder_has_inserted_nothing_to_be_known_received() {
-    let table = EncoderTable::new(VarInt::from_u32(4096), NameListPolicy::default());
+    let table = new_table(VarInt::from_u32(4096), NameListPolicy::default());
     assert_eq!(table.inserted(), InsertCount::ZERO);
     assert_eq!(table.known_received(), InsertCount::ZERO);
     assert_eq!(table.capacity(), VarInt::ZERO);
@@ -161,7 +173,7 @@ fn the_encoder_has_inserted_nothing_to_be_known_received() {
 
 #[test]
 fn apply_peer_settings_negotiates_capacity_and_suppresses_below_32() {
-    let mut low = EncoderTable::new(VarInt::from_u32(1024), NameListPolicy::default());
+    let mut low = new_table(VarInt::from_u32(1024), NameListPolicy::default());
     assert_eq!(
         low.apply_peer_settings(VarInt::from_u32(31)),
         None,
@@ -169,7 +181,7 @@ fn apply_peer_settings_negotiates_capacity_and_suppresses_below_32() {
     );
     assert_eq!(low.capacity(), VarInt::ZERO);
 
-    let mut negotiated = EncoderTable::new(VarInt::from_u32(1024), NameListPolicy::default());
+    let mut negotiated = new_table(VarInt::from_u32(1024), NameListPolicy::default());
     assert_eq!(
         negotiated.apply_peer_settings(VarInt::from_u32(4096)),
         Some(VarInt::from_u32(1024))
@@ -257,7 +269,7 @@ fn decoder_stores_raw_literals_outside_the_receive_buffer() {
 #[test]
 fn dynamic_lookups_respect_acknowledgments_at_every_split() {
     fn check(
-        encoder: &EncoderTable<AllowAllPolicy>,
+        encoder: &EncoderTable<AllowAllPolicy, Ring>,
         newest_known_name: Option<AbsoluteIndex>,
         known_exact: [Option<AbsoluteIndex>; 3],
     ) {
@@ -359,7 +371,7 @@ fn dynamic_lookups_borrow_the_remainder_of_advanced_chains() {
 fn deduplicates_unacknowledged_and_respects_allow_insert_and_policy() {
     let policy = NameListPolicy::new([Bytes::from_static(b"x-ok")])
         .with_max_entry_divisor(NonZeroU64::new(1).unwrap());
-    let mut encoder = EncoderTable::new(VarInt::from_u32(256), policy);
+    let mut encoder = new_table(VarInt::from_u32(256), policy);
     encoder.apply_peer_settings(VarInt::from_u32(256));
 
     assert!(encoder.try_insert(b"x-ok", b"val", false).is_none());
@@ -386,7 +398,7 @@ fn insertion_checks_capacity_and_policy_before_copying_segmented_fields() {
     };
     let entry_size = 32 + name_data.len() as u32 + value_data.len() as u32;
     let capacity = VarInt::from_u32(entry_size);
-    let mut encoder = EncoderTable::new(
+    let mut encoder = new_table(
         capacity,
         InspectCandidate {
             allow: false,
@@ -404,10 +416,10 @@ fn insertion_checks_capacity_and_policy_before_copying_segmented_fields() {
     assert_eq!(encoder.size(), 0);
 
     encoder.policy.allow = true;
-    let inserted = encoder.try_insert(&name, &value, true).unwrap();
-    let entry = encoder.entries.front().unwrap();
-    assert_eq!(entry.name.as_ptr(), inserted.name.as_ptr());
-    assert_eq!(entry.value.as_ptr(), inserted.value.as_ptr());
+    assert!(encoder.try_insert(&name, &value, true).is_some());
+    let entry = encoder.entries.get(0).unwrap();
+    assert_eq!(entry.meta.name_len, name_data.len());
+    assert_eq!(entry.bytes.chunk(), b"x-keyValue!".as_slice());
     assert_eq!(encoder.size(), capacity.get());
     assert!(encoder.has_exact(&name, &value));
     assert!(encoder.try_insert(&name, &value, true).is_none());
@@ -417,30 +429,29 @@ fn insertion_checks_capacity_and_policy_before_copying_segmented_fields() {
 }
 
 #[test]
-fn insertion_shares_existing_bytes_with_the_table_entry() {
+fn insertion_copies_the_name_and_value_out_of_the_input() {
     let mut encoder = allow_all_table(64);
     let name_bytes = b"x-custom";
     let value_bytes = b"Value";
-    let pointers = {
-        let name_range = 128..128 + name_bytes.len();
-        let value_range = 256..256 + value_bytes.len();
-        let mut backing = vec![0; 4096];
-        backing[name_range.clone()].copy_from_slice(name_bytes);
-        backing[value_range.clone()].copy_from_slice(value_bytes);
-        let backing = Bytes::from(backing);
-        let name = backing.slice(name_range);
-        let value = backing.slice(value_range);
+    let (name_range, value_range) = (128..128 + name_bytes.len(), 256..256 + value_bytes.len());
+    let mut backing = vec![0; 4096];
+    backing[name_range.clone()].copy_from_slice(name_bytes);
+    backing[value_range.clone()].copy_from_slice(value_bytes);
+    let backing = Bytes::from(backing);
+    let name = backing.slice(name_range);
+    let value = backing.slice(value_range);
 
-        assert!(encoder.try_insert(&name, &value, true).is_some());
-        (name.as_ptr(), value.as_ptr())
-    };
+    assert!(encoder.try_insert(&name, &value, true).is_some());
 
-    let entry = encoder.entries.front().unwrap();
-    assert_eq!((entry.name.as_ptr(), entry.value.as_ptr()), pointers);
-    assert_eq!(entry.name.as_ref(), name_bytes);
-    assert_eq!(entry.value.as_ref(), value_bytes);
+    // the entry is bytes of the table, in the record queue
+    let entry = encoder.entries.get(0).unwrap();
+    let addresses = backing.as_ptr_range();
+    assert!(!addresses.contains(&entry.bytes.chunk().as_ptr()));
+    assert_eq!(entry.meta.name_len, name_bytes.len());
+    assert_eq!(entry.bytes.chunk(), b"x-customValue".as_slice());
     let entry_size = 32 + (name_bytes.len() + value_bytes.len()) as u64;
     assert_eq!(encoder.size(), entry_size);
+    assert!(encoder.has_exact(name_bytes, value_bytes));
 
     encoder.apply(&increment(1)).unwrap();
     assert!(encoder.try_insert(b"x", b"1", true).is_some());
@@ -465,7 +476,7 @@ fn insertion_waits_for_every_evicted_entry_to_be_acknowledged_before_asking_poli
 
     // Two 34-byte entries fill the table. The 35-byte candidate needs both gone.
     let capacity = VarInt::from_u32(68);
-    let mut encoder = EncoderTable::new(capacity, CountingPolicy { calls: 0 });
+    let mut encoder = new_table(capacity, CountingPolicy { calls: 0 });
     assert_eq!(encoder.apply_peer_settings(capacity), Some(capacity));
     assert!(encoder.try_insert(b"a", b"1", true).is_some());
     assert!(encoder.try_insert(b"b", b"2", true).is_some());

@@ -50,6 +50,7 @@ dependencies = [
  "iku_pseudo_headers",
  "iku_semantics",
  "iku_uri",
+ "nitori_buffer",
  "nitori_bytes",
  "nitori_call",
  "nitori_clock",
@@ -226,6 +227,15 @@ dependencies = [
  "nitori_call",
  "nitori_codec",
  "nitori_io",
+ "snafu",
+]
+
+[[package]]
+name = "nitori_buffer"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=ffed1e4cc8389c1057c99971920f6bf1cd39cd4c#ffed1e4cc8389c1057c99971920f6bf1cd39cd4c"
+dependencies = [
+ "bytes",
  "snafu",
 ]
 

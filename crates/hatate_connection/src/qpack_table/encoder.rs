@@ -4,6 +4,7 @@
 //!
 //! [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
 //! [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
+mod entries;
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +13,7 @@ use alloc::{
     vec::Vec,
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Buf;
 use hatate_qpack::{
     decoder_instruction::DecoderInstruction,
     encoder_instruction::{
@@ -24,13 +25,18 @@ use hatate_qpack::{
     static_table,
     string_literal::StringLiteral,
 };
+use nitori_buffer::record_queue::Record;
 use nitori_bytes::AsBuf;
 use nitori_codec::{KnownLen, Widen};
 use nitori_io::Value;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-use super::{encoder_instructions::WriteEncoderInstructionHostExt as _, wire_eq};
+pub use entries::EncoderEntryMeta;
+pub(crate) use entries::EncoderStore;
+use entries::{entry_eq, name_eq};
+
+use super::encoder_instructions::WriteEncoderInstructionHostExt as _;
 use crate::{
     policy::{DynamicTablePolicy, InsertCandidate},
     quic::StreamId,
@@ -73,16 +79,6 @@ pub enum DecoderInstructionError {
     },
 }
 
-/// An entry stored in this endpoint's encoder dynamic table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct EncoderEntry {
-    absolute_index: AbsoluteIndex,
-    name: Bytes,
-    value: Bytes,
-    size: u64,
-    ref_count: usize,
-}
-
 /// Opaque monotonic token identifying an unacknowledged [`OutstandingSection`]
 /// so a failed or cancelled write only rolls back the section it registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,13 +98,26 @@ struct OutstandingSection {
 
 /// The state of this endpoint's encoder dynamic table, outstanding section
 /// ledger, and insertion policy.
+///
+/// The names and values of the entries are copied into `entries`, a record
+/// queue of the host's choosing, so that an entry holds nothing of the
+/// allocation its field arrived in. The queue holds the entries that still
+/// have their bytes, oldest first; `unstored` holds the sizes of the oldest
+/// entries of the table that the queue refused to take a newer entry beside,
+/// and so lost their bytes while the peer's decoder still holds them. They
+/// count in the size of the table, as the decoder counts them, so that the two
+/// tables evict the same entries ([RFC 9204 §3.2.2]), and they are never
+/// found or referred to. The next insertion that evicts evicts them first.
+///
+/// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
 #[derive(Debug)]
-pub(crate) struct EncoderTable<P> {
+pub(crate) struct EncoderTable<P, S> {
     configured_max_capacity: VarInt,
     peer_max_capacity: Option<VarInt>,
     capacity: VarInt,
     size: u64,
-    entries: VecDeque<EncoderEntry>,
+    entries: S,
+    unstored: VecDeque<u64>,
     inserted: InsertCount,
     known_received: InsertCount,
     next_section_token: u64,
@@ -116,16 +125,18 @@ pub(crate) struct EncoderTable<P> {
     policy: P,
 }
 
-impl<P> EncoderTable<P> {
+impl<P, S: EncoderStore> EncoderTable<P, S> {
     /// Creates an empty encoder table bounded by `configured_max_capacity` and
-    /// governed by `policy`.
-    pub(crate) const fn new(configured_max_capacity: VarInt, policy: P) -> Self {
+    /// governed by `policy`. Its storage holds nothing until the capacity is
+    /// negotiated.
+    pub(crate) fn new(configured_max_capacity: VarInt, policy: P) -> Self {
         Self {
             configured_max_capacity,
             peer_max_capacity: None,
             capacity: VarInt::ZERO,
             size: 0,
-            entries: VecDeque::new(),
+            entries: S::with_byte_capacity(0),
+            unstored: VecDeque::new(),
             inserted: InsertCount::ZERO,
             known_received: InsertCount::ZERO,
             next_section_token: 0,
@@ -169,7 +180,9 @@ impl<P> EncoderTable<P> {
     ///
     /// Returns `Some(target)` when the negotiated capacity is at least 32
     /// octets and a `SetDynamicTableCapacity` instruction should be sent;
-    /// otherwise keeps capacity at zero and returns `None`.
+    /// otherwise keeps capacity at zero and returns `None`. The storage is
+    /// built for the negotiated capacity: the bytes of the entries are at
+    /// most the size of the table.
     pub(crate) fn apply_peer_settings(
         &mut self,
         peer_max_table_capacity: VarInt,
@@ -179,6 +192,9 @@ impl<P> EncoderTable<P> {
         let target = peer_max_table_capacity.min(self.configured_max_capacity);
         if target.get() >= MIN_USEFUL_CAPACITY {
             self.capacity = target;
+            // the table is empty: nothing was inserted at capacity zero
+            self.entries =
+                S::with_byte_capacity(usize::try_from(target.get()).unwrap_or(usize::MAX));
             Some(target)
         } else {
             self.capacity = VarInt::ZERO;
@@ -242,6 +258,23 @@ impl<P> EncoderTable<P> {
         }
     }
 
+    /// The entries that still have their bytes, from newest to oldest, with
+    /// their absolute indices.
+    fn newest_first(
+        &self,
+    ) -> impl Iterator<Item = (AbsoluteIndex, Record<&EncoderEntryMeta, S::RecordBytes<'_>>)> {
+        let oldest = self.oldest_stored();
+        (0..self.entries.len()).rev().filter_map(move |position| {
+            let record = self.entries.get(position)?;
+            Some((AbsoluteIndex::new(oldest + position as u64), record))
+        })
+    }
+
+    /// The absolute index of the oldest entry that has its bytes.
+    fn oldest_stored(&self) -> u64 {
+        self.inserted.get() - self.entries.len() as u64
+    }
+
     /// Searches acknowledged entries (`abs_idx < known_received`) from newest
     /// to oldest for an exact `(name, value)` match.
     pub(crate) fn find_known_exact(
@@ -249,27 +282,20 @@ impl<P> EncoderTable<P> {
         name: &(impl AsBuf + ?Sized),
         value: &(impl AsBuf + ?Sized),
     ) -> Option<AbsoluteIndex> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.absolute_index.is_before(self.known_received)
-                    && wire_eq(name, &entry.name)
-                    && wire_eq(value, &entry.value)
-            })
-            .map(|entry| entry.absolute_index)
+        self.newest_first().find_map(|(index, record)| {
+            (index.is_before(self.known_received)
+                && entry_eq(name, value, record.meta, record.bytes))
+            .then_some(index)
+        })
     }
 
     /// Searches acknowledged entries (`abs_idx < known_received`) from newest
     /// to oldest for a matching `name`.
     pub(crate) fn find_known_name(&self, name: &(impl AsBuf + ?Sized)) -> Option<AbsoluteIndex> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.absolute_index.is_before(self.known_received) && wire_eq(name, &entry.name)
-            })
-            .map(|entry| entry.absolute_index)
+        self.newest_first().find_map(|(index, record)| {
+            (index.is_before(self.known_received) && name_eq(name, record.meta, record.bytes))
+                .then_some(index)
+        })
     }
 
     /// Returns whether any entry currently in the dynamic table (including the
@@ -279,19 +305,15 @@ impl<P> EncoderTable<P> {
         name: &(impl AsBuf + ?Sized),
         value: &(impl AsBuf + ?Sized),
     ) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| wire_eq(name, &entry.name) && wire_eq(value, &entry.value))
+        self.newest_first()
+            .any(|(_, record)| entry_eq(name, value, record.meta, record.bytes))
     }
 
     /// Searches all live entries (including unacknowledged ones) from newest to
     /// oldest for a matching `name`.
     pub(crate) fn find_any_name(&self, name: &(impl AsBuf + ?Sized)) -> Option<AbsoluteIndex> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| wire_eq(name, &entry.name))
-            .map(|entry| entry.absolute_index)
+        self.newest_first()
+            .find_map(|(index, record)| name_eq(name, record.meta, record.bytes).then_some(index))
     }
 
     /// Increments the reference count of `index` while encoding a field
@@ -368,29 +390,36 @@ impl<P> EncoderTable<P> {
         }
     }
 
-    fn entry_mut(&mut self, index: AbsoluteIndex) -> Option<&mut EncoderEntry> {
-        let oldest = self.inserted.get() - self.entries.len() as u64;
-        let offset = usize::try_from(index.get().checked_sub(oldest)?).ok()?;
-        self.entries.get_mut(offset)
+    /// The metadata of the entry `index`, when it still has its bytes: an
+    /// entry that lost them cannot be referred to.
+    fn entry_mut(&mut self, index: AbsoluteIndex) -> Option<&mut EncoderEntryMeta> {
+        let offset = usize::try_from(index.get().checked_sub(self.oldest_stored())?).ok()?;
+        self.entries.meta_mut(offset)
     }
 }
 
-/// The instruction and the bytes shared with the pending literal. The
-/// newly inserted entry cannot be referenced by this field section yet.
+/// The instruction that inserts an entry. The newly inserted entry cannot be
+/// referenced by this field section yet, so the field is written as a
+/// literal, like any field the table does not give.
 pub(super) struct Insertion {
     pub(super) instruction: Vec<u8>,
-    pub(super) name: Bytes,
-    pub(super) value: Bytes,
 }
 
-impl<P: DynamicTablePolicy> EncoderTable<P> {
+impl<P: DynamicTablePolicy, S: EncoderStore> EncoderTable<P, S> {
     /// Attempts to insert `(name, value)` into the dynamic table if
     /// `allow_insert` is `true`, any necessary evictions are permitted by
     /// [RFC 9204 §2.1.1], the policy approves, and the resulting encoder
     /// instruction fits the peer's `EncoderStreamLimits`.
     ///
-    /// Returns the instruction and shared field bytes on success. On failure,
-    /// returns `None` without evicting or inserting entries.
+    /// Returns the instruction on success. On failure, returns `None` without
+    /// inserting an entry and without evicting one from the table of the peer's
+    /// decoder: no instruction is sent. The name and the value are copied into
+    /// the storage of the table, and nothing of them is kept besides that.
+    ///
+    /// A storage that does not take the entry, because the space its records
+    /// leave unused is too much, has already dropped the bytes of the entries
+    /// evicted to make room. They stay in the size of the table, without
+    /// bytes, until a later insertion evicts them.
     ///
     /// [RFC 9204 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.1
     pub(super) fn try_insert(
@@ -420,17 +449,34 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
 
         // Check the whole FIFO eviction prefix before asking the policy.
         // Each insertion must be acknowledged, with no outstanding references.
+        // The entries without bytes come first; they were acknowledged and
+        // unreferenced when they lost their bytes.
         let mut free = self.capacity.get() - self.size;
-        let mut evict_count = 0usize;
-        for entry in &self.entries {
+        let mut evict_unstored = 0usize;
+        for &size in &self.unstored {
             if free >= entry_size_u64 {
                 break;
             }
-            if !entry.absolute_index.is_before(self.known_received) || entry.ref_count > 0 {
+            free += size;
+            evict_unstored += 1;
+        }
+        let mut evict_stored = 0usize;
+        let oldest = self.oldest_stored();
+        for position in 0..self.entries.len() {
+            if free >= entry_size_u64 {
+                break;
+            }
+            let record = self
+                .entries
+                .get(position)
+                .expect("the position is below the length");
+            if !AbsoluteIndex::new(oldest + position as u64).is_before(self.known_received)
+                || record.meta.ref_count > 0
+            {
                 return None;
             }
-            free += entry.size;
-            evict_count += 1;
+            free += record.meta.size;
+            evict_stored += 1;
         }
         if free < entry_size_u64 {
             return None;
@@ -443,9 +489,9 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
         }
 
         let peer_max = self.peer_max_capacity?;
-        let name = name_bytes.copy_to_bytes(name_len);
-        let value = value_bytes.copy_to_bytes(value_len);
-        let instruction = self.build_insert_instruction(&name, &value)?;
+        let name_contiguous = name_bytes.copy_to_bytes(name_len);
+        let value_contiguous = value_bytes.copy_to_bytes(value_len);
+        let instruction = self.build_insert_instruction(&name_contiguous, &value_contiguous)?;
         let mut encoded = Vec::new();
         encoded
             .sync_write_encoder_instruction_unpin(
@@ -454,28 +500,50 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
             )
             .ok()?;
 
-        // Commit eviction and insertion only after encoding succeeded.
-        for _ in 0..evict_count {
+        // Commit eviction and insertion only after encoding succeeded. The
+        // storage gives the space of the evicted entries back before it takes
+        // the new one.
+        let mut evicted_stored = Vec::with_capacity(evict_stored);
+        for _ in 0..evict_stored {
             let evicted = self
                 .entries
-                .pop_front()
-                .expect("evict_count bounded by entries.len()");
-            self.size -= evicted.size;
+                .discard_front()
+                .expect("evict_stored bounded by the entries");
+            evicted_stored.push(evicted.size);
         }
-        let absolute_index = AbsoluteIndex::new(self.inserted.get());
-        self.entries.push_back(EncoderEntry {
-            absolute_index,
-            name: name.clone(),
-            value: value.clone(),
-            size: entry_size_u64,
-            ref_count: 0,
-        });
+        let pushed = self.entries.push_with(
+            EncoderEntryMeta::new(name_len, entry_size_u64),
+            name_len + value_len,
+            |writer| {
+                // the writer has room for exactly the name and the value; a
+                // failure leaves the record incomplete, which `push_with`
+                // reports
+                let name_written = writer.put_slice(&name_contiguous);
+                let value_written = writer.put_slice(&value_contiguous);
+                debug_assert!(
+                    name_written.is_ok() && value_written.is_ok(),
+                    "the writer has room for the name and the value"
+                );
+            },
+        );
+        if pushed.is_err() {
+            // The peer's decoder still holds the evicted entries, and an
+            // entry that was not sent is not inserted. Keep their sizes in
+            // the table, behind the entries that already lost their bytes.
+            self.unstored.extend(evicted_stored);
+            return None;
+        }
+        for _ in 0..evict_unstored {
+            self.size -= self
+                .unstored
+                .pop_front()
+                .expect("evict_unstored bounded by the entries without bytes");
+        }
+        self.size -= evicted_stored.iter().sum::<u64>();
         self.size += entry_size_u64;
         self.inserted = next_inserted;
         Some(Insertion {
             instruction: encoded,
-            name,
-            value,
         })
     }
 
