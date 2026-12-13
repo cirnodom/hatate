@@ -301,6 +301,38 @@ where
 }
 
 #[test]
+fn an_interrupted_write_takes_precedence_over_a_new_wire_limit() {
+    use core::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use nitori_call::OnReceiver;
+
+    let mut stream = EncoderStream::new(PausingSink::default(), EncoderStreamLimits::default());
+    let mut cx = Context::from_waker(Waker::noop());
+    let instruction = || SetDynamicTableCapacity {
+        capacity: plain(PrefixedField::shortest(PrefixedInt::from(220u8))),
+    };
+    {
+        let mut first = pin!(stream.write_instruction::<_, OnReceiver>(instruction()));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+    }
+    // No new instruction can start, even one that would itself be rejected
+    // before writing any bytes.
+    stream.set_limits(EncoderStreamLimits {
+        max_wire_len: 0,
+        max_decoded_len: 0,
+    });
+    assert!(matches!(
+        pin!(stream.write_instruction::<_, OnReceiver>(instruction())).poll(&mut cx),
+        Poll::Ready(Err(EncodeEncoderInstructionError::Interrupted))
+    ));
+    assert_eq!(stream.into_io().wire, [0x3f]);
+}
+
+#[test]
 fn dropped_write_before_the_first_octet_leaves_the_stream_at_the_boundary() {
     use core::{
         future::Future,
