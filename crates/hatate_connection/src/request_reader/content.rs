@@ -1,9 +1,8 @@
 //! What the content of a message is, as its head says.
+use crate::method_slot::MethodClass;
 use iku_semantics::{
     content_length::ContentLength,
-    head::{RequestHead, ResponseHead},
-    method::Method,
-    status::StatusClass,
+    status::{StatusClass, StatusCode},
 };
 
 /// What the content of the stream a [`RequestStreamReader`] reads is.
@@ -34,15 +33,12 @@ pub(super) enum Content {
 /// its head announces.
 ///
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-pub(super) fn request_content(head: &RequestHead) -> Content {
-    if *head.method() == Method::CONNECT {
+pub(super) fn request_content(method: MethodClass, length: Option<ContentLength>) -> Content {
+    if method == MethodClass::Connect {
         Content::Tunnel
     } else {
         Content::Message {
-            announced: ContentLength::from_fields(head.fields())
-                .ok()
-                .flatten()
-                .map(ContentLength::get),
+            announced: length.map(ContentLength::get),
         }
     }
 }
@@ -54,19 +50,18 @@ pub(super) fn request_content(head: &RequestHead) -> Content {
 ///
 /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-pub(super) fn response_content(method: &Method, head: &ResponseHead) -> Content {
-    let status = head.status();
-    if *method == Method::CONNECT && status.class() == StatusClass::Successful {
+pub(super) fn response_content(
+    method: MethodClass,
+    status: StatusCode,
+    length: Option<ContentLength>,
+) -> Content {
+    if method == MethodClass::Connect && status.class() == StatusClass::Successful {
         return Content::Tunnel;
     }
-    let without_content = *method == Method::HEAD || status.get() == 204 || status.get() == 304;
-    if without_content {
+    if method == MethodClass::Head || matches!(status.get(), 204 | 304) {
         return Content::Message { announced: None };
     }
     Content::Message {
-        announced: ContentLength::from_fields(head.fields())
-            .ok()
-            .flatten()
-            .map(ContentLength::get),
+        announced: length.map(ContentLength::get),
     }
 }

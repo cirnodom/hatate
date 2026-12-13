@@ -1,15 +1,25 @@
-//! Builders of field sections for the tests of this module.
+//! Builders of field sections for the head tests.
 
+use crate::{RequestHead, ResponseHead};
 use alloc::vec::Vec;
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::field_line::FieldLine;
 use hatate_qpack::section::{EmptyTable, FieldSectionPayload, SectionPrefix};
 use hatate_qpack::string_literal::StringLiteral;
-use iku_semantics::field::{FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue};
-use iku_semantics::head::{RequestHead, ResponseHead};
+use iku_semantics::field::{
+    FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue, WithIndexing,
+};
 use nitori_codec::host::EncodeHostExt as _;
 
 use super::{DecodeHeadError, Decoded, MalformedMessageError};
+
+/// A pseudo-header with the default indexing policy.
+pub(crate) fn marked<T>(value: T) -> WithIndexing<T> {
+    WithIndexing {
+        value,
+        indexing: FieldIndexing::Allow,
+    }
+}
 
 /// A field section whose lines are literals with a literal name, written as
 /// given: the names can be anything, as can the order of the lines.

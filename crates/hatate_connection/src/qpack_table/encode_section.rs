@@ -16,7 +16,7 @@ use hatate_qpack::{
     string_literal::StringLiteral,
 };
 use hatate_wire::frame::{Frame, Http3FrameType, NewFrameError};
-use iku_semantics::field::FieldIndexing;
+use iku_semantics::field::{FieldIndexing, FieldLine as HttpFieldLine, FieldSection};
 use nitori_bytes::AsBuf;
 
 use super::{
@@ -25,7 +25,7 @@ use super::{
     wire_eq,
 };
 use crate::{
-    headers::{FlattenedField, Headers, flatten_headers},
+    headers::{FlattenedField, Headers, flatten_pseudo},
     policy::DynamicTablePolicy,
     quic::StreamId,
 };
@@ -102,20 +102,40 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
     ///
     /// On [`Frame::new`] failure (`TooLong`), releases any retained entries
     /// without recording an outstanding section or pushing encoder instructions.
-    pub(crate) fn encode_headers(
+    pub(crate) fn encode_headers<N: AsBuf, V: AsBuf>(
         &mut self,
         stream: StreamId,
-        headers: Headers,
+        headers: Headers<
+            FieldSection<HttpFieldLine<N, V>>,
+            impl Into<crate::protocol::WireRequest>,
+        >,
     ) -> Result<(HeadersFrame, Option<SectionToken>), u64> {
         let allow_insert = self.encoder_instructions.can_insert();
         let mut insert_batch = Vec::new();
         let mut referenced = Vec::new();
-        let entries = flatten_headers(headers);
-        let mut pending_lines = Vec::with_capacity(entries.len());
+        let pseudo = flatten_pseudo(headers.pseudo);
+        let mut pending_lines = Vec::with_capacity(pseudo.len() + headers.fields.len());
 
-        for field in entries {
+        for field in pseudo {
             pending_lines.push(self.encode_field(
                 field,
+                allow_insert,
+                &mut insert_batch,
+                &mut referenced,
+            ));
+        }
+        for HttpFieldLine {
+            name,
+            value,
+            indexing,
+        } in headers.fields
+        {
+            pending_lines.push(self.encode_field(
+                FlattenedField {
+                    name: name.into_bytes(),
+                    value: value.into_bytes(),
+                    indexing,
+                },
                 allow_insert,
                 &mut insert_batch,
                 &mut referenced,

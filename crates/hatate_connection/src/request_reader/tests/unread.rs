@@ -24,7 +24,7 @@ fn the_first_read_reads_the_first_frame_and_the_frames_follow() {
         else {
             panic!("a response head");
         };
-        assert_eq!(response.status.to_string(), status);
+        assert_eq!(response.value.to_string(), status);
     }
     assert_eq!(
         rig.run(read_frame(&mut reader)).unwrap(),

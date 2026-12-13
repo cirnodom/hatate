@@ -26,9 +26,11 @@ use hatate_qpack::{
         SectionStatus, read_section,
     },
 };
+use iku_semantics::field::FieldIndexing;
 use libfuzzer_sys::fuzz_target;
 use nitori_codec::host::DecodeHostExt as _;
 use sakuya_var_int::VarInt;
+use std::collections::BTreeMap;
 
 /// A table from the input, with its entries in a plain vector.
 struct Table {
@@ -104,13 +106,18 @@ fn is_default_sensitive(name: &[u8]) -> bool {
     )
 }
 
-/// The size of the section `payload` as RFC 9114 §4.2.2 counts it and each
-/// non-pseudo field's wire `(name, never_index)` flag, or `None` where a line
-/// does not decode or the section is blocked.
+struct Inspection {
+    size: u128,
+    // Pseudo-header order can change, but each policy belongs to its name.
+    pseudo: BTreeMap<Vec<u8>, bool>,
+    regular: Vec<WireFieldInfo>,
+}
+
+/// Inspect the decoded size and each field's wire policy independently.
 fn independent_inspect<T: DynamicTable<Bytes = Bytes>>(
     payload: &[u8],
     table: &T,
-) -> Option<(u128, Vec<WireFieldInfo>)> {
+) -> Option<Inspection> {
     let mut rest = payload;
     let prefix = rest.sync_decode_unpin::<SectionPrefix>().ok()?;
     let SectionStatus::Ready(section) =
@@ -119,30 +126,26 @@ fn independent_inspect<T: DynamicTable<Bytes = Bytes>>(
         return None;
     };
     let mut size = 0u128;
-    let mut regular_lines = Vec::new();
+    let mut regular = Vec::new();
+    let mut pseudo = BTreeMap::new();
     for field in section.fields {
         let field = field.ok()?;
         let name = field.name.as_ref();
         size += (name.len() + field.value.as_ref().len() + 32) as u128;
-        if !name.starts_with(b":") {
-            regular_lines.push(WireFieldInfo {
+        if name.starts_with(b":") {
+            pseudo.insert(name.to_vec(), is_never_index(&field.line));
+        } else {
+            regular.push(WireFieldInfo {
                 name: name.to_vec(),
                 never_index: is_never_index(&field.line),
             });
         }
     }
-    Some((size, regular_lines))
-}
-
-fn sample_indexing(never: bool) -> hatate_connection::Headers {
-    let first_byte = if never { 0x31 } else { 0x21 };
-    let wire = Bytes::copy_from_slice(&[0x00, 0x00, first_byte, b'x', 0x01, b'v']);
-    let HeadersOutcome::Ready { headers, .. } =
-        decode_headers(HeadersKind::Trailers, wire, usize::MAX, &EmptyTable)
-    else {
-        panic!("sample trailers must decode");
-    };
-    headers
+    Some(Inspection {
+        size,
+        regular,
+        pseudo,
+    })
 }
 
 fn check(
@@ -159,7 +162,11 @@ fn check(
         HeadersOutcome::Malformed { .. } => None,
         _ => return,
     };
-    let (size, wire_regular) = independent_inspect(payload, table)
+    let Inspection {
+        size,
+        regular: wire_regular,
+        pseudo,
+    } = independent_inspect(payload, table)
         .expect("headers were read from a section that does not decode");
     assert!(size <= limit as u128, "size {size} over limit {limit}");
     let Some(headers) = headers else {
@@ -167,13 +174,8 @@ fn check(
     };
     assert_eq!(headers.pseudo.kind(), kind);
 
-    let never_indexing = sample_indexing(true).fields.iter().next().unwrap().indexing;
-    let allow_indexing = sample_indexing(false)
-        .fields
-        .iter()
-        .next()
-        .unwrap()
-        .indexing;
+    let never_indexing = FieldIndexing::Never;
+    let allow_indexing = FieldIndexing::Allow;
     assert_eq!(headers.fields.len(), wire_regular.len());
     for (decoded_line, wire_info) in headers.fields.iter().zip(&wire_regular) {
         let expected = if wire_info.never_index || is_default_sensitive(&wire_info.name) {
@@ -187,8 +189,13 @@ fn check(
     let mut written = BytesMut::new();
     encode_headers(&headers, &mut written);
     let written = written.freeze();
-    let (_, written_regular) = independent_inspect(&written, &EmptyTable)
+    let Inspection {
+        regular: written_regular,
+        pseudo: written_pseudo,
+        ..
+    } = independent_inspect(&written, &EmptyTable)
         .expect("encoded headers must decode against empty table");
+    assert_eq!(written_pseudo, pseudo);
     assert_eq!(written_regular.len(), headers.fields.len());
     for (decoded_line, written_info) in headers.fields.iter().zip(&written_regular) {
         assert_eq!(
@@ -214,8 +221,13 @@ fn check(
         let mut never_written = BytesMut::new();
         encode_headers(&all_never, &mut never_written);
         let never_written = never_written.freeze();
-        let (_, never_wire) = independent_inspect(&never_written, &EmptyTable)
+        let Inspection {
+            regular: never_wire,
+            pseudo: never_pseudo,
+            ..
+        } = independent_inspect(&never_written, &EmptyTable)
             .expect("never-indexed headers must decode against empty table");
+        assert_eq!(never_pseudo, pseudo);
         assert!(never_wire.iter().all(|info| info.never_index));
         match decode_headers(kind, never_written.clone(), usize::MAX, &EmptyTable) {
             HeadersOutcome::Ready {

@@ -18,7 +18,6 @@ use hatate_qpack::{
 use iku_semantics::{
     field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
@@ -30,9 +29,10 @@ use sakuya_var_int::VarInt;
 
 use super::*;
 use crate::{
-    Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders, ResponsePseudoHeaders,
+    Headers, HeadersKind, PseudoHeaders, RequestPseudoHeaders,
     policy::{DynamicTablePolicy, InsertCandidate},
     qpack_table::decoder::{DecoderTable, EntryBytes},
+    request_reader::tests::marked,
     test_support::{HeadersOutcome, decode_headers},
 };
 
@@ -178,10 +178,10 @@ fn get_headers(extra: &[(&'static str, &'static str, FieldIndexing)]) -> Headers
     }
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme: Scheme::HTTPS,
-            authority: Some(Authority::new(b"example.com").unwrap()),
-            path: PathAndQuery::from_static("/").unwrap(),
+            method: marked(Method::GET),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(Authority::new(b"example.com").unwrap())),
+            path: marked(PathAndQuery::from_static("/").unwrap()),
         }),
         fields,
     }
@@ -591,36 +591,28 @@ fn repeated_reference_in_same_section_retains_once_and_blocks_eviction_in_same_s
 }
 
 #[test]
-fn flattened_pseudo_headers_match_all_request_and_response_forms() {
+fn flattened_pseudo_headers_match_the_base_request_and_response_forms() {
     let (mut tables, decoder, _) = setup_tables(0);
     let forms = [
         get_headers(&[("accept", "*/*", FieldIndexing::Allow)]),
         Headers {
             pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
-                scheme: Scheme::HTTPS,
-                authority: Some(Authority::new(b"example.com").unwrap()),
+                method_indexing: FieldIndexing::Allow,
+                scheme: marked(Scheme::HTTPS),
+                authority: Some(marked(Authority::new(b"example.com").unwrap())),
+                path_indexing: FieldIndexing::Allow,
             }),
             fields: FieldSection::new(),
         },
         Headers {
             pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Connect {
-                authority: Authority::new(b"example.com:443").unwrap(),
+                method_indexing: FieldIndexing::Allow,
+                authority: marked(Authority::new(b"example.com:443").unwrap()),
             }),
             fields: FieldSection::new(),
         },
         Headers {
-            pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect {
-                protocol: Protocol::from_static("websocket").unwrap(),
-                scheme: Scheme::HTTPS,
-                authority: Some(Authority::new(b"example.com").unwrap()),
-                path: PathAndQuery::from_static("/chat").unwrap(),
-            }),
-            fields: FieldSection::new(),
-        },
-        Headers {
-            pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
-                status: StatusCode::new(200).unwrap(),
-            }),
+            pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
             fields: FieldSection::new(),
         },
     ];

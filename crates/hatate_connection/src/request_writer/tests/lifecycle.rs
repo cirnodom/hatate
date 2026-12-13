@@ -367,6 +367,14 @@ fn a_connection_that_ended_is_what_fails_the_write() {
         matches!(error, WriteRequestStreamError::ConnectionEnded { .. }),
         "{error:?}"
     );
+    // A second response is invalid here, but the connection has already ended.
+    let error = rig
+        .run(open.writer.write_headers(&response(200, &[])))
+        .unwrap_err();
+    assert!(
+        matches!(error, WriteRequestStreamError::ConnectionEnded { .. }),
+        "{error:?}"
+    );
     let error = open.writer.finish().unwrap_err();
     assert!(
         matches!(error, FinishRequestStreamError::ConnectionEnded { .. }),
@@ -431,7 +439,7 @@ impl WithMethod for Headers {
         if let PseudoHeaders::Request(RequestPseudoHeaders::Standard { method, .. }) =
             &mut self.pseudo
         {
-            *method = new;
+            method.value = new;
         }
         self
     }

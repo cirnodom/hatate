@@ -47,6 +47,7 @@ dependencies = [
  "hatate_qpack",
  "hatate_wire",
  "hatate_wire_qpack",
+ "iku_pseudo_headers",
  "iku_semantics",
  "iku_uri",
  "nitori_bytes",
@@ -58,6 +59,25 @@ dependencies = [
  "nitori_sync",
  "sakuya_var_int",
  "snafu",
+]
+
+[[package]]
+name = "hatate_connection_extended_connect"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "frunk_core",
+ "hatate_connection",
+ "hatate_qpack",
+ "hatate_wire",
+ "hatate_wire_extended_connect",
+ "iku_pseudo_headers",
+ "iku_pseudo_headers_extended_connect",
+ "iku_semantics",
+ "iku_semantics_extended_connect",
+ "iku_uri",
+ "nitori_codec",
+ "nitori_driver",
 ]
 
 [[package]]
@@ -139,21 +159,73 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "iku_pseudo_headers"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=40246894b3557a63f3ce8318cefe5dfa75310e2d#40246894b3557a63f3ce8318cefe5dfa75310e2d"
+dependencies = [
+ "bytes",
+ "iku_semantics",
+ "iku_uri",
+ "nitori_bytes",
+ "nitori_call",
+ "nitori_codec",
+ "nitori_hetero",
+ "nitori_io",
+ "snafu",
+]
+
+[[package]]
+name = "iku_pseudo_headers_extended_connect"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=40246894b3557a63f3ce8318cefe5dfa75310e2d#40246894b3557a63f3ce8318cefe5dfa75310e2d"
+dependencies = [
+ "bytes",
+ "iku_pseudo_headers",
+ "iku_semantics",
+ "iku_semantics_extended_connect",
+ "iku_uri",
+ "nitori_bytes",
+ "nitori_hetero",
+ "snafu",
+]
+
+[[package]]
 name = "iku_semantics"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=4c97dd32efc6decc7321dfe6b89b8a6d585b601f#4c97dd32efc6decc7321dfe6b89b8a6d585b601f"
+source = "git+https://github.com/opengensokyonet/iku?rev=40246894b3557a63f3ce8318cefe5dfa75310e2d#40246894b3557a63f3ce8318cefe5dfa75310e2d"
 dependencies = [
  "bytes",
  "iku_uri",
+ "nitori_bytes",
+ "nitori_call",
+ "nitori_codec",
+ "nitori_hetero",
+ "nitori_io",
+ "nitori_iter",
  "snafu",
+]
+
+[[package]]
+name = "iku_semantics_extended_connect"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/iku?rev=40246894b3557a63f3ce8318cefe5dfa75310e2d#40246894b3557a63f3ce8318cefe5dfa75310e2d"
+dependencies = [
+ "bytes",
+ "iku_semantics",
+ "nitori_bytes",
+ "nitori_hetero",
 ]
 
 [[package]]
 name = "iku_uri"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=4c97dd32efc6decc7321dfe6b89b8a6d585b601f#4c97dd32efc6decc7321dfe6b89b8a6d585b601f"
+source = "git+https://github.com/opengensokyonet/iku?rev=40246894b3557a63f3ce8318cefe5dfa75310e2d#40246894b3557a63f3ce8318cefe5dfa75310e2d"
 dependencies = [
  "bytes",
+ "nitori_bytes",
+ "nitori_call",
+ "nitori_codec",
+ "nitori_io",
  "snafu",
 ]
 
@@ -242,6 +314,11 @@ dependencies = [
  "pin-project-lite",
  "snafu",
 ]
+
+[[package]]
+name = "nitori_iter"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/nitori?rev=279e8819f440295fe3cc92688e5439deabaca8a4#279e8819f440295fe3cc92688e5439deabaca8a4"
 
 [[package]]
 name = "nitori_sync"

@@ -7,11 +7,7 @@
 //! that the reader hands out. The writing is the path that the writer of a
 //! request stream takes to write the payload of a HEADERS frame.
 
-use crate::head::{
-    DecodeHeadError, Decoded, decode_request_head_after_prefix, decode_response_head_after_prefix,
-    decode_trailers_after_prefix,
-};
-use crate::headers::{request_headers, response_headers, trailer_headers};
+use crate::head::{DecodeHeadError, Decoded, read_section_after_prefix};
 use crate::{Headers, HeadersKind};
 use bytes::{Bytes, BytesMut};
 use hatate_qpack::section::{DynamicTable, SectionPrefix};
@@ -112,20 +108,20 @@ pub fn decode_headers(
     let Ok(prefix) = payload.sync_decode_unpin::<SectionPrefix>() else {
         return HeadersOutcome::Failed(HeadersFailure::Prefix);
     };
-    match kind {
-        HeadersKind::Request => outcome(
-            decode_request_head_after_prefix(prefix, payload, maximum_size, table),
-            request_headers,
+    outcome(
+        read_section_after_prefix::<Headers, crate::Http>(
+            prefix,
+            payload,
+            maximum_size,
+            kind,
+            false,
+            table,
         ),
-        HeadersKind::Response => outcome(
-            decode_response_head_after_prefix(prefix, payload, maximum_size, table),
-            response_headers,
-        ),
-        HeadersKind::Trailers => outcome(
-            decode_trailers_after_prefix(prefix, payload, maximum_size, table),
-            trailer_headers,
-        ),
-    }
+        |received| {
+            let Ok(headers) = received.result;
+            headers
+        },
+    )
 }
 
 /// Writes `headers` as the payload of a HEADERS frame: the path that the

@@ -22,12 +22,14 @@
 //! [RFC 9204 §4.5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5
 
 mod request;
+#[cfg(test)]
 mod response;
 mod section;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
 mod trailers;
 
 use hatate_qpack::field_line;
@@ -36,7 +38,7 @@ use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use hatate_wire_qpack::QpackErrorCode;
 use iku_semantics::content_length::{ContentLength, ContentLengthError};
 use iku_semantics::field::{FieldNameError, FieldSection, FieldValueError};
-use iku_semantics::head::RequestHeadError;
+use iku_semantics::head::RequestControlError;
 use iku_semantics::host::HostFieldError;
 use iku_semantics::method::MethodError;
 use iku_semantics::protocol::ProtocolError;
@@ -45,27 +47,16 @@ use iku_semantics::target::MissingAuthorityError;
 use iku_uri::{AuthorityError, PathAndQueryError, SchemeError};
 use snafu::{ResultExt, Snafu};
 
-// The readers of the request streams read the prefix of a section on its own
-// ([`decode_request_head_after_prefix`] and the like), and the writers encode
-// the parts of a head ([`encode_request_headers`] and the like). What takes a
-// whole payload, or a whole head, is for the tests of this module.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use request::encode_request_headers;
-pub(crate) use request::{
-    ReceivedRequestHead, check_request_headers, decode_request_head_after_prefix,
-};
 #[cfg(test)]
-pub(crate) use request::{decode_request_head, encode_request_head};
-pub(crate) use response::decode_response_head_after_prefix;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use response::encode_response_headers;
+pub(crate) use request::{ReceivedRequestHead, decode_request_head, encode_request_head};
+pub(crate) use request::{check_extended_headers, check_request_headers};
 #[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
-#[cfg(test)]
-pub(crate) use trailers::decode_trailers;
-pub(crate) use trailers::decode_trailers_after_prefix;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use trailers::encode_trailers;
+pub(crate) use section::encode_headers;
+pub(crate) use section::{Message, read_section_after_prefix};
+#[cfg(test)]
+pub(crate) use trailers::{decode_trailers, encode_trailers};
 
 /// A field section read against the dynamic table, as the head or the
 /// trailers of a message: its value if the table has the entries the section
@@ -109,6 +100,7 @@ pub(crate) enum Decoded<T> {
     },
 }
 
+#[cfg(test)]
 impl<T> Decoded<T> {
     /// What the section is, made into something else by `make`, which can
     /// fail: the message is then malformed, and the section was read all the
@@ -215,7 +207,9 @@ impl ErrorCodeOf<ErrorCode> for DecodeHeadError {
 /// Checks that the Content-Length fields of a head have a valid length
 /// (RFC 9110 §8.6): the rule of a request and of a response that is read, and
 /// of those that are written. The trailers do not have it checked.
-pub(crate) fn check_content_length(fields: &FieldSection) -> Result<(), MalformedMessageError> {
+pub(crate) fn check_content_length(
+    fields: &FieldSection<impl iku_semantics::field::Field>,
+) -> Result<(), MalformedMessageError> {
     ContentLength::from_fields(fields).context(InvalidContentLengthSnafu)?;
     Ok(())
 }
@@ -322,10 +316,7 @@ pub enum MalformedMessageError {
     /// A request that is not a plain CONNECT has no `:scheme` (§4.3.1,
     /// RFC 9220 §3, RFC 8441 §4).
     ///
-    /// The rule of a plain request and that of an extended CONNECT (a request
-    /// with `:protocol`) are one variant: no endpoint of this crate enables
-    /// extended CONNECT yet ([`ProtocolNotEnabled`](Self::ProtocolNotEnabled)),
-    /// so the two are told apart when it is enabled.
+    /// The same rule also applies to an extended CONNECT request.
     #[snafu(display("the request has no :scheme"))]
     MissingScheme,
     /// `:scheme` is not a scheme (§4.3.1, RFC 3986 §3.1).
@@ -366,6 +357,9 @@ pub enum MalformedMessageError {
     /// `:authority` and the Host field differ (§4.3.1).
     #[snafu(display(":authority and the Host field differ"))]
     AuthorityHostMismatch,
+    /// An extended request must use CONNECT (RFC 8441 §4).
+    #[snafu(display("a request with :protocol must use CONNECT"))]
+    ProtocolWithoutConnect,
     /// `:protocol` is not a protocol (RFC 8441 §4, RFC 9220 §3).
     #[snafu(display(":protocol is not valid"))]
     InvalidProtocol {
@@ -393,7 +387,7 @@ pub enum MalformedMessageError {
     #[snafu(display("the method, target and protocol of the request do not agree"))]
     InconsistentRequest {
         /// The rule that they break.
-        source: RequestHeadError,
+        source: RequestControlError,
     },
     /// A response has no `:status` (§4.3.2).
     #[snafu(display("the response has no :status"))]

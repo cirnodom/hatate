@@ -5,19 +5,18 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use bytes::{Bytes, BytesMut};
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
-    field::{FieldName, FieldSection, FieldValue},
-    head::RequestHeadError,
+    field::{FieldIndexing, FieldName, FieldSection, FieldValue},
+    head::RequestControlError,
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 
 use super::*;
 use crate::{
-    HeadersKind, ReadRequestStreamError, RequestPseudoHeaders, ResponsePseudoHeaders,
+    HeadersKind, ReadRequestStreamError, RequestPseudoHeaders,
     method_slot::MethodSlot,
-    request_reader::tests::{Rig, Seen, Shared, read_frame},
+    request_reader::tests::{Rig, Seen, Shared, marked, read_frame},
     test_support::{
         MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream, MemoryWriteError,
     },
@@ -91,10 +90,10 @@ pub(crate) fn get(extra: &[(&'static str, &'static str)]) -> Headers {
 pub(crate) fn standard(method: Method, extra: &[(&'static str, &'static str)]) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method,
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
-            path: PathAndQuery::from_static("/").unwrap(),
+            method: marked(method),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(authority("example.com"))),
+            path: marked(PathAndQuery::from_static("/").unwrap()),
         }),
         fields: fields(extra),
     }
@@ -104,20 +103,8 @@ pub(crate) fn standard(method: Method, extra: &[(&'static str, &'static str)]) -
 pub(crate) fn connect() -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Connect {
-            authority: authority("example.com:443"),
-        }),
-        fields: fields(&[]),
-    }
-}
-
-/// The head of an extended CONNECT with `:protocol` `websocket`.
-pub(crate) fn extended_connect() -> Headers {
-    Headers {
-        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect {
-            protocol: Protocol::from_static("websocket").unwrap(),
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
-            path: PathAndQuery::from_static("/chat").unwrap(),
+            method_indexing: FieldIndexing::Allow,
+            authority: marked(authority("example.com:443")),
         }),
         fields: fields(&[]),
     }
@@ -126,9 +113,7 @@ pub(crate) fn extended_connect() -> Headers {
 /// A head of a response with the status `status` and the fields `extra`.
 pub(crate) fn response(status: u16, extra: &[(&'static str, &'static str)]) -> Headers {
     Headers {
-        pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
-            status: StatusCode::new(status).unwrap(),
-        }),
+        pseudo: PseudoHeaders::Response(marked(StatusCode::new(status).unwrap())),
         fields: fields(extra),
     }
 }

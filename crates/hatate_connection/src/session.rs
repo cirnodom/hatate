@@ -36,22 +36,22 @@ use nitori_io::calls::WriteAllHostExt as _;
 use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
-    config::ConnectionChoices,
+    ConnectionComposition,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
-    protocol::SettingList as Settings,
+    protocol::{Offer, Selected, Selection, SettingList as Settings},
     qpack_table::QpackTables,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
     state::{CloseReason, Closing, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
 
-type SettingItem = Setting<<Settings as SettingList>::Setting>;
+type SettingItem<P> = Setting<<Settings<P> as SettingList>::Setting>;
 
-fn setting<T: KeyedSetting, I>(value: T) -> SettingItem
+fn setting<P: Selection, T: KeyedSetting, I>(value: T) -> SettingItem<P>
 where
-    <Settings as SettingList>::Setting: CoprodInjector<Keyed<T>, I>,
+    <Settings<P> as SettingList>::Setting: CoprodInjector<Keyed<T>, I>,
 {
-    Setting::Known(<Settings as SettingList>::Setting::inject(Keyed::new(
+    Setting::Known(<Settings<P> as SettingList>::Setting::inject(Keyed::new(
         value,
     )))
 }
@@ -89,19 +89,26 @@ fn stream_type_bytes(ty: VarInt) -> Vec<u8> {
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
 /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
-fn control_stream_start(
+fn control_stream_start<P: Selection>(
     maximum_table_capacity: QpackMaxTableCapacity,
     maximum_blocked_streams: QpackBlockedStreams,
+    offer: Option<Offer<P>>,
 ) -> Vec<u8> {
-    let payload = SettingsPayload::<Settings>::new(alloc::vec![
-        setting(maximum_table_capacity),
-        setting(MaxFieldSectionSize::new(VarIntField::shortest(
+    let mut settings: Vec<SettingItem<P>> = alloc::vec![
+        setting::<P, _, _>(maximum_table_capacity),
+        setting::<P, _, _>(MaxFieldSectionSize::new(VarIntField::shortest(
             VarInt::from_u32(crate::MAXIMUM_FIELD_SECTION_SIZE)
         ))),
-        setting(maximum_blocked_streams),
-    ])
-    .expect("the settings do not repeat");
-    let frame: SettingsFrame<Settings> =
+        setting::<P, _, _>(maximum_blocked_streams),
+    ];
+    if let Some(setting) = offer {
+        use frunk_core::coproduct::Coproduct::Inr;
+        // The three settings of the HTTP part precede all extension slots.
+        settings.push(Setting::Known(Inr(Inr(Inr(setting)))));
+    }
+    let payload =
+        SettingsPayload::<Settings<P>>::new(settings).expect("the settings do not repeat");
+    let frame: SettingsFrame<Settings<P>> =
         Frame::new(SettingsFrameType, payload).expect("the settings fit a frame");
     let mut bytes = stream_type_bytes(Http3StreamType::Control.value());
     bytes
@@ -127,17 +134,17 @@ fn goaway_frame(id: GoawayId) -> Vec<u8> {
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for LocalStreams<T> {
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for LocalStreams<T> {
     type Needs = List![
-        Mut<Quic<T::Layer>>,
+        Mut<Quic<crate::LayerOf<T::Choices>>>,
         Mut<LocalSide>,
-        Ref<QpackTables<T::EncoderPolicy>>,
+        Ref<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
         Mut<Closing>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
-    fn start(_: &mut ConnectionStart<T>) -> Self {
-        LocalStreams::new()
+    fn start(start: &mut ConnectionStart<T>) -> Self {
+        LocalStreams::new(start.offer.take())
     }
 }
 
@@ -153,13 +160,14 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for LocalS
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 #[call]
 pub(crate) async fn local_streams<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<C = LocalStreams<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,
+    offer: Option<Offer<Selected<T>>>,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
-    let Err(error) = run_local_streams(host).await;
+    let Err(error) = run_local_streams(host, offer).await;
     host.with(|mut view| {
         let list_pat![_, _, _, closing] = view.needs();
         closing.fail(error);
@@ -169,10 +177,11 @@ pub(crate) async fn local_streams<
 /// Opens the control stream, writes SETTINGS, and writes GOAWAY frames until
 /// a write fails.
 async fn run_local_streams<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<C = LocalStreams<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,
+    offer: Option<Offer<Selected<T>>>,
 ) -> Result<!, ConnectionError> {
     let capacity = host.with(|mut view| {
         let list_pat![_, _, table, _] = view.needs();
@@ -186,9 +195,10 @@ async fn run_local_streams<
     write_to(
         &mut control,
         SingleStreamKind::Control,
-        control_stream_start(
+        control_stream_start::<Selected<T>>(
             QpackMaxTableCapacity::new(VarIntField::shortest(capacity)),
             QpackBlockedStreams::new(VarIntField::shortest(crate::MAXIMUM_BLOCKED_STREAMS)),
+            offer,
         ),
     )
     .await?;
@@ -221,13 +231,13 @@ async fn open<Y: QuicLayer>(
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>>
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
     for SendEncoderInstructions<T>
 {
     type Needs = List![
-        Mut<Quic<T::Layer>>,
+        Mut<Quic<crate::LayerOf<T::Choices>>>,
         Mut<LocalSide>,
-        Mut<QpackTables<T::EncoderPolicy>>,
+        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
         Mut<Closing>
     ];
     type Plan = Declared<Self>;
@@ -249,7 +259,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>>
 /// [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
 #[call]
 pub(crate) async fn send_encoder_instructions<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = SendEncoderInstructions<T>,
             K = Connection<T>,
@@ -267,7 +277,7 @@ pub(crate) async fn send_encoder_instructions<
 }
 
 async fn run_send_encoder_instructions<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = SendEncoderInstructions<T>,
             K = Connection<T>,
@@ -316,13 +326,13 @@ async fn run_send_encoder_instructions<
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>>
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
     for SendDecoderInstructions<T>
 {
     type Needs = List![
-        Mut<Quic<T::Layer>>,
+        Mut<Quic<crate::LayerOf<T::Choices>>>,
         Mut<LocalSide>,
-        Mut<QpackTables<T::EncoderPolicy>>,
+        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
         Mut<Closing>
     ];
     type Plan = Declared<Self>;
@@ -352,7 +362,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>>
 /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 #[call]
 pub(crate) async fn send_decoder_instructions<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = SendDecoderInstructions<T>,
             K = Connection<T>,
@@ -372,7 +382,7 @@ pub(crate) async fn send_decoder_instructions<
 /// Opens the decoder stream and writes the instructions, until a write
 /// fails.
 async fn run_send_decoder_instructions<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = SendDecoderInstructions<T>,
             K = Connection<T>,
@@ -417,9 +427,9 @@ async fn run_send_decoder_instructions<
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for Accept<T> {
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Accept<T> {
     type Needs = List![
-        Mut<Quic<T::Layer>>,
+        Mut<Quic<crate::LayerOf<T::Choices>>>,
         Requests<NodeRequest<Connection<T>, Connection<T>>>
     ];
     type Plan = Declared<Self>;
@@ -435,7 +445,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for Accept
 /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
 pub(crate) async fn accept<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<C = Accept<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,
@@ -459,12 +469,12 @@ pub(crate) async fn accept<
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for AcceptRequests<T> {
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for AcceptRequests<T> {
     type Needs = List![
-        Mut<Quic<T::Layer>>,
+        Mut<Quic<crate::LayerOf<T::Choices>>>,
         Ref<LocalSide>,
         Mut<Closing>,
-        Mut<QpackTables<T::EncoderPolicy>>,
+        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
         Requests<NodeRequest<Connection<T>, Connection<T>>>
     ];
     type Plan = Declared<Self>;
@@ -492,7 +502,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for Accept
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 #[call]
 pub(crate) async fn accept_requests<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<C = AcceptRequests<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,
@@ -514,14 +524,14 @@ pub(crate) async fn accept_requests<
 
 /// Deals with a bidirectional stream the peer opened, as an endpoint in
 /// `role`.
-fn accepted_bidirectional<T: ConnectionChoices>(
+fn accepted_bidirectional<T: ConnectionComposition>(
     role: Role,
     local: &LocalSide,
     closing: &mut Closing,
-    tables: &mut QpackTables<T::EncoderPolicy>,
+    tables: &mut QpackTables<crate::EncoderPolicyOf<T::Choices>>,
     requests: RequestBox<'_, NodeRequest<Connection<T>, Connection<T>>>,
-    mut receive: <T::Layer as QuicLayer>::ReceiveStream,
-    mut send: <T::Layer as QuicLayer>::SendStream,
+    mut receive: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+    mut send: <crate::LayerOf<T::Choices> as QuicLayer>::SendStream,
 ) {
     match role {
         Role::Client => closing.fail(ConnectionError::ServerBidirectionalStream),
@@ -542,8 +552,8 @@ fn accepted_bidirectional<T: ConnectionChoices>(
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for Closer<T> {
-    type Needs = List![Mut<Quic<T::Layer>>, Mut<Closing>];
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Closer<T> {
+    type Needs = List![Mut<Quic<crate::LayerOf<T::Choices>>>, Mut<Closing>];
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(_: &mut ConnectionStart<T>) -> Self {
@@ -559,7 +569,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, Connection<T>> for Closer
 /// [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
 #[call]
 pub(crate) async fn closer<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<C = Closer<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,

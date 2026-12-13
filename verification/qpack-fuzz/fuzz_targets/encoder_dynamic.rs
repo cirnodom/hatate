@@ -22,14 +22,14 @@ use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
     InsertCandidate, LayerChoices, NameListPolicy, PseudoHeaders, QpackConfig,
     RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamWriter,
-    ResponsePseudoHeaders, SharedConnectionDriver,
+    SharedConnectionDriver,
     error::ConnectionEnd,
     quic::{BidirectionalStream, StreamId},
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
-    field::{FieldIndexing, FieldLine, FieldName, FieldSection, FieldValue},
+    field::{FieldIndexing, FieldLine, FieldName, FieldSection, FieldValue, WithIndexing},
     method::Method,
     status::StatusCode,
 };
@@ -205,13 +205,22 @@ fn build_fields(cursor: &mut &[u8], count: usize) -> FieldSection {
     fields
 }
 
+fn marked<T>(value: T) -> WithIndexing<T> {
+    WithIndexing {
+        value,
+        indexing: FieldIndexing::Allow,
+    }
+}
+
 fn make_request_headers(cursor: &mut &[u8], path_idx: u8, field_count: usize) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme: Scheme::HTTPS,
-            authority: Some(Authority::new(b"example.com").unwrap()),
-            path: PathAndQuery::from_static(PATHS[usize::from(path_idx) % PATHS.len()]).unwrap(),
+            method: marked(Method::GET),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(Authority::new(b"example.com").unwrap())),
+            path: marked(
+                PathAndQuery::from_static(PATHS[usize::from(path_idx) % PATHS.len()]).unwrap(),
+            ),
         }),
         fields: build_fields(cursor, field_count),
     }
@@ -219,9 +228,7 @@ fn make_request_headers(cursor: &mut &[u8], path_idx: u8, field_count: usize) ->
 
 fn make_response_headers(cursor: &mut &[u8], status: u16, field_count: usize) -> Headers {
     Headers {
-        pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
-            status: StatusCode::new(status).unwrap(),
-        }),
+        pseudo: PseudoHeaders::Response(marked(StatusCode::new(status).unwrap())),
         fields: build_fields(cursor, field_count),
     }
 }

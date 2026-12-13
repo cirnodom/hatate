@@ -646,10 +646,10 @@ pub fn make_req(
     }
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme: Scheme::HTTPS,
-            authority: Some(Authority::new(b"example.com").unwrap()),
-            path: PathAndQuery::from_static(path).unwrap(),
+            method: super::marked(Method::GET),
+            scheme: super::marked(Scheme::HTTPS),
+            authority: Some(super::marked(Authority::new(b"example.com").unwrap())),
+            path: super::marked(PathAndQuery::from_static(path).unwrap()),
         }),
         fields,
     }

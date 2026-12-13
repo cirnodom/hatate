@@ -323,6 +323,21 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         self.shared.with(|driver| driver.peer_max_push_id())
     }
 
+    /// Inspect the complete settings of this connection's protocol parts.
+    /// The callback runs under the shared borrow and must not reenter this
+    /// connection. Returns `None` until the complete frame has arrived.
+    pub fn with_peer_settings<R>(
+        &self,
+        read: impl FnOnce(
+            &hatate_wire::settings::set::Settings<
+                crate::protocol::SettingList<crate::protocol::Selected<S::Composition>>,
+            >,
+        ) -> R,
+    ) -> Option<R> {
+        self.shared
+            .with(|driver| driver.with_settings_received(|settings| settings.map(read)))
+    }
+
     /// Whether the peer's SETTINGS frame arrived ([RFC 9114 §7.2.4]).
     ///
     /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4

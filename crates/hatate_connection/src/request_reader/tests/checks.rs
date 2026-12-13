@@ -312,7 +312,7 @@ fn informational_responses_come_before_the_final_one_and_101_is_malformed() {
         else {
             panic!("a response head");
         };
-        assert_eq!(response.status, StatusCode::new(status).unwrap());
+        assert_eq!(response.value, StatusCode::new(status).unwrap());
     }
     assert_eq!(
         rig.run(read_frame(&mut reader)).unwrap(),
@@ -338,29 +338,20 @@ fn extended_connect() -> Vec<u8> {
 }
 
 #[test]
-fn a_request_with_a_protocol_is_malformed_unless_extended_connect_is_enabled() {
+fn a_base_server_rejects_protocol_as_an_unknown_pseudo_header() {
     let extended = extended_connect();
     let (rig, error, raw) = error_of(Role::Server, &extended);
     assert!(
-        matches!(error, ReadRequestStreamError::Malformed { .. }),
+        matches!(
+            error,
+            ReadRequestStreamError::Malformed {
+                source: MalformedMessageError::UnknownPseudoHeader { line: 1 }
+            }
+        ),
         "{error:?}"
     );
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
     assert_eq!(rig.closed_with(), None);
-    // Enabled, it is an extended CONNECT, whose stream is a tunnel.
-    let mut rig = Rig::new();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &extended);
-    reader.enable_extended_connect();
-    raw.end();
-    let Seen::Headers(Headers {
-        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect { protocol, path, .. }),
-        ..
-    }) = rig.run(read_frame(&mut reader)).unwrap()
-    else {
-        panic!("an extended CONNECT");
-    };
-    assert_eq!(protocol, Protocol::from_static("websocket").unwrap());
-    assert_eq!(path.as_bytes(), b"/chat");
 }
 
 #[test]
@@ -380,7 +371,12 @@ fn a_peer_setting_does_not_enable_extended_connect_for_a_base_server() {
         .receive;
     let result = rig.run(read_frame(&mut reader));
     assert!(
-        matches!(result, Err(ReadRequestStreamError::Malformed { .. })),
+        matches!(
+            result,
+            Err(ReadRequestStreamError::Malformed {
+                source: MalformedMessageError::UnknownPseudoHeader { line: 1 }
+            })
+        ),
         "{result:?}"
     );
     assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));

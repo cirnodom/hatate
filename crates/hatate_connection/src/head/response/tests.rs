@@ -1,9 +1,10 @@
 use super::super::MalformedMessageError;
 use super::super::test_support::decode_response_head;
-use super::super::test_support::{StaticError, fields, section};
+use super::super::test_support::{StaticError, fields, marked, section};
 use super::encode_response_head;
+use crate::ResponseHead;
 use bytes::{Bytes, BytesMut};
-use iku_semantics::head::ResponseHead;
+use iku_semantics::field::FieldSection;
 use iku_semantics::status::{ParseStatusCodeError, StatusCode};
 
 const LIMIT: usize = 16384;
@@ -19,6 +20,13 @@ fn status(code: u16) -> StatusCode {
     StatusCode::new(code).unwrap()
 }
 
+fn response_head(code: u16, fields: FieldSection) -> ResponseHead {
+    ResponseHead {
+        control: marked(status(code)),
+        fields,
+    }
+}
+
 #[test]
 fn a_response_is_read() {
     let wire = section(&[
@@ -29,7 +37,7 @@ fn a_response_is_read() {
     let head = decode_response_head(wire, LIMIT).unwrap();
     assert_eq!(head.status(), status(404));
     assert_eq!(
-        *head.fields(),
+        head.fields,
         fields(&[("content-type", "text/plain"), ("x", "y")])
     );
 }
@@ -82,7 +90,7 @@ fn a_status_that_is_not_three_digits_is_malformed() {
 
 #[test]
 fn a_request_pseudo_header_field_in_a_response_is_malformed() {
-    for name in [":method", ":scheme", ":authority", ":path", ":protocol"] {
+    for name in [":method", ":scheme", ":authority", ":path"] {
         let error = malformed(&[(":status", "200"), (name, "x")]);
         assert!(
             matches!(
@@ -96,14 +104,16 @@ fn a_request_pseudo_header_field_in_a_response_is_malformed() {
 
 #[test]
 fn an_unknown_or_repeated_pseudo_header_field_in_a_response_is_malformed() {
-    let error = malformed(&[(":status", "200"), (":reason", "OK")]);
-    assert!(
-        matches!(
-            error,
-            MalformedMessageError::UnknownPseudoHeader { line: 1 }
-        ),
-        "{error:?}"
-    );
+    for (name, value) in [(":reason", "OK"), (":protocol", "x")] {
+        let error = malformed(&[(":status", "200"), (name, value)]);
+        assert!(
+            matches!(
+                error,
+                MalformedMessageError::UnknownPseudoHeader { line: 1 }
+            ),
+            "{name} {error:?}"
+        );
+    }
     let error = malformed(&[(":status", "200"), (":status", "200")]);
     assert!(
         matches!(
@@ -195,7 +205,7 @@ fn encode(head: &ResponseHead) -> BytesMut {
 #[test]
 fn a_status_in_the_static_table_is_one_octet() {
     for (code, index) in [(200, 25), (103, 24), (304, 26), (404, 27), (503, 28)] {
-        let head = ResponseHead::new(status(code), Default::default());
+        let head = response_head(code, Default::default());
         assert_eq!(
             &encode(&head)[..],
             &[0x00, 0x00, 0xc0 | index][..],
@@ -208,14 +218,14 @@ fn a_status_in_the_static_table_is_one_octet() {
 fn a_status_with_a_high_index_in_the_table_has_two_octets() {
     // 100 is static index 63, which fills the 6 bit prefix, and 204 is 64.
     for (code, index) in [(100, 0), (204, 1)] {
-        let head = ResponseHead::new(status(code), Default::default());
+        let head = response_head(code, Default::default());
         assert_eq!(&encode(&head)[..], &[0x00, 0x00, 0xff, index][..], "{code}");
     }
 }
 
 #[test]
 fn a_status_that_is_not_in_the_table_has_a_name_reference() {
-    let head = ResponseHead::new(status(418), Default::default());
+    let head = response_head(418, Default::default());
     // The name `:status` is static index 24, which is 15 and 9 in a 4 bit
     // prefix, and the literal value is `418`.
     assert_eq!(
@@ -227,8 +237,8 @@ fn a_status_that_is_not_in_the_table_has_a_name_reference() {
 #[test]
 fn responses_are_read_back_as_they_were_written() {
     for head in [
-        ResponseHead::new(
-            status(200),
+        response_head(
+            200,
             fields(&[
                 ("content-type", "text/html; charset=utf-8"),
                 ("server", "hatate"),
@@ -242,8 +252,8 @@ fn responses_are_read_back_as_they_were_written() {
                 ("age", "0"),
             ]),
         ),
-        ResponseHead::new(status(599), Default::default()),
-        ResponseHead::new(status(100), Default::default()),
+        response_head(599, Default::default()),
+        response_head(100, Default::default()),
     ] {
         encode(&head);
     }

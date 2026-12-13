@@ -4,19 +4,20 @@
 mod common;
 
 use common::{
-    Played, ReadError, Reader, Seen, Writer, accept, content, open, played, poll_once, read_all,
-    read_frame, read_head, request_headers, run, settle, status_of,
+    Played, ReadError, Reader, Seen, Writer, accept, connect_head, content, open, played,
+    poll_once, qpack::headers_frame, read_all, read_frame, read_head, request_headers, run, settle,
+    status_of,
 };
 use hatate_connection::{
     AcceptRequestError, ReadRequestStreamError,
-    error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
+    error::{
+        ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError,
+        MalformedMessageError,
+    },
     test_support::MemoryBidirectionalStream,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
-use iku_semantics::{
-    field::FieldSection, head::RequestHead, method::Method, target::RequestTarget,
-};
-use iku_uri::Authority;
+use iku_semantics::method::Method;
 
 /// A HEADERS frame with ":method GET, :scheme https, :authority x, :path /".
 fn get_request_bytes() -> Vec<u8> {
@@ -51,16 +52,6 @@ fn connect_request_bytes(after: &[u8]) -> Vec<u8> {
     bytes.extend(payload);
     bytes.extend(after);
     bytes
-}
-
-fn connect_head() -> RequestHead {
-    RequestHead::new(
-        Method::CONNECT,
-        RequestTarget::Authority(Authority::new(b"example.com:443").unwrap()),
-        None,
-        FieldSection::new(),
-    )
-    .unwrap()
 }
 
 /// A server whose peer wrote `bytes` to a request stream: the connection,
@@ -299,6 +290,34 @@ fn a_headers_frame_after_the_content_of_a_refused_connect_is_the_trailers() {
     assert_eq!(status_of(head.clone()), 404);
     assert_eq!(trailers.pseudo, hatate_connection::PseudoHeaders::Trailers);
     assert!(trailers.fields.is_empty());
+}
+
+#[test]
+fn protocol_is_an_unknown_pseudo_header_on_a_base_request_stream() {
+    // CONNECT, https, example.com, /chat, and the literal :protocol (9
+    // octets, with 7 in the three-bit prefix and 2 in the extension).
+    let mut payload = vec![0x00, 0x00, 0xcf, 0xd7, 0x50, 0x0b];
+    payload.extend(b"example.com");
+    payload.extend([0x51, 0x05]);
+    payload.extend(b"/chat");
+    payload.extend([0x27, 0x02]);
+    payload.extend(b":protocol");
+    payload.push(0x09);
+    payload.extend(b"websocket");
+    let (mut played, mut reader, _writer, raw) = server_sent(&headers_frame(&payload));
+    let (seen, end) = read_through(&mut played, &mut reader);
+    assert!(seen.is_empty());
+    assert!(
+        matches!(
+            end,
+            Err(ReadRequestStreamError::Malformed {
+                source: MalformedMessageError::UnknownPseudoHeader { line: 4 },
+            })
+        ),
+        "{end:?}"
+    );
+    assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
+    assert_eq!(played.closed_with(), None);
 }
 
 #[test]

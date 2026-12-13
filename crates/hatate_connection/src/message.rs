@@ -1,17 +1,9 @@
 //! What the ends of a message on a request stream have in common: writing
 //! frames to the sending end, reading a field section out of a HEADERS frame,
 //! and what a head written to the peer may hold.
-use alloc::vec::Vec;
 use bytes::BytesMut;
 use core::future::poll_fn;
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
-use iku_semantics::{
-    connection::remove_connection_specific,
-    field::{FieldLine, FieldName, FieldSection},
-    head::RequestHead,
-    target::RequestTarget,
-    te::has_member_other_than_trailers,
-};
 use nitori_call::ReceiverAccess;
 use nitori_codec::DecodeOn;
 use nitori_io::{
@@ -26,46 +18,6 @@ use crate::{
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendError, SendStream, StreamId},
 };
-
-/// Removes from the fields of a message the ones HTTP/3 does not carry, the
-/// connection-specific fields ([RFC 9114 §4.2], [RFC 9110 §7.6.1]).
-///
-/// A request may keep `TE`, when it holds nothing but `trailers`, which
-/// `keep_te_trailers` says.
-///
-/// [RFC 9110 §7.6.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1
-/// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
-pub(crate) fn remove_what_http3_does_not_carry(fields: &mut FieldSection, keep_te_trailers: bool) {
-    let te: Vec<FieldLine> = if keep_te_trailers && !has_member_other_than_trailers(fields) {
-        fields
-            .iter()
-            .filter(|line| line.name == FieldName::TE)
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    remove_connection_specific(fields);
-    for line in te {
-        fields.append(line);
-    }
-}
-
-/// Removes the Host field of a request that has an authority, which
-/// `:authority` is written for: a client SHOULD use `:authority` and not
-/// Host, and a request whose two differ is malformed ([RFC 9114 §4.3.1]).
-///
-/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
-pub(crate) fn remove_host_for_authority(head: &mut RequestHead) {
-    let has_authority = match head.target() {
-        RequestTarget::Authority(_) => true,
-        RequestTarget::Uri(uri) => uri.authority().is_some(),
-        RequestTarget::Asterisk(asterisk) => asterisk.authority().is_some(),
-    };
-    if has_authority {
-        head.fields_mut().remove_all(&FieldName::HOST);
-    }
-}
 
 /// Why writing to a sending end failed: `W` is the failure of the layer's
 /// sending end ([`SendError`]).
@@ -271,9 +223,15 @@ pub(crate) fn maximum_payload_length() -> u64 {
 pub(crate) async fn decode_section<S: SharedConnection, T>(
     shared: &S,
     stream: StreamId,
-    decode: impl Fn(&DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
+    decode: impl Fn(&DecoderTable, bool) -> Result<Decoded<T>, DecodeHeadError>,
 ) -> Result<Result<T, DecodeFailure>, ConnectionEnd> {
-    poll_fn(|cx| shared.with(|driver| driver.poll_decode_section(cx, stream, &decode))).await
+    poll_fn(|cx| {
+        shared.with(|driver| {
+            let advertised = driver.connect_advertised();
+            driver.poll_decode_section(cx, stream, |table| decode(table, advertised))
+        })
+    })
+    .await
 }
 
 /// Tells the peer's QPACK encoder that this endpoint stopped reading a

@@ -23,8 +23,8 @@ use nitori_driver::{
 };
 
 use crate::{
+    ConnectionComposition,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
-    config::ConnectionChoices,
     error::{ConnectionError, FrameOrderError},
     protocol::WireParts,
     qpack_table::QpackTables,
@@ -132,18 +132,20 @@ async fn read_stream_start<Y: QuicLayer>(
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, RequestStream<T>> for ReadRequestStart<T> {
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, RequestStream<T>>
+    for ReadRequestStart<T>
+{
     type Needs = List![
         Mut<Closing>,
         Ref<LocalSide>,
-        Mut<Incoming<T::Layer>>,
-        Mut<QpackTables<T::EncoderPolicy>>,
+        Mut<Incoming<crate::LayerOf<T::Choices>>>,
+        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
         OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
         Requests<NodeRequest<Connection<T>, RequestStream<T>>>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
-    fn start(start: &mut RequestStart<T::Layer>) -> Self {
+    fn start(start: &mut RequestStart<crate::LayerOf<T::Choices>>) -> Self {
         // invariant: the node is started once, with its stream.
         let receive = start.receive.take().expect("the stream is taken once");
         let send = start.send.take().expect("the stream is taken once");
@@ -188,7 +190,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, RequestStream<T>> for Rea
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 #[call]
 pub(crate) async fn read_request_start<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = ReadRequestStart<T>,
             K = RequestStream<T>,
@@ -196,11 +198,11 @@ pub(crate) async fn read_request_start<
         >,
 >(
     host: &mut impl LentAccess<Family = W>,
-    receive: <T::Layer as QuicLayer>::ReceiveStream,
-    mut send: <T::Layer as QuicLayer>::SendStream,
+    receive: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+    mut send: <crate::LayerOf<T::Choices> as QuicLayer>::SendStream,
 ) {
     let id = receive.stream_id();
-    let outcome = read_stream_start::<T::Layer>(receive).await;
+    let outcome = read_stream_start::<crate::LayerOf<T::Choices>>(receive).await;
     host.with(|mut view| {
         let list_pat![closing, local, incoming, tables, own, requests] = view.needs();
         match outcome {

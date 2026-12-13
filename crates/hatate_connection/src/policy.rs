@@ -150,10 +150,11 @@ impl<N: AsBuf + ?Sized, V: AsBuf + ?Sized> fmt::Debug for InsertCandidate<'_, N,
 /// dynamic table.
 ///
 /// The encoder consults [`should_insert`](Self::should_insert) only for fields
-/// whose indexing permits dynamic table insertion (`FieldIndexing::Allow` and
-/// pseudo-headers), and only when the dynamic table and encoder stream
+/// whose indexing permits dynamic table insertion (`FieldIndexing::Allow`),
+/// and only when the dynamic table and encoder stream
 /// currently have room for an immediate insertion. Fields marked `NoInsert` or
-/// `Never` never call the policy.
+/// `Never` never call the policy. The callback runs while the encoder
+/// borrows the shared connection and must not reenter that connection.
 pub trait DynamicTablePolicy {
     /// Returns `true` if `candidate` should be inserted into the dynamic table.
     ///

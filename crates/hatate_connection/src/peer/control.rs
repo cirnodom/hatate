@@ -18,8 +18,8 @@ use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{PeerStream, code_or_closed};
 use crate::{
+    ConnectionComposition,
     codeless::CodelessReceiveStream,
-    config::ConnectionChoices,
     error::ConnectionError,
     protocol::{SettingList, WireParts},
     quic::QuicLayer,
@@ -38,19 +38,19 @@ pub(super) async fn read<T, W>(
     host: &mut impl LentAccess<Family = W>,
     mut stream: ControlStream<
         WireParts,
-        CodelessReceiveStream<<T::Layer as QuicLayer>::ReceiveStream>,
+        CodelessReceiveStream<<crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream>,
         (),
     >,
 ) -> Result<(), ConnectionError>
 where
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = PeerStream<T>,
             K = PeerUnidirectional<T>,
             Q: Composition<Priority = WakePriority>,
         >,
 {
-    let mut settings = Settings::<SettingList>::new();
+    let mut settings = Settings::<SettingList<crate::protocol::Selected<T>>>::new();
     {
         let mut payload = stream.frame().into_payload();
         while payload.remaining() > 0 {

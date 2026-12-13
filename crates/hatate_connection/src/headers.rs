@@ -15,25 +15,49 @@
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
 use alloc::vec::Vec;
+
 use bytes::Bytes;
 #[cfg(any(test, feature = "test-support"))]
 use bytes::BytesMut;
+use iku_pseudo_headers::IntoRequestControlError;
 use iku_semantics::{
-    field::{FieldIndexing, FieldSection},
-    head::{RequestHead, RequestHeadError, ResponseHead},
+    field::{FieldIndexing, FieldLine, FieldLineWithoutIndexing, FieldSection, WithIndexing},
+    head::{
+        HeadTypes, HttpRequestControl, IndexedHeadTypes, IndexedHttpRequestControl,
+        RequestControlError,
+    },
     host::{HostField, HostFieldError},
-    method::Method,
-    protocol::Protocol,
     status::StatusCode,
-    target::{AsteriskTarget, MissingAuthorityError, RequestTarget, TargetUri},
+    target::MissingAuthorityError,
 };
-use iku_uri::{Authority, PathAndQuery, Scheme};
+use iku_uri::Authority;
 use snafu::Snafu;
 
-use crate::{
-    head::ReceivedRequestHead,
-    message::{remove_host_for_authority, remove_what_http3_does_not_carry},
-};
+/// HTTP's three request forms, with the policies needed for forwarding.
+pub struct Http;
+/// The corresponding semantic heads after removing indexing policies.
+pub struct PlainHttp;
+
+impl HeadTypes for Http {
+    type RequestControl = IndexedHttpRequestControl;
+    type ResponseControl = WithIndexing<StatusCode>;
+    type FieldLine = FieldLine;
+}
+impl HeadTypes for PlainHttp {
+    type RequestControl = HttpRequestControl;
+    type ResponseControl = StatusCode;
+    type FieldLine = FieldLineWithoutIndexing;
+}
+impl IndexedHeadTypes for Http {
+    type Plain = PlainHttp;
+}
+
+/// An indexed request head for the HTTP part.
+pub type RequestHead = iku_semantics::head::RequestHead<Http>;
+/// An indexed response head for the HTTP part.
+pub type ResponseHead = iku_semantics::head::ResponseHead<Http>;
+
+use crate::protocol::fields_for_http3;
 
 /// The content of one HEADERS frame: its pseudo-header fields, and the fields
 /// after them ([RFC 9114 §4.1], [RFC 9114 §4.3]).
@@ -48,11 +72,11 @@ use crate::{
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Headers<F = FieldSection> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Headers<F = FieldSection, R = RequestPseudoHeaders> {
     /// The pseudo-header fields, by the kind of message the frame is the
     /// head or the trailers of.
-    pub pseudo: PseudoHeaders,
+    pub pseudo: PseudoHeaders<R>,
     /// The fields after the pseudo-header fields.
     pub fields: F,
 }
@@ -61,13 +85,13 @@ pub struct Headers<F = FieldSection> {
 /// kind of message it belongs to ([RFC 9114 §4.3]).
 ///
 /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PseudoHeaders {
+pub enum PseudoHeaders<R = RequestPseudoHeaders> {
     /// The head of a request ([RFC 9114 §4.3.1]).
     ///
     /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
-    Request(RequestPseudoHeaders),
+    Request(R),
     /// The head of a response, an informational one or the final one
     /// ([RFC 9114 §4.3.2]).
     ///
@@ -81,74 +105,66 @@ pub enum PseudoHeaders {
     Trailers,
 }
 
-/// The pseudo-header fields of the head of a request ([RFC 9114 §4.3.1]),
-/// by the form of the request.
-///
-/// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RequestPseudoHeaders {
-    /// A request for a resource: `:method`, `:scheme`, `:authority` and
-    /// `:path` ([RFC 9114 §4.3.1]). The method is not CONNECT, and not
-    /// OPTIONS with the path `*`.
-    ///
-    /// Without `:authority` the fields have a Host field, which gives the
-    /// authority ([RFC 9114 §4.3.1]).
-    ///
-    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
-    Standard {
-        /// `:method`.
-        method: Method,
-        /// `:scheme`.
-        scheme: Scheme,
-        /// `:authority`.
-        authority: Option<Authority>,
-        /// `:path`, which holds the query.
-        path: PathAndQuery,
-    },
-    /// An OPTIONS request for the server as a whole, whose `:path` is `*`
-    /// ([RFC 9114 §4.3.1]); `PathAndQuery` cannot hold `*`, so this form has
-    /// no path. `:method` is OPTIONS.
-    ///
-    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
-    Asterisk {
-        /// `:scheme`.
-        scheme: Scheme,
-        /// `:authority`.
-        authority: Option<Authority>,
-    },
-    /// A CONNECT request, which has only `:method` (CONNECT) and
-    /// `:authority`, the host and the port of the tunnel ([RFC 9114 §4.4]).
-    ///
-    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
-    Connect {
-        /// `:authority`, which has a port.
-        authority: Authority,
-    },
-    /// A CONNECT request with `:protocol`: an extended CONNECT, whose
-    /// `:method` is CONNECT ([RFC 9220 §3], [RFC 8441 §4]).
-    ///
-    /// [RFC 8441 §4]: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
-    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    ExtendedConnect {
-        /// `:protocol`.
-        protocol: Protocol,
-        /// `:scheme`.
-        scheme: Scheme,
-        /// `:authority`.
-        authority: Option<Authority>,
-        /// `:path`, which holds the query.
-        path: PathAndQuery,
-    },
+/// The HTTP request pseudo-headers with their individual indexing policies.
+pub type RequestPseudoHeaders = iku_pseudo_headers::RequestPseudoHeaders;
+
+/// A response carries just the status and its indexing policy.
+pub type ResponsePseudoHeaders = WithIndexing<StatusCode>;
+
+pub(crate) fn copy_request(request: &RequestPseudoHeaders) -> RequestPseudoHeaders {
+    use iku_pseudo_headers::RequestPseudoHeaders::*;
+    match request {
+        Standard {
+            method,
+            scheme,
+            authority,
+            path,
+        } => Standard {
+            method: method.clone(),
+            scheme: scheme.clone(),
+            authority: authority.clone(),
+            path: path.clone(),
+        },
+        Asterisk {
+            method_indexing,
+            scheme,
+            authority,
+            path_indexing,
+        } => Asterisk {
+            method_indexing: *method_indexing,
+            scheme: scheme.clone(),
+            authority: authority.clone(),
+            path_indexing: *path_indexing,
+        },
+        Connect {
+            method_indexing,
+            authority,
+        } => Connect {
+            method_indexing: *method_indexing,
+            authority: authority.clone(),
+        },
+    }
 }
 
-/// The pseudo-header fields of the head of a response ([RFC 9114 §4.3.2]).
-///
-/// [RFC 9114 §4.3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResponsePseudoHeaders {
-    /// `:status`.
-    pub status: StatusCode,
+impl Clone for PseudoHeaders {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Request(r) => Self::Request(copy_request(r)),
+            Self::Response(r) => Self::Response(*r),
+            Self::Trailers => Self::Trailers,
+        }
+    }
+}
+impl<F: Clone, R> Clone for Headers<F, R>
+where
+    PseudoHeaders<R>: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            pseudo: self.pseudo.clone(),
+            fields: self.fields.clone(),
+        }
+    }
 }
 
 /// What a HEADERS frame is the head or the trailers of, by its pseudo-header
@@ -163,7 +179,7 @@ pub enum HeadersKind {
     Trailers,
 }
 
-impl PseudoHeaders {
+impl<R> PseudoHeaders<R> {
     /// What the frame these are the pseudo-header fields of is.
     pub const fn kind(&self) -> HeadersKind {
         match self {
@@ -222,22 +238,31 @@ pub enum RequestHeadFromHeadersError {
     #[snafu(display("the method, target and protocol of the request do not agree"))]
     InconsistentRequest {
         /// The rule that they break.
-        source: RequestHeadError,
+        source: RequestControlError,
     },
 }
 
-/// The authority of a request that has `:authority`, or else the one its Host
-/// field gives.
-fn authority_of(
-    authority: Option<Authority>,
-    fields: &FieldSection,
-) -> Result<Option<Authority>, RequestHeadFromHeadersError> {
-    if authority.is_some() {
-        return Ok(authority);
+pub(crate) fn authority_of(request: &RequestPseudoHeaders) -> Option<&WithIndexing<Authority>> {
+    match request {
+        RequestPseudoHeaders::Standard { authority, .. }
+        | RequestPseudoHeaders::Asterisk { authority, .. } => authority.as_ref(),
+        RequestPseudoHeaders::Connect { authority, .. } => Some(authority),
     }
-    let host = HostField::from_fields(fields)
-        .map_err(|source| RequestHeadFromHeadersError::InvalidHost { source })?;
-    Ok(host.and_then(|host| host.authority().cloned()))
+}
+
+pub(crate) fn fallback<D: nitori_bytes::AsBuf>(
+    host: Option<WithIndexing<HostField<D>>>,
+) -> Option<WithIndexing<Authority<D>>> {
+    match host? {
+        WithIndexing {
+            value: HostField::Authority(value),
+            indexing,
+        } => Some(WithIndexing { value, indexing }),
+        WithIndexing {
+            value: HostField::Empty,
+            ..
+        } => None,
+    }
 }
 
 impl TryFrom<Headers> for RequestHead {
@@ -260,44 +285,23 @@ impl TryFrom<Headers> for RequestHead {
             }
             .into());
         };
-        let (method, target, protocol) = match request {
-            RequestPseudoHeaders::Standard {
-                method,
-                scheme,
-                authority,
-                path,
-            } => {
-                let authority = authority_of(authority, &fields)?;
-                let target = TargetUri::new(scheme, authority, path).map_err(|source| {
-                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
-                })?;
-                (method, RequestTarget::Uri(target), None)
-            }
-            RequestPseudoHeaders::Asterisk { scheme, authority } => {
-                let authority = authority_of(authority, &fields)?;
-                let target = AsteriskTarget::new(scheme, authority).map_err(|source| {
-                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
-                })?;
-                (Method::OPTIONS, RequestTarget::Asterisk(target), None)
-            }
-            RequestPseudoHeaders::Connect { authority } => {
-                (Method::CONNECT, RequestTarget::Authority(authority), None)
-            }
-            RequestPseudoHeaders::ExtendedConnect {
-                protocol,
-                scheme,
-                authority,
-                path,
-            } => {
-                let authority = authority_of(authority, &fields)?;
-                let target = TargetUri::new(scheme, authority, path).map_err(|source| {
-                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
-                })?;
-                (Method::CONNECT, RequestTarget::Uri(target), Some(protocol))
-            }
+        let host = if authority_of(&request).is_none() {
+            fallback(
+                HostField::from_indexed_fields(&fields)
+                    .map_err(|source| RequestHeadFromHeadersError::InvalidHost { source })?,
+            )
+        } else {
+            None
         };
-        RequestHead::new(method, target, protocol, fields)
-            .map_err(|source| RequestHeadFromHeadersError::InconsistentRequest { source })
+        let control = request.into_control(host).map_err(|error| match error {
+            IntoRequestControlError::MissingAuthority { source } => {
+                RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
+            }
+            IntoRequestControlError::InvalidRequestControl { source } => {
+                RequestHeadFromHeadersError::InconsistentRequest { source }
+            }
+        })?;
+        Ok(Self { control, fields })
     }
 }
 
@@ -313,9 +317,10 @@ impl TryFrom<Headers> for ResponseHead {
     /// response.
     fn try_from(headers: Headers) -> Result<Self, Self::Error> {
         match headers.pseudo {
-            PseudoHeaders::Response(ResponsePseudoHeaders { status }) => {
-                Ok(Self::new(status, headers.fields))
-            }
+            PseudoHeaders::Response(control) => Ok(Self {
+                control,
+                fields: headers.fields,
+            }),
             other => Err(WrongPseudoHeadersError {
                 expected: HeadersKind::Response,
                 found: other.kind(),
@@ -335,13 +340,12 @@ impl From<&RequestHead> for Headers {
     /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
     /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
     fn from(head: &RequestHead) -> Self {
-        let mut head = head.clone();
-        remove_what_http3_does_not_carry(head.fields_mut(), true);
-        remove_host_for_authority(&mut head);
-        request_headers(ReceivedRequestHead {
-            head,
-            with_authority: true,
-        })
+        let request = RequestPseudoHeaders::from(&head.control);
+        let fields = fields_for_http3(&head.fields, true, authority_of(&request).is_some());
+        Self {
+            pseudo: PseudoHeaders::Request(request),
+            fields,
+        }
     }
 }
 
@@ -352,106 +356,125 @@ impl From<&ResponseHead> for Headers {
     ///
     /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
     fn from(head: &ResponseHead) -> Self {
-        let mut head = head.clone();
-        remove_what_http3_does_not_carry(head.fields_mut(), false);
-        response_headers(head)
+        Self {
+            pseudo: PseudoHeaders::Response(head.control),
+            fields: fields_for_http3(&head.fields, false, false),
+        }
     }
 }
 
-/// A field entry flattened from [`Headers`]: pseudo-header fields first (with
-/// [`FieldIndexing::Allow`]), followed by the regular fields with their
-/// configured indexing policy.
+/// One output field with its own compression policy.
 pub(crate) struct FlattenedField<N = Bytes, V = Bytes> {
     pub(crate) name: N,
     pub(crate) value: V,
     pub(crate) indexing: FieldIndexing,
 }
 
-/// Flattens `headers` into ordered field entries matching the wire order of
-/// [`encode_request_headers`](crate::head::encode_request_headers),
-/// [`encode_response_headers`](crate::head::encode_response_headers), and
-/// [`encode_trailers`](crate::head::encode_trailers): pseudo-headers first (with
-/// [`FieldIndexing::Allow`]), then `headers.fields`.
-pub(crate) fn flatten_headers(headers: Headers) -> Vec<FlattenedField> {
-    let mut out = Vec::with_capacity(5 + headers.fields.len());
-    let mut push_pseudo = |name: &'static [u8], value: Bytes| {
+/// Encode each pseudo-header using the same canonical bytes for lookup,
+/// insertion and literal output. Ordinary fields keep their relative order.
+pub(crate) fn flatten_pseudo(
+    pseudo: PseudoHeaders<impl Into<crate::protocol::WireRequest>>,
+) -> Vec<FlattenedField> {
+    use bytes::BytesMut;
+    use nitori_codec::host::EncodeHostExt as _;
+    let mut out = Vec::with_capacity(4);
+    let mut push = |name: &'static [u8], value: Bytes, indexing| {
         out.push(FlattenedField {
             name: Bytes::from_static(name),
             value,
-            indexing: FieldIndexing::Allow,
+            indexing,
         });
     };
-    match &headers.pseudo {
-        PseudoHeaders::Request(pseudo) => {
-            let (method, protocol, scheme, authority, path) = match pseudo {
-                RequestPseudoHeaders::Standard {
-                    method,
-                    scheme,
-                    authority,
-                    path,
-                } => (
-                    Bytes::copy_from_slice(method.as_bytes()),
-                    None,
-                    Some(scheme),
-                    authority.as_ref(),
-                    Some(Bytes::copy_from_slice(path.as_bytes())),
-                ),
-                RequestPseudoHeaders::Asterisk { scheme, authority } => (
-                    Bytes::from_static(b"OPTIONS"),
-                    None,
-                    Some(scheme),
-                    authority.as_ref(),
-                    Some(Bytes::from_static(b"*")),
-                ),
-                RequestPseudoHeaders::Connect { authority } => (
-                    Bytes::from_static(b"CONNECT"),
-                    None,
-                    None,
-                    Some(authority),
-                    None,
-                ),
-                RequestPseudoHeaders::ExtendedConnect {
+    match pseudo {
+        PseudoHeaders::Request(request) => {
+            let (scheme, authority, path) = match request.into() {
+                crate::protocol::WireRequest::ExtendedConnect {
+                    method_indexing,
                     protocol,
                     scheme,
                     authority,
                     path,
-                } => (
-                    Bytes::from_static(b"CONNECT"),
-                    Some(Bytes::copy_from_slice(protocol.as_bytes())),
-                    Some(scheme),
-                    authority.as_ref(),
-                    Some(Bytes::copy_from_slice(path.as_bytes())),
-                ),
+                } => {
+                    push(b":method", Bytes::from_static(b"CONNECT"), method_indexing);
+                    push(b":protocol", protocol.value.into_bytes(), protocol.indexing);
+                    (
+                        Some(scheme),
+                        authority,
+                        Some((path.value.into_bytes(), path.indexing)),
+                    )
+                }
+                crate::protocol::WireRequest::Http(request) => match request {
+                    RequestPseudoHeaders::Standard {
+                        method,
+                        scheme,
+                        authority,
+                        path,
+                    } => {
+                        push(
+                            b":method",
+                            crate::protocol::retain(&method.value),
+                            method.indexing,
+                        );
+                        (
+                            Some(scheme),
+                            authority,
+                            Some((path.value.into_bytes(), path.indexing)),
+                        )
+                    }
+                    RequestPseudoHeaders::Asterisk {
+                        method_indexing,
+                        scheme,
+                        authority,
+                        path_indexing,
+                    } => {
+                        push(b":method", Bytes::from_static(b"OPTIONS"), method_indexing);
+                        (
+                            Some(scheme),
+                            authority,
+                            Some((Bytes::from_static(b"*"), path_indexing)),
+                        )
+                    }
+                    RequestPseudoHeaders::Connect {
+                        method_indexing,
+                        authority,
+                    } => {
+                        push(b":method", Bytes::from_static(b"CONNECT"), method_indexing);
+                        (None, Some(authority), None)
+                    }
+                },
             };
-            push_pseudo(b":method", method);
-            if let Some(protocol) = protocol {
-                push_pseudo(b":protocol", protocol);
-            }
             if let Some(scheme) = scheme {
-                push_pseudo(b":scheme", Bytes::copy_from_slice(scheme.as_bytes()));
+                let mut bytes = BytesMut::new();
+                bytes
+                    .sync_encode_unpin(scheme.value)
+                    .expect("BytesMut accepts every scheme");
+                push(b":scheme", bytes.freeze(), scheme.indexing);
             }
-            if let Some(authority) = authority {
-                push_pseudo(b":authority", authority.to_bytes());
+            if let Some(a) = authority {
+                push(b":authority", a.value.to_bytes(), a.indexing);
             }
-            if let Some(path) = path {
-                push_pseudo(b":path", path);
+            if let Some((value, indexing)) = path {
+                push(b":path", value, indexing);
             }
         }
-        PseudoHeaders::Response(ResponsePseudoHeaders { status }) => {
-            push_pseudo(
-                b":status",
-                Bytes::copy_from_slice(&status.to_ascii_digits()),
-            );
-        }
+        PseudoHeaders::Response(status) => push(
+            b":status",
+            Bytes::copy_from_slice(&status.value.to_ascii_digits()),
+            status.indexing,
+        ),
         PseudoHeaders::Trailers => {}
     }
-    for line in headers.fields {
-        out.push(FlattenedField {
-            name: line.name.into_bytes(),
-            value: line.value.into_bytes(),
-            indexing: line.indexing,
-        });
-    }
+    out
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn flatten_headers(headers: Headers) -> Vec<FlattenedField> {
+    let mut out = flatten_pseudo(headers.pseudo);
+    out.extend(headers.fields.into_iter().map(|line| FlattenedField {
+        name: line.name.into_bytes(),
+        value: line.value.into_bytes(),
+        indexing: line.indexing,
+    }));
     out
 }
 
@@ -459,17 +482,13 @@ pub(crate) fn flatten_headers(headers: Headers) -> Vec<FlattenedField> {
 /// fields, then the fields as they are.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_headers(headers: &Headers, output: &mut BytesMut) {
-    match &headers.pseudo {
-        PseudoHeaders::Request(pseudo) => {
-            crate::head::encode_request_headers(pseudo, &headers.fields, output);
-        }
-        PseudoHeaders::Response(ResponsePseudoHeaders { status }) => {
-            crate::head::encode_response_headers(*status, &headers.fields, output);
-        }
-        PseudoHeaders::Trailers => crate::head::encode_trailers(&headers.fields, output),
-    }
+    crate::head::encode_headers(headers, output);
 }
 
+#[cfg(test)]
+use crate::head::ReceivedRequestHead;
+
+#[cfg(test)]
 /// The headers of a request head that was read: the checks of its rules are
 /// those that made the head. The authority is the `:authority` the request
 /// had: none for a request that had only a Host field ([RFC 9114 §4.3.1]).
@@ -480,51 +499,31 @@ pub(crate) fn request_headers(received: ReceivedRequestHead) -> Headers {
         head,
         with_authority,
     } = received;
-    let (method, target, protocol, fields) = head.into_parts();
-    let request = match (target, protocol) {
-        (RequestTarget::Authority(authority), _) => RequestPseudoHeaders::Connect { authority },
-        (RequestTarget::Asterisk(target), _) => {
-            let (scheme, authority) = target.into_parts();
-            RequestPseudoHeaders::Asterisk {
-                scheme,
-                authority: authority.filter(|_| with_authority),
-            }
+    let mut request = RequestPseudoHeaders::from(&head.control);
+    if !with_authority {
+        match &mut request {
+            RequestPseudoHeaders::Standard { authority, .. }
+            | RequestPseudoHeaders::Asterisk { authority, .. } => *authority = None,
+            RequestPseudoHeaders::Connect { .. } => {}
         }
-        (RequestTarget::Uri(target), Some(protocol)) => {
-            let (scheme, authority, path) = target.into_parts();
-            RequestPseudoHeaders::ExtendedConnect {
-                protocol,
-                scheme,
-                authority: authority.filter(|_| with_authority),
-                path,
-            }
-        }
-        (RequestTarget::Uri(target), None) => {
-            let (scheme, authority, path) = target.into_parts();
-            RequestPseudoHeaders::Standard {
-                method,
-                scheme,
-                authority: authority.filter(|_| with_authority),
-                path,
-            }
-        }
-    };
+    }
     Headers {
         pseudo: PseudoHeaders::Request(request),
-        fields,
+        fields: head.fields,
     }
 }
 
 /// The headers of a response head that was read.
+#[cfg(test)]
 pub(crate) fn response_headers(head: ResponseHead) -> Headers {
-    let (status, fields) = head.into_parts();
     Headers {
-        pseudo: PseudoHeaders::Response(ResponsePseudoHeaders { status }),
-        fields,
+        pseudo: PseudoHeaders::Response(head.control),
+        fields: head.fields,
     }
 }
 
 /// The headers of a trailer section that was read.
+#[cfg(test)]
 pub(crate) const fn trailer_headers(fields: FieldSection) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Trailers,

@@ -20,12 +20,17 @@ use std::{
 use bytes::{Buf, Bytes};
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices, ReadRequestStreamError,
-    RequestStreamFrame, RequestStreamReader, RequestStreamWriter, SharedConnectionDriver,
+    RequestHead, RequestStreamFrame, RequestStreamReader, RequestStreamWriter, ResponseHead,
+    SharedConnectionDriver,
     error::ConnectionEnd,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode};
+use iku_semantics::{
+    field::{FieldIndexing, WithIndexing},
+    head::{ConnectRequests, IndexedHttpRequestControl, StandardRequests},
+};
 use nitori_io::ReadChunkHostExt as _;
 
 /// The failure of a read of a request stream on the in-memory layer.
@@ -186,6 +191,14 @@ impl Played {
 /// SETTINGS frame.
 pub const CONTROL_WITH_SETTINGS: [u8; 3] = [0x00, 0x04, 0x00];
 
+/// A typed field with permission to use the dynamic table.
+pub fn marked<T>(value: T) -> WithIndexing<T> {
+    WithIndexing {
+        value,
+        indexing: FieldIndexing::Allow,
+    }
+}
+
 /// A field section of the fields given, in order.
 pub fn fields(list: &[(&'static str, &'static str)]) -> iku_semantics::field::FieldSection {
     use iku_semantics::field::{FieldLine, FieldName, FieldSection, FieldValue};
@@ -204,11 +217,8 @@ pub fn request(
     method: iku_semantics::method::Method,
     path: &'static str,
     list: &[(&'static str, &'static str)],
-) -> iku_semantics::head::RequestHead {
-    use iku_semantics::{
-        head::RequestHead,
-        target::{RequestTarget, TargetUri},
-    };
+) -> RequestHead {
+    use iku_semantics::target::TargetUri;
     use iku_uri::{Authority, PathAndQuery, Scheme};
     let target = TargetUri::new(
         Scheme::from_static("https").unwrap(),
@@ -216,18 +226,27 @@ pub fn request(
         PathAndQuery::from_static(path).unwrap(),
     )
     .unwrap();
-    RequestHead::new(method, RequestTarget::Uri(target), None, fields(list)).unwrap()
+    RequestHead {
+        control: IndexedHttpRequestControl::standard(method, target).unwrap(),
+        fields: fields(list),
+    }
+}
+
+/// The head of a CONNECT request for `example.com:443`.
+pub fn connect_head() -> RequestHead {
+    let authority = iku_uri::Authority::new(b"example.com:443").unwrap();
+    RequestHead {
+        control: IndexedHttpRequestControl::connect(authority).unwrap(),
+        fields: Default::default(),
+    }
 }
 
 /// The head of a response with `status`.
-pub fn response(
-    status: u16,
-    list: &[(&'static str, &'static str)],
-) -> iku_semantics::head::ResponseHead {
-    iku_semantics::head::ResponseHead::new(
-        iku_semantics::status::StatusCode::new(status).unwrap(),
-        fields(list),
-    )
+pub fn response(status: u16, list: &[(&'static str, &'static str)]) -> ResponseHead {
+    ResponseHead {
+        control: marked(iku_semantics::status::StatusCode::new(status).unwrap()),
+        fields: fields(list),
+    }
 }
 
 /// A future that is pending once, which lets the other tasks and the
@@ -298,6 +317,10 @@ pub async fn accept(handle: &Handle) -> (Reader, Writer) {
 
 /// A frame as a reader gave it, with the payload of a DATA frame read.
 #[derive(Debug, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the test compares complete frames without boxing the headers"
+)]
 pub enum Seen {
     Headers(Headers),
     Data(Vec<u8>),
@@ -408,8 +431,8 @@ pub fn trailers(list: &[(&'static str, &'static str)]) -> Headers {
 /// # Panics
 ///
 /// When they are not those of a request.
-pub fn request_of(headers: Headers) -> iku_semantics::head::RequestHead {
-    iku_semantics::head::RequestHead::try_from(headers).unwrap()
+pub fn request_of(headers: Headers) -> RequestHead {
+    RequestHead::try_from(headers).unwrap()
 }
 
 /// The status of the response that the headers of a reader make.
@@ -418,10 +441,7 @@ pub fn request_of(headers: Headers) -> iku_semantics::head::RequestHead {
 ///
 /// When they are not those of a response.
 pub fn status_of(headers: Headers) -> u16 {
-    iku_semantics::head::ResponseHead::try_from(headers)
-        .unwrap()
-        .status()
-        .get()
+    ResponseHead::try_from(headers).unwrap().status().get()
 }
 
 /// The first value of the field `name`.

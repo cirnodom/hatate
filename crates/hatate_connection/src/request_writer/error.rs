@@ -134,6 +134,10 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
     #[snafu(display("a request of the standard form has the method CONNECT"))]
     ConnectInStandardRequest,
+    /// The peer has not yet sent its complete SETTINGS frame. No bytes
+    /// were written and the same stream can be used for a later attempt.
+    #[snafu(display("the peer's settings have not arrived"))]
+    SettingsPending,
     /// The request has `:protocol`, and the peer did not enable it with
     /// SETTINGS_ENABLE_CONNECT_PROTOCOL: it takes the request for malformed
     /// ([RFC 8441 §3], [RFC 9220 §3]).

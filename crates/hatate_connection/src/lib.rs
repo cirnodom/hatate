@@ -26,7 +26,7 @@ mod message;
 mod method_slot;
 mod peer;
 mod policy;
-mod protocol;
+pub mod protocol;
 mod qpack_table;
 pub mod quic;
 mod request;
@@ -45,10 +45,11 @@ pub use config::{
 };
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
-    Headers, HeadersKind, PseudoHeaders, RequestHeadFromHeadersError, RequestPseudoHeaders,
-    ResponsePseudoHeaders, WrongPseudoHeadersError,
+    Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,
+    RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
 pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
+pub use protocol::{Compose, ConnectionComposition};
 pub use request_reader::{
     BuildHeaders, Data, DataPayload, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
     ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,

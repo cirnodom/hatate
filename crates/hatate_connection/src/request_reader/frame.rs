@@ -4,7 +4,8 @@ use core::pin::Pin;
 use hatate_wire::frame::payload::{FramePayload, PayloadLimit, PayloadSource};
 use nitori_call::{Receiver, ReceiverFamily};
 
-use iku_semantics::field::{FieldLine, FieldSection};
+use iku_semantics::field::{FieldLine, FieldSection, WithIndexing};
+use iku_uri::Authority;
 
 use crate::{
     Headers, LayerOf, PseudoHeaders, SharedConnection,
@@ -14,8 +15,16 @@ use crate::{
 
 /// Builds one received head or trailer section from its typed pseudo-headers
 /// and its ordinary field lines. A builder can choose a different storage
-/// layout from the one exposed by its output.
-pub trait BuildHeaders: Sized {
+/// layout from the one exposed by its output. Calls run synchronously while
+/// the reader borrows the connection for QPACK decoding. They must not
+/// reenter the same connection. A later protocol error discards the builder.
+pub trait BuildHeaders<N: nitori_bytes::AsBuf = bytes::Bytes, V: nitori_bytes::AsBuf = bytes::Bytes>:
+    Sized
+{
+    /// Storage selected independently for each pseudo-header.
+    type Storage: crate::protocol::Storage = iku_pseudo_headers::Uniform<bytes::Bytes>;
+    /// The request forms selected by the connection and this storage.
+    type Request = crate::RequestPseudoHeaders;
     /// The completed head or trailers.
     type Output;
     /// A local failure to represent a valid HTTP message.
@@ -26,28 +35,34 @@ pub trait BuildHeaders: Sized {
     /// # Errors
     ///
     /// Returns the local error if the builder cannot accept this form.
-    fn begin(pseudo: PseudoHeaders) -> Result<Self, Self::Error>;
+    fn begin(pseudo: PseudoHeaders<Self::Request>) -> Result<Self, Self::Error>;
 
     /// Takes one ordinary field line in section order, with its policy.
     ///
     /// # Errors
     ///
     /// Returns the local error if the builder cannot store the line.
-    fn push(&mut self, field: FieldLine) -> Result<(), Self::Error>;
+    fn push(&mut self, field: FieldLine<N, V>) -> Result<(), Self::Error>;
 
-    /// Completes the head after the last ordinary field line.
+    /// Completes the section after the last ordinary field line. A request
+    /// with no explicit authority can use the checked Host value and its
+    /// indexing policy. The fallback is absent for responses and trailers.
     ///
     /// # Errors
     ///
     /// Returns the local error if the builder cannot produce the head.
-    fn finish(self) -> Result<Self::Output, Self::Error>;
+    fn finish(
+        self,
+        fallback: Option<WithIndexing<Authority<crate::protocol::AuthorityData<Self::Storage>>>>,
+    ) -> Result<Self::Output, Self::Error>;
 }
 
-impl BuildHeaders for Headers {
+impl<R> BuildHeaders for Headers<FieldSection, R> {
+    type Request = R;
     type Output = Self;
     type Error = !;
 
-    fn begin(pseudo: PseudoHeaders) -> Result<Self, !> {
+    fn begin(pseudo: PseudoHeaders<R>) -> Result<Self, !> {
         Ok(Self {
             pseudo,
             fields: FieldSection::new(),
@@ -59,7 +74,7 @@ impl BuildHeaders for Headers {
         Ok(())
     }
 
-    fn finish(self) -> Result<Self, !> {
+    fn finish(self, _fallback: Option<WithIndexing<Authority>>) -> Result<Self, !> {
         Ok(self)
     }
 }
@@ -85,10 +100,10 @@ pub trait ReceiveFrame<P>: Sized {
     fn data(payload: Data<P>) -> Self;
 }
 
-impl<P> ReceiveFrame<P> for RequestStreamFrame<P> {
-    type Builder = Headers;
+impl<P, R> ReceiveFrame<P> for RequestStreamFrame<P, R> {
+    type Builder = Headers<FieldSection, R>;
 
-    fn headers(Ok(headers): Result<Headers, !>) -> Self {
+    fn headers(Ok(headers): Result<Headers<FieldSection, R>, !>) -> Self {
         Self::Headers(headers)
     }
 
@@ -106,17 +121,13 @@ impl<P> ReceiveFrame<P> for RequestStreamFrame<P> {
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a frame is matched as soon as it is read; boxing the head would allocate for each HEADERS frame"
-)]
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum RequestStreamFrame<P> {
+pub enum RequestStreamFrame<P, R = crate::RequestPseudoHeaders> {
     /// A HEADERS frame: the head of the message, an informational response
     /// before it, or its trailers. Its field section is decoded, and
     /// acknowledged to the peer's QPACK encoder if it required insertions.
-    Headers(Headers),
+    Headers(Headers<FieldSection, R>),
     /// A DATA frame ([RFC 9114 §7.2.1]).
     ///
     /// [RFC 9114 §7.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.1

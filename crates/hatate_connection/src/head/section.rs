@@ -3,11 +3,24 @@
 //! kept apart from the fields.
 
 use super::{
-    ConnectionSpecificFieldSnafu, DecodeHeadError, Decoded, DuplicatePseudoHeaderSnafu,
-    InvalidFieldNameSnafu, InvalidFieldValueSnafu, MalformedMessageError, PrefixSnafu,
-    PseudoHeaderAfterFieldSnafu, PseudoHeaderInTrailersSnafu, RequestPseudoHeaderInResponseSnafu,
-    ResponsePseudoHeaderInRequestSnafu, UnknownPseudoHeaderSnafu, UppercaseFieldNameSnafu,
+    DecodeHeadError, Decoded, InvalidContentLengthSnafu, InvalidHostSnafu, MalformedMessageError,
+    PrefixSnafu, request::check_host,
 };
+use crate::{
+    BuildHeaders, HeadersKind, PseudoHeaders,
+    method_slot::MethodClass,
+    protocol::{AuthorityData, ReadRequest},
+};
+use iku_pseudo_headers::{PseudoHeaderCollector, PseudoHeaderKind, ReadPseudoHeaderError};
+use iku_semantics::{
+    content_length::{ContentLength, ContentLengthKey},
+    field::{LowercaseFieldNameError, ParseField, WithIndexing, list},
+    host::{HostField, HostFieldError},
+    status::StatusCode,
+    target::MissingAuthorityError,
+};
+use iku_uri::Authority;
+
 use alloc::vec::Vec;
 use bytes::Bytes;
 #[cfg(any(test, feature = "test-support"))]
@@ -26,85 +39,220 @@ use hatate_qpack::{
     string_literal::StringLiteral,
 };
 use iku_semantics::connection::is_connection_specific;
-use iku_semantics::field::{
-    FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue,
-};
+use iku_semantics::field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldValue};
 use snafu::ResultExt;
 
-/// What a field section is the head or the trailers of, which decides the
-/// pseudo-header fields and the fields that it can have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MessageKind {
-    /// A request head: the pseudo-header fields of a request, and TE with
-    /// `trailers`.
-    Request,
-    /// A response head: `:status`.
-    Response,
-    /// Trailers: no pseudo-header field.
+/// Only these facts about the message are needed after the builder returns.
+/// The stream reader must advance even when the local result is an error.
+pub(crate) enum Message {
+    Request(MethodClass),
+    Response(StatusCode),
     Trailers,
 }
 
-/// The pseudo-header fields that HTTP/3 defines (RFC 9114 §4.3, RFC 9220
-/// §3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pseudo {
-    Method,
-    Scheme,
-    Authority,
-    Path,
-    Protocol,
-    Status,
+pub(crate) struct Received<T> {
+    pub(crate) message: Message,
+    pub(crate) length: Option<ContentLength>,
+    pub(crate) result: T,
 }
 
-impl Pseudo {
-    fn of(name: &[u8]) -> Option<Self> {
-        Some(match name {
-            b":method" => Self::Method,
-            b":scheme" => Self::Scheme,
-            b":authority" => Self::Authority,
-            b":path" => Self::Path,
-            b":protocol" => Self::Protocol,
-            b":status" => Self::Status,
-            _ => return None,
+type Built<B> = Received<Result<<B as BuildHeaders>::Output, <B as BuildHeaders>::Error>>;
+
+enum State<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> {
+    Pseudo(PseudoHeaderCollector<P::Fields, B::Storage>),
+    Fields(Ordinary<B>),
+    // A required pseudo-header may still turn up after an ordinary field.
+    // Keep scanning to diagnose its position before reporting its absence.
+    Incomplete(MalformedMessageError),
+}
+
+struct Ordinary<B: BuildHeaders> {
+    message: Message,
+    explicit: Option<Authority<AuthorityData<B::Storage>>>,
+    needs_authority: bool,
+    host: Option<WithIndexing<HostField<AuthorityData<B::Storage>>>>,
+    lengths: Vec<FieldValue>,
+    builder: Result<B, B::Error>,
+}
+
+impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> State<B, P> {
+    fn ordinary(
+        self,
+        kind: HeadersKind,
+        advertised: bool,
+    ) -> Result<Ordinary<B>, MalformedMessageError> {
+        let fields = match self {
+            Self::Fields(ordinary) => return Ok(ordinary),
+            Self::Incomplete(error) => return Err(error),
+            Self::Pseudo(fields) => fields,
+        };
+        let (message, pseudo, explicit, needs_authority) = match kind {
+            HeadersKind::Request => {
+                let request = P::request(fields)?;
+                let info = P::inspect(&request);
+                if info.extended && !advertised {
+                    return Err(MalformedMessageError::ProtocolNotEnabled);
+                }
+                (
+                    Message::Request(info.class),
+                    PseudoHeaders::Request(request),
+                    info.explicit,
+                    info.needs_authority,
+                )
+            }
+            HeadersKind::Response => {
+                let status = P::response(fields)?;
+                if status.value.get() == 101 {
+                    return Err(MalformedMessageError::SwitchingProtocols);
+                }
+                (
+                    Message::Response(status.value),
+                    PseudoHeaders::Response(status),
+                    None,
+                    false,
+                )
+            }
+            HeadersKind::Trailers => (Message::Trailers, PseudoHeaders::Trailers, None, false),
+        };
+        Ok(Ordinary {
+            message,
+            explicit,
+            needs_authority,
+            host: None,
+            lengths: Vec::new(),
+            builder: B::begin(pseudo),
         })
     }
-
-    fn is_for_request(self) -> bool {
-        self != Self::Status
-    }
-}
-
-/// The values of the pseudo-header fields of a section, as the octets of the
-/// lines, not yet checked as the values that they are.
-#[derive(Debug, Default)]
-pub(super) struct PseudoFields {
-    pub(super) method: Option<Bytes>,
-    pub(super) scheme: Option<Bytes>,
-    pub(super) authority: Option<Bytes>,
-    pub(super) path: Option<Bytes>,
-    pub(super) protocol: Option<Bytes>,
-    pub(super) status: Option<Bytes>,
-}
-
-impl PseudoFields {
-    fn slot(&mut self, pseudo: Pseudo) -> &mut Option<Bytes> {
-        match pseudo {
-            Pseudo::Method => &mut self.method,
-            Pseudo::Scheme => &mut self.scheme,
-            Pseudo::Authority => &mut self.authority,
-            Pseudo::Path => &mut self.path,
-            Pseudo::Protocol => &mut self.protocol,
-            Pseudo::Status => &mut self.status,
+    fn accept(
+        mut self,
+        line: usize,
+        field: Field<Bytes, Vec<u8>, Bytes>,
+        kind: HeadersKind,
+        advertised: bool,
+    ) -> Result<Self, MalformedMessageError> {
+        use MalformedMessageError as E;
+        let never = matches!(
+            field.line,
+            FieldLine::LiteralWithNameReference {
+                never_index: true,
+                ..
+            } | FieldLine::LiteralWithLiteralName {
+                never_index: true,
+                ..
+            }
+        );
+        let name = octets(field.name);
+        let value = octets(field.value);
+        if name.starts_with(b":") {
+            if kind == HeadersKind::Trailers {
+                return Err(E::PseudoHeaderInTrailers { line });
+            }
+            let Self::Pseudo(ref mut collector) = self else {
+                return Err(E::PseudoHeaderAfterField { line });
+            };
+            let empty = value.is_empty();
+            let indexing = if never {
+                FieldIndexing::Never
+            } else {
+                FieldIndexing::Allow
+            };
+            collector
+                .read_field(line, &name, value, indexing)
+                .map_err(|error| match error {
+                    ReadPseudoHeaderError::Unknown { .. } => E::UnknownPseudoHeader { line },
+                    ReadPseudoHeaderError::WrongKind { .. } if kind == HeadersKind::Request => {
+                        E::ResponsePseudoHeaderInRequest { line }
+                    }
+                    ReadPseudoHeaderError::WrongKind { .. } => {
+                        E::RequestPseudoHeaderInResponse { line }
+                    }
+                    ReadPseudoHeaderError::Duplicate { .. } => E::DuplicatePseudoHeader { line },
+                    ReadPseudoHeaderError::InvalidValue { source, .. } => {
+                        P::invalid(source.into_sum(), empty)
+                    }
+                })?;
+            return Ok(self);
         }
+        let mut ordinary = match self.ordinary(kind, advertised) {
+            Ok(ordinary) => ordinary,
+            Err(
+                error @ (E::MissingMethod
+                | E::MissingScheme
+                | E::MissingPath
+                | E::ConnectWithoutAuthority
+                | E::MissingStatus),
+            ) => return Ok(Self::Incomplete(error)),
+            Err(error) => return Err(error),
+        };
+        let name = FieldName::from_lowercase(name).map_err(|error| match error {
+            LowercaseFieldNameError::Uppercase { .. } => E::UppercaseFieldName { line },
+            LowercaseFieldNameError::Invalid { source } => E::InvalidFieldName { line, source },
+        })?;
+        let value =
+            FieldValue::new(value).map_err(|source| E::InvalidFieldValue { line, source })?;
+        let indexing = if never {
+            FieldIndexing::Never
+        } else {
+            FieldIndexing::default_for(&name)
+        };
+        if kind == HeadersKind::Request && name == FieldName::TE {
+            if list::members(value.as_bytes())
+                .any(|member| !member.eq_ignore_ascii_case(b"trailers"))
+            {
+                return Err(E::TeOtherThanTrailers);
+            }
+        } else if is_connection_specific(&name) {
+            return Err(E::ConnectionSpecificField { line });
+        }
+        if kind == HeadersKind::Request && name == FieldName::HOST {
+            if ordinary.host.is_some() {
+                return Err(E::InvalidHost {
+                    source: HostFieldError::Repeated,
+                });
+            }
+            let host = HostField::from_data(AuthorityData::<B::Storage>::from(
+                value.clone().into_bytes(),
+            ))
+            .context(InvalidHostSnafu)?;
+            ordinary.host = Some(WithIndexing {
+                value: host,
+                indexing,
+            });
+        } else if kind != HeadersKind::Trailers && name == FieldName::CONTENT_LENGTH {
+            // Retain only length values for the combined list parser, including
+            // empty members and error offsets across multiple lines.
+            ordinary.lengths.push(value.clone());
+        }
+        if let Ok(builder) = &mut ordinary.builder
+            && let Err(error) = builder.push(HttpFieldLine {
+                name,
+                value,
+                indexing,
+            })
+        {
+            ordinary.builder = Err(error);
+        }
+        Ok(Self::Fields(ordinary))
     }
 }
 
-/// A field section read: the pseudo-header fields and the other fields, each
-/// in its order.
-#[derive(Debug)]
-pub(super) struct Section {
-    pub(super) pseudo: PseudoFields,
-    pub(super) fields: FieldSection,
+impl<B: BuildHeaders> Ordinary<B> {
+    fn finish(self) -> Result<Built<B>, MalformedMessageError> {
+        let length = ContentLengthKey::parse_field(self.lengths.into_iter())
+            .context(InvalidContentLengthSnafu)?;
+        let fallback = check_host(self.explicit.as_ref(), self.host)?;
+        if self.needs_authority && self.explicit.is_none() && fallback.is_none() {
+            return Err(MalformedMessageError::SchemeWithoutAuthority {
+                source: MissingAuthorityError,
+            });
+        }
+        Ok(Received {
+            message: self.message,
+            length,
+
+            result: self.builder.and_then(|builder| builder.finish(fallback)),
+        })
+    }
 }
 
 /// Reads the prefix of the field section `payload`, which is a whole HEADERS
@@ -129,13 +277,17 @@ pub(super) fn read_prefix(payload: &mut Bytes) -> Result<SectionPrefix, DecodeHe
 /// Required Insert Count that the decoder acknowledges. A section that needs
 /// entries the table has not received is [blocked](Decoded::Blocked), and no
 /// line of it is read.
-pub(super) fn read_section_after_prefix(
+pub(crate) fn read_section_after_prefix<
+    B: BuildHeaders,
+    P: ReadRequest<B::Storage, Request = B::Request>,
+>(
     prefix: SectionPrefix,
     lines: Bytes,
     maximum_size: usize,
-    kind: MessageKind,
+    kind: HeadersKind,
+    advertised: bool,
     table: &impl DynamicTable<Bytes = Bytes>,
-) -> Result<Decoded<Section>, DecodeHeadError> {
+) -> Result<Decoded<Built<B>>, DecodeHeadError> {
     let section =
         match read_qpack_section::<_, Vec<u8>, _>(prefix, lines, table, maximum_size, maximum_size)
             .context(PrefixSnafu)?
@@ -150,27 +302,29 @@ pub(super) fn read_section_after_prefix(
             }
         };
     let required_insert_count = section.required_insert_count.get();
-    let mut pseudo = PseudoFields::default();
-    let mut fields = FieldSection::new();
-    let mut malformed = None;
-    let mut seen_field = false;
+    let direction = if kind == HeadersKind::Response {
+        PseudoHeaderKind::Response
+    } else {
+        PseudoHeaderKind::Request
+    };
+    // The built-in list has one declaration for each distinct HTTP name.
+    let mut state = Ok(State::<B, P>::Pseudo(P::collector(direction)));
     for (line, field) in section.fields.enumerate() {
         let field = field.map_err(decode_error)?;
-        if malformed.is_none() {
-            malformed =
-                accept_line(line, field, kind, &mut seen_field, &mut pseudo, &mut fields).err();
-        }
+        state = state.and_then(|s| s.accept(line, field, kind, advertised));
     }
-    Ok(match malformed {
-        Some(source) => Decoded::Malformed {
-            source,
-            required_insert_count,
+    Ok(
+        match state.and_then(|s| s.ordinary(kind, advertised)?.finish()) {
+            Ok(value) => Decoded::Ready {
+                value,
+                required_insert_count,
+            },
+            Err(source) => Decoded::Malformed {
+                source,
+                required_insert_count,
+            },
         },
-        None => Decoded::Ready {
-            value: Section { pseudo, fields },
-            required_insert_count,
-        },
-    })
+    )
 }
 
 /// The failure of reading one field line.
@@ -194,119 +348,19 @@ fn octets(bytes: FieldBytes<Bytes, Vec<u8>, Bytes>) -> Bytes {
     }
 }
 
-fn accept_line(
-    line: usize,
-    field: Field<Bytes, Vec<u8>, Bytes>,
-    kind: MessageKind,
-    seen_field: &mut bool,
-    pseudo: &mut PseudoFields,
-    fields: &mut FieldSection,
-) -> Result<(), MalformedMessageError> {
-    let Field {
-        line: wire_line,
-        name,
-        value,
-    } = field;
-    let never_index = matches!(
-        wire_line,
-        FieldLine::LiteralWithNameReference {
-            never_index: true,
-            ..
-        } | FieldLine::LiteralWithLiteralName {
-            never_index: true,
-            ..
-        }
-    );
-    let (name, value) = (octets(name), octets(value));
-    if name.first() == Some(&b':') {
-        if kind == MessageKind::Trailers {
-            return PseudoHeaderInTrailersSnafu { line }.fail();
-        }
-        if *seen_field {
-            return PseudoHeaderAfterFieldSnafu { line }.fail();
-        }
-        let Some(defined) = Pseudo::of(&name) else {
-            return UnknownPseudoHeaderSnafu { line }.fail();
-        };
-        match (kind, defined.is_for_request()) {
-            (MessageKind::Request, false) => {
-                return ResponsePseudoHeaderInRequestSnafu { line }.fail();
-            }
-            (MessageKind::Response, true) => {
-                return RequestPseudoHeaderInResponseSnafu { line }.fail();
-            }
-            _ => {}
-        }
-        let slot = pseudo.slot(defined);
-        if slot.is_some() {
-            return DuplicatePseudoHeaderSnafu { line }.fail();
-        }
-        *slot = Some(value);
-        return Ok(());
-    }
-    *seen_field = true;
-    if name.iter().any(u8::is_ascii_uppercase) {
-        return UppercaseFieldNameSnafu { line }.fail();
-    }
-    let name = FieldName::new(name).context(InvalidFieldNameSnafu { line })?;
-    let value = FieldValue::new(value).context(InvalidFieldValueSnafu { line })?;
-    // A request can have TE: whether its value is only `trailers` is a rule
-    // of the whole section, which the reader of the request checks.
-    let te_of_request = kind == MessageKind::Request && name == FieldName::TE;
-    if is_connection_specific(&name) && !te_of_request {
-        return ConnectionSpecificFieldSnafu { line }.fail();
-    }
-    let http_line = if never_index {
-        HttpFieldLine {
-            name,
-            value,
-            indexing: FieldIndexing::Never,
-        }
-    } else {
-        HttpFieldLine::with_default_indexing(name, value)
-    };
-    fields.append(http_line);
-    Ok(())
-}
-
-/// The field lines of a section that is being written, borrowed from the
-/// head that it is written from.
+/// Static encoding for test fixtures, using the production field order and policies.
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Default)]
-pub(super) struct Lines<'a> {
-    lines: Vec<FieldLine<&'a [u8], &'a [u8]>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl<'a> Lines<'a> {
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a pseudo-header field.
-    pub(super) fn pseudo(&mut self, name: &'static [u8], value: &'a [u8]) {
-        self.lines
-            .push(field_line(name, value, FieldIndexing::Allow));
-    }
-
-    /// Adds each field of `fields`, whose names are lowercase.
-    pub(super) fn fields(&mut self, fields: &'a FieldSection) {
-        self.lines.extend(
-            fields
-                .iter()
-                .map(|line| field_line(line.name.as_bytes(), line.value.as_bytes(), line.indexing)),
-        );
-    }
-
-    /// Writes the section to `output`.
-    pub(super) fn write(self, output: &mut BytesMut) {
-        use nitori_codec::host::EncodeHostExt as _;
-        let payload = FieldSectionPayload::new(SectionPrefix::default(), self.lines)
-            .expect("a section of valid lines fits u64::MAX");
-        output
-            .sync_encode_unpin(payload)
-            .expect("a BytesMut accepts all bytes written to it");
-    }
+pub(crate) fn encode_headers(headers: &crate::Headers, output: &mut BytesMut) {
+    use nitori_codec::host::EncodeHostExt as _;
+    let fields = crate::headers::flatten_headers(headers.clone());
+    let lines = fields
+        .iter()
+        .map(|f| field_line(&f.name, &f.value, f.indexing));
+    let payload = FieldSectionPayload::new(SectionPrefix::default(), lines)
+        .expect("an in-memory field section fits u64");
+    output
+        .sync_encode_unpin(payload)
+        .expect("BytesMut accepts every byte");
 }
 
 /// The shortest line that gives a field in static mode: its index in the static

@@ -2,13 +2,17 @@ use super::super::MalformedMessageError;
 use super::super::test_support::decode_request_head;
 use super::super::test_support::{StaticError, fields, section};
 use super::encode_request_head;
+use crate::RequestHead;
 use alloc::{vec, vec::Vec};
 use bytes::{Bytes, BytesMut};
-use iku_semantics::head::{RequestHead, RequestHeadError};
+use iku_semantics::field::FieldSection;
+use iku_semantics::head::{
+    HttpRequests, IndexedHttpRequestControl, IntoPlain, RequestControlError,
+};
 use iku_semantics::method::Method;
-use iku_semantics::protocol::Protocol;
-use iku_semantics::target::{AsteriskTarget, RequestTarget, TargetUri};
+use iku_semantics::target::{AsteriskTarget, HttpTargetRef, RequestTarget, TargetUri};
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_driver::nitori_hetero::sum::Sum3;
 
 const LIMIT: usize = 16384;
 
@@ -58,16 +62,26 @@ fn uri(scheme: Scheme, authority: Option<Authority>, path: &'static str) -> Requ
     )
 }
 
+fn request_head(method: Method, target: RequestTarget, fields: FieldSection) -> RequestHead {
+    RequestHead {
+        control: IndexedHttpRequestControl::new(method, target).unwrap(),
+        fields,
+    }
+}
+
 #[test]
 fn a_get_request_is_read() {
     let head = decode(GET).unwrap();
     assert_eq!(*head.method(), Method::GET);
     assert_eq!(
-        *head.target(),
-        uri(Scheme::HTTPS, Some(authority("example.com")), "/index.html")
+        head.target().into_plain(),
+        HttpTargetRef::from(&uri(
+            Scheme::HTTPS,
+            Some(authority("example.com")),
+            "/index.html"
+        ))
     );
-    assert_eq!(head.protocol(), None);
-    assert!(head.fields().is_empty());
+    assert!(head.fields.is_empty());
 }
 
 #[test]
@@ -79,7 +93,7 @@ fn the_fields_are_read_in_order_with_repeated_names() {
     ]))
     .unwrap();
     assert_eq!(
-        *head.fields(),
+        head.fields,
         fields(&[("accept", "a"), ("cookie", "x=1"), ("cookie", "y=2")])
     );
 }
@@ -87,7 +101,7 @@ fn the_fields_are_read_in_order_with_repeated_names() {
 #[test]
 fn te_trailers_is_accepted() {
     let head = decode(&with(&[("te", "trailers")])).unwrap();
-    assert_eq!(*head.fields(), fields(&[("te", "trailers")]));
+    assert_eq!(head.fields, fields(&[("te", "trailers")]));
 }
 
 #[test]
@@ -97,17 +111,18 @@ fn a_request_without_authority_takes_the_authority_of_the_host_field() {
     lines.push(("host", "Example.COM:8443"));
     let head = decode(&lines).unwrap();
     assert_eq!(
-        *head.target(),
-        uri(
+        head.target().into_plain(),
+        HttpTargetRef::from(&uri(
             Scheme::HTTPS,
             Some(authority("example.com:8443")),
             "/index.html"
-        )
+        ))
     );
-    assert!(
-        head.fields()
-            .contains(&iku_semantics::field::FieldName::HOST)
-    );
+    let Sum3::V0(target) = head.target() else {
+        panic!("expected a URI");
+    };
+    assert_eq!(target.authority.unwrap().value.host_bytes(), b"Example.COM");
+    assert!(head.fields.contains(&iku_semantics::field::FieldName::HOST));
 }
 
 #[test]
@@ -122,8 +137,8 @@ fn a_scheme_without_mandatory_authority_needs_none() {
     let lines = [(":method", "GET"), (":scheme", "foo"), (":path", "/x")];
     let head = decode(&lines).unwrap();
     assert_eq!(
-        *head.target(),
-        uri(Scheme::from_static("foo").unwrap(), None, "/x")
+        head.target().into_plain(),
+        HttpTargetRef::from(&uri(Scheme::from_static("foo").unwrap(), None, "/x"))
     );
 }
 
@@ -137,10 +152,10 @@ fn an_options_request_for_the_server_is_read() {
     ];
     let head = decode(&lines).unwrap();
     assert_eq!(
-        *head.target(),
-        RequestTarget::Asterisk(
+        head.target().into_plain(),
+        HttpTargetRef::from(&RequestTarget::Asterisk(
             AsteriskTarget::new(Scheme::HTTPS, Some(authority("example.com"))).unwrap()
-        )
+        ))
     );
 }
 
@@ -149,14 +164,13 @@ fn a_connect_request_has_only_the_authority() {
     let lines = [(":method", "CONNECT"), (":authority", "example.com:443")];
     let head = decode(&lines).unwrap();
     assert_eq!(
-        *head.target(),
-        RequestTarget::Authority(authority("example.com:443"))
+        head.target().into_plain(),
+        HttpTargetRef::from(&RequestTarget::Authority(authority("example.com:443")))
     );
 }
 
 #[test]
-fn an_extended_connect_request_has_a_protocol_and_a_uri() {
-    // RFC 9220 §3, the request of RFC 8441 §5.1.
+fn a_protocol_pseudo_header_is_unknown_to_the_base_request_parser() {
     let lines = [
         (":method", "CONNECT"),
         (":protocol", "websocket"),
@@ -165,19 +179,13 @@ fn an_extended_connect_request_has_a_protocol_and_a_uri() {
         (":authority", "server.example.com"),
         ("sec-websocket-version", "13"),
     ];
-    let head = decode(&lines).unwrap();
-    assert_eq!(*head.method(), Method::CONNECT);
-    assert_eq!(
-        head.protocol(),
-        Some(&Protocol::from_static("websocket").unwrap())
-    );
-    assert_eq!(
-        *head.target(),
-        uri(
-            Scheme::HTTPS,
-            Some(authority("server.example.com")),
-            "/chat"
-        )
+    let error = malformed(&lines);
+    assert!(
+        matches!(
+            error,
+            MalformedMessageError::UnknownPseudoHeader { line: 1 }
+        ),
+        "{error:?}"
     );
 }
 
@@ -323,22 +331,6 @@ fn a_repeated_pseudo_header_field_is_malformed() {
             "{name} {error:?}"
         );
     }
-    let lines = [
-        (":method", "CONNECT"),
-        (":protocol", "a"),
-        (":protocol", "b"),
-        (":scheme", "https"),
-        (":path", "/"),
-        (":authority", "example.com"),
-    ];
-    let error = malformed(&lines);
-    assert!(
-        matches!(
-            error,
-            MalformedMessageError::DuplicatePseudoHeader { line: 2 }
-        ),
-        "{error:?}"
-    );
 }
 
 #[test]
@@ -468,7 +460,7 @@ fn an_https_request_without_any_authority_is_malformed() {
 }
 
 #[test]
-fn a_protocol_that_is_not_valid_is_malformed() {
+fn an_invalid_protocol_value_still_has_an_unknown_name() {
     let lines = [
         (":method", "CONNECT"),
         (":protocol", "web socket"),
@@ -478,7 +470,10 @@ fn a_protocol_that_is_not_valid_is_malformed() {
     ];
     let error = malformed(&lines);
     assert!(
-        matches!(error, MalformedMessageError::InvalidProtocol { .. }),
+        matches!(
+            error,
+            MalformedMessageError::UnknownPseudoHeader { line: 1 }
+        ),
         "{error:?}"
     );
 }
@@ -513,7 +508,7 @@ fn a_connect_request_breaks_the_rules_of_connect() {
         matches!(
             error,
             MalformedMessageError::InconsistentRequest {
-                source: RequestHeadError::ConnectWithoutPort
+                source: RequestControlError::ConnectWithoutPort
             }
         ),
         "{error:?}"
@@ -521,45 +516,12 @@ fn a_connect_request_breaks_the_rules_of_connect() {
 }
 
 #[test]
-fn an_extended_connect_request_needs_a_scheme_and_a_path() {
-    let lines = [
-        (":method", "CONNECT"),
-        (":protocol", "websocket"),
-        (":authority", "example.com"),
-    ];
-    let error = malformed(&lines);
-    assert!(
-        matches!(error, MalformedMessageError::MissingScheme),
-        "{error:?}"
-    );
-    let lines = [
-        (":method", "CONNECT"),
-        (":protocol", "websocket"),
-        (":scheme", "https"),
-        (":authority", "example.com"),
-    ];
-    let error = malformed(&lines);
-    assert!(
-        matches!(error, MalformedMessageError::MissingPath),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn a_protocol_on_another_method_than_connect_is_malformed() {
-    let error = malformed(
-        &with(&[])
-            .into_iter()
-            .chain([(":protocol", "websocket")])
-            .collect::<Vec<_>>(),
-    );
-    // The pseudo-header field comes after the others and before no field.
+fn a_protocol_pseudo_header_after_the_base_pseudo_headers_is_unknown() {
+    let error = malformed(&with(&[(":protocol", "websocket")]));
     assert!(
         matches!(
             error,
-            MalformedMessageError::InconsistentRequest {
-                source: RequestHeadError::ProtocolWithoutConnect
-            }
+            MalformedMessageError::UnknownPseudoHeader { line: 4 }
         ),
         "{error:?}"
     );
@@ -572,7 +534,7 @@ fn the_asterisk_form_is_only_for_options() {
         matches!(
             error,
             MalformedMessageError::InconsistentRequest {
-                source: RequestHeadError::AsteriskWithoutOptions
+                source: RequestControlError::AsteriskWithoutOptions
             }
         ),
         "{error:?}"
@@ -589,13 +551,11 @@ fn round_trip(head: &RequestHead) -> BytesMut {
 
 #[test]
 fn a_get_request_is_written_with_static_indices() {
-    let head = RequestHead::new(
+    let head = request_head(
         Method::GET,
         uri(Scheme::HTTPS, Some(authority("example.com")), "/"),
-        None,
         Default::default(),
-    )
-    .unwrap();
+    );
     let mut expected = vec![0x00, 0x00, 0xd1, 0xd7, 0x50, 0x0b];
     expected.extend_from_slice(b"example.com");
     expected.push(0xc1);
@@ -605,14 +565,13 @@ fn a_get_request_is_written_with_static_indices() {
 #[test]
 fn heads_are_read_back_as_they_were_written() {
     let heads = [
-        RequestHead::new(
+        request_head(
             Method::POST,
             uri(
                 Scheme::HTTPS,
                 Some(authority("example.com:8443")),
                 "/a/b?c=d&e",
             ),
-            None,
             fields(&[
                 ("accept", "*/*"),
                 ("content-type", "application/json"),
@@ -623,51 +582,36 @@ fn heads_are_read_back_as_they_were_written() {
                 ("content-length", "0"),
             ]),
         ),
-        RequestHead::new(
+        request_head(
             Method::from_static("PURGE").unwrap(),
             uri(Scheme::from_static("foo").unwrap(), None, "/x"),
-            None,
             Default::default(),
         ),
-        RequestHead::new(
+        request_head(
             Method::OPTIONS,
             RequestTarget::Asterisk(
                 AsteriskTarget::new(Scheme::HTTP, Some(authority("example.com"))).unwrap(),
             ),
-            None,
             Default::default(),
         ),
-        RequestHead::new(
+        request_head(
             Method::CONNECT,
             RequestTarget::Authority(authority("[2001:db8::1]:443")),
-            None,
             fields(&[("user-agent", "hatate")]),
-        ),
-        RequestHead::new(
-            Method::CONNECT,
-            uri(
-                Scheme::HTTPS,
-                Some(authority("server.example.com")),
-                "/chat",
-            ),
-            Some(Protocol::from_static("websocket").unwrap()),
-            fields(&[("sec-websocket-version", "13")]),
         ),
     ];
     for head in heads {
-        round_trip(&head.unwrap());
+        round_trip(&head);
     }
 }
 
 #[test]
 fn a_connect_request_is_written_with_only_the_authority() {
-    let head = RequestHead::new(
+    let head = request_head(
         Method::CONNECT,
-        RequestTarget::Authority(authority("example.com:443")),
-        None,
+        RequestTarget::Authority(authority("Example.COM:00443")),
         Default::default(),
-    )
-    .unwrap();
+    );
     let mut expected = vec![0x00, 0x00, 0xcf, 0x50, 0x0f];
     expected.extend_from_slice(b"example.com:443");
     assert_eq!(&round_trip(&head)[..], &expected[..]);

@@ -55,9 +55,9 @@ use crate::{
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::StreamReadError,
     head::MalformedMessageError,
-    headers::Headers,
     message::{CancelOnDrop, connection_ended},
     method_slot::MethodSlot,
+    protocol::{ReadRequest, Selected},
     quic::{QuicLayer, ReceiveError, StreamId},
     state::RequestFrames,
 };
@@ -87,8 +87,8 @@ enum Stage {
 }
 
 /// What reading one step of the stream gave.
-enum Step {
-    Headers(Headers),
+enum Step<T> {
+    Headers(T),
     Data { length: u64 },
     End,
 }
@@ -114,7 +114,7 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// It is the reading end of a server's request and of a client's response.
 /// [`next_frame`](Self::next_frame) gives the frames of the message in
 /// order using the selected [`ReceiveFrame`] implementation. For example,
-/// [`RequestStreamFrame`] holds decoded [`Headers`] or DATA frames whose payloads
+/// [`RequestStreamFrame`] holds decoded [`Headers`](crate::Headers) or DATA frames whose payloads
 /// are read from the reader. A server reads the head of the request, the
 /// DATA frames, and the trailers; a client reads the informational
 /// responses, the final response, the DATA frames and the trailers. The
@@ -221,9 +221,6 @@ pub struct RequestStreamReader<S: SharedConnection> {
     /// it for the writer of the response, and the reader of a client learns
     /// it from the writer of the request.
     method_slot: Option<MethodSlot>,
-    /// Whether this endpoint sent SETTINGS_ENABLE_CONNECT_PROTOCOL, which
-    /// lets a request have `:protocol`.
-    extended_connect: bool,
     /// A field section is being read: set while a read waits in one, so that
     /// a read dropped there is found.
     reading_section: bool,
@@ -283,7 +280,6 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             received: 0,
             request_method: None,
             method_slot: None,
-            extended_connect: false,
             reading_section: false,
         }
     }
@@ -323,22 +319,29 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// or the reader was abandoned or failed before.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    pub async fn next_frame<'a, F>(
+    pub fn next_frame<'a, F>(
         &'a mut self,
-    ) -> Result<Option<F>, ReadRequestStreamError<ReceiveError<LayerOf<S::Choices>>>>
+    ) -> impl core::future::Future<Output = Result<Option<F>, ReaderError<S>>>
     where
         F: ReceiveFrame<DataPayload<'a, S>>,
+        Selected<S::Composition>: ReadRequest<
+                <F::Builder as BuildHeaders>::Storage,
+                Request = <F::Builder as BuildHeaders>::Request,
+            >,
     {
-        match self.step().await? {
-            Step::Headers(headers) => {
-                let result = F::Builder::begin(headers.pseudo).and_then(|mut builder| {
-                    for line in headers.fields {
-                        builder.push(line)?;
-                    }
-                    builder.finish()
-                });
-                Ok(Some(F::headers(result)))
-            }
+        self.receive_frame::<F, F::Builder>()
+    }
+
+    // Give the builder its own type parameter so the future checking Send
+    // need not project it through a payload borrowing this reader.
+    async fn receive_frame<'a, F, B>(&'a mut self) -> Result<Option<F>, ReaderError<S>>
+    where
+        B: BuildHeaders,
+        F: ReceiveFrame<DataPayload<'a, S>, Builder = B>,
+        Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
+    {
+        match self.step::<B>().await? {
+            Step::Headers(result) => Ok(Some(F::headers(result))),
             Step::Data { length } => {
                 let frames = self
                     .input
@@ -406,15 +409,6 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             }
             Input::Gone => None,
         }
-    }
-
-    /// Whether this endpoint sent SETTINGS_ENABLE_CONNECT_PROTOCOL, so that
-    /// a request may have `:protocol` ([RFC 9220 §3]).
-    ///
-    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    #[cfg(test)]
-    pub(crate) const fn enable_extended_connect(&mut self) {
-        self.extended_connect = true;
     }
 
     /// The reader of a client learns the method of the request, which says

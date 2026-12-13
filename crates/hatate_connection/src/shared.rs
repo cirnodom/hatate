@@ -17,7 +17,9 @@ use core::{
 
 use nitori_sync::SharedState;
 
-use crate::{ConnectionDriver, config::ConnectionChoices, error::ConnectionEnd};
+use crate::{
+    ConnectionComposition, ConnectionDriver, config::ConnectionChoices, error::ConnectionEnd,
+};
 
 /// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
 /// each user: every `S` whose state is a driver and that is `Clone`, such as
@@ -29,17 +31,20 @@ use crate::{ConnectionDriver, config::ConnectionChoices, error::ConnectionEnd};
 pub trait SharedConnection: Clone {
     /// The type choices parameterizing the connection.
     type Choices: ConnectionChoices;
+    /// The composition shared with the driver.
+    type Composition: ConnectionComposition<Choices = Self::Choices> = Self::Choices;
 
     /// Runs `op` on the connection, borrowed for as long as it runs.
-    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Choices>) -> R) -> R;
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R;
 }
 
 impl<S, T> SharedConnection for S
 where
     S: SharedState<State = ConnectionDriver<T>> + Clone,
-    T: ConnectionChoices,
+    T: ConnectionComposition,
 {
-    type Choices = T;
+    type Choices = T::Choices;
+    type Composition = T;
 
     fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
         SharedState::with(self, op)

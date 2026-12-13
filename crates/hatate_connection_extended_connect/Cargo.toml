@@ -1,0 +1,25 @@
+[package]
+name = "hatate_connection_extended_connect"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Extended CONNECT negotiation and request forms for an HTTP/3 connection"
+
+[dependencies]
+hatate_connection.workspace = true
+hatate_wire_extended_connect.workspace = true
+iku_pseudo_headers.workspace = true
+iku_pseudo_headers_extended_connect.workspace = true
+iku_semantics.workspace = true
+iku_semantics_extended_connect.workspace = true
+bytes.workspace = true
+frunk_core.workspace = true
+hatate_wire.workspace = true
+nitori_driver.workspace = true
+
+[dev-dependencies]
+hatate_connection = { workspace = true, features = ["test-support"] }
+hatate_qpack.workspace = true
+iku_uri.workspace = true
+nitori_codec.workspace = true

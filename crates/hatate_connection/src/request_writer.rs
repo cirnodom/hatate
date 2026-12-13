@@ -43,7 +43,8 @@ use nitori_codec::{EncodeInto, EncodedLen, Widen, host::EncodeHostExt as _};
 use nitori_io::calls::WriteAllError;
 use sakuya_var_int::stream::WriteVarIntError;
 
-use checks::{Checks, Stage, method_class};
+pub(crate) use checks::method_class;
+use checks::{Checks, Stage};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
@@ -52,6 +53,7 @@ use crate::{
     error::ConnectionEndedError,
     message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
+    protocol::{Selected, SendRequest},
     qpack_table::SectionToken,
     quic::{QuicLayer, SendError, SendStream, StreamId},
 };
@@ -260,17 +262,6 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         }
     }
 
-    /// Whether the peer enabled the extended CONNECT with
-    /// SETTINGS_ENABLE_CONNECT_PROTOCOL, so that a request may have
-    /// `:protocol` ([RFC 9220 §3]). The connection does not read the setting
-    /// yet, so a writer is built with it disabled.
-    ///
-    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    #[cfg(test)]
-    pub(crate) const fn enable_extended_connect(&mut self) {
-        self.checks.enable_extended_connect();
-    }
-
     /// The identifier of the request stream ([RFC 9114 §6.1]).
     ///
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
@@ -307,23 +298,42 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     pub async fn write_headers<H: frame::IntoHeaders>(
         &mut self,
         headers: H,
-    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>> {
+    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>>
+    where
+        Selected<S::Composition>: SendRequest<H::Request>,
+    {
         self.write_frame(frame::Headers(headers)).await
     }
 
     async fn send_headers<H: frame::IntoHeaders>(
         &mut self,
         headers: H,
-    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>> {
+    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>>
+    where
+        Selected<S::Composition>: SendRequest<H::Request>,
+    {
+        use iku_semantics::field::FieldSection;
+
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
+        }
+        // Do not consume an application's one-shot source after the
+        // connection has ended. The driver checks again before encoding.
+        if let Some(end) = self.shared.with(|driver| driver.end().cloned()) {
+            return Err(ConnectionEndedError { end }.into());
         }
         // Finish reading the source before checking the whole section.
         // A late invalid line must not cause an earlier QPACK insertion.
         let Headers { pseudo, fields } = headers.into_headers();
         let headers = Headers {
-            pseudo,
-            fields: fields.into_iter().collect(),
+            pseudo: match pseudo {
+                PseudoHeaders::Request(r) => {
+                    PseudoHeaders::Request(Selected::<S::Composition>::prepare(r))
+                }
+                PseudoHeaders::Response(status) => PseudoHeaders::Response(status),
+                PseudoHeaders::Trailers => PseudoHeaders::Trailers,
+            },
+            fields: fields.into_iter().collect::<FieldSection<_>>(),
         };
         let request = self.method.as_ref().and_then(MethodSlot::get);
         let next = self.checks.headers(self.stage, &headers, request)?;
@@ -335,6 +345,10 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             .shared
             .with(|driver| driver.encode_headers(self.id, headers))
             .map_err(|error| match error {
+                EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
+                EncodeHeadersError::ExtendedConnectNotEnabled => {
+                    WriteRequestStreamError::ExtendedConnectNotEnabled
+                }
                 EncodeHeadersError::ConnectionEnded(end) => ConnectionEndedError { end }.into(),
                 EncodeHeadersError::PayloadTooLong(length) => {
                     WriteRequestStreamError::PayloadTooLong { length }

@@ -117,7 +117,7 @@ pub(super) async fn read_section<S: SharedConnection, T>(
     shared: &S,
     stream: StreamId,
     frames: &mut RequestFrames<LayerOf<S::Choices>>,
-    decode: impl Fn(SectionPrefix, Bytes, &DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
+    decode: impl Fn(SectionPrefix, Bytes, &DecoderTable, bool) -> Result<Decoded<T>, DecodeHeadError>,
 ) -> Result<T, SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>> {
     let mut payload = frames.frame().into_payload();
     // A payload longer than the limit holds a section over the size limit
@@ -156,7 +156,11 @@ pub(super) async fn read_section<S: SharedConnection, T>(
         Ok(FieldSectionBytes(lines)) => lines.freeze(),
         Err(error) => return Err(SectionFault::Read(bytes_fault(error))),
     };
-    match decode_section(shared, stream, |table| decode(prefix, lines.clone(), table)).await {
+    match decode_section(shared, stream, |table, advertised| {
+        decode(prefix, lines.clone(), table, advertised)
+    })
+    .await
+    {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(failure)) => Err(failure.into()),
         Err(_) => Err(SectionFault::Ended),

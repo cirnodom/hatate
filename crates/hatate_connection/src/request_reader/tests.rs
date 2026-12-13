@@ -15,14 +15,19 @@ use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     poisonable::Poisonable,
 };
-use iku_semantics::{field::FieldName, method::Method, protocol::Protocol, status::StatusCode};
+use iku_semantics::{
+    field::{FieldIndexing, FieldName, WithIndexing},
+    method::Method,
+    status::StatusCode,
+};
 use nitori_call::OnReceiver;
 use nitori_io::ReadChunkHostExt as _;
 use sakuya_var_int::VarInt;
 
 use super::*;
 use crate::{
-    ConnectionDriver, LayerChoices, PseudoHeaders, RequestPseudoHeaders, SharedConnectionDriver,
+    ConnectionDriver, Headers, LayerChoices, PseudoHeaders, RequestPseudoHeaders,
+    SharedConnectionDriver,
     codeless::CodelessReceiveStream,
     error::{ConnectionEnd, ConnectionError, FrameOrderError},
     head::test_support::section,
@@ -39,6 +44,13 @@ pub(crate) type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>
 pub(crate) type Reader = RequestStreamReader<Shared>;
 /// The failure of a read of a request stream on the in-memory layer.
 pub(crate) type ReadError = ReadRequestStreamError<MemoryReadError>;
+
+pub(crate) fn marked<T>(value: T) -> WithIndexing<T> {
+    WithIndexing {
+        value,
+        indexing: FieldIndexing::Allow,
+    }
+}
 
 /// The streams the peer has opened to the connection, which are read for as
 /// long as the test lasts.
@@ -249,6 +261,10 @@ pub(crate) fn poll<F: Future + Unpin + ?Sized>(future: &mut F) -> Poll<F::Output
 
 /// What a frame is, with the payload of a DATA frame read.
 #[derive(Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the test compares complete frames without boxing the headers"
+)]
 pub(crate) enum Seen {
     Headers(Headers),
     Data(Vec<u8>),
@@ -338,7 +354,7 @@ pub(crate) fn expect_request(seen: Seen) -> (Method, Vec<u8>) {
     else {
         panic!("not a request head: {seen:?}");
     };
-    (method, path.as_bytes().to_vec())
+    (method.value, path.value.as_bytes().to_vec())
 }
 
 pub(crate) const CAPACITY_220: [u8; 3] = [0x3f, 0xbd, 0x01];

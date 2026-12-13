@@ -5,6 +5,7 @@ mod common;
 
 use bytes::Bytes;
 use common::{
+    marked,
     spy::{
         SpyConn, SpyLayer, decode_encoder_instructions, make_req, read_spy_end, read_spy_head,
         run_spy, settle_spy,
@@ -12,8 +13,8 @@ use common::{
     yield_now,
 };
 use hatate_connection::{
-    ConnectionConfig, Headers, NameListPolicy, PseudoHeaders, QpackConfig, ResponsePseudoHeaders,
-    WriteRequestStreamError, quic::BidirectionalStream, test_support::memory_layers,
+    ConnectionConfig, Headers, NameListPolicy, PseudoHeaders, QpackConfig, WriteRequestStreamError,
+    quic::BidirectionalStream, test_support::memory_layers,
 };
 use hatate_qpack::{encoder_instruction::EncoderInstruction, string_literal::LiteralBytes};
 use hatate_wire::Role;
@@ -61,9 +62,7 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
             });
         }
         Headers {
-            pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
-                status: StatusCode::new(200).unwrap(),
-            }),
+            pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
             fields,
         }
     };

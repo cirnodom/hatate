@@ -15,7 +15,7 @@ use std::{
 };
 
 use common::{
-    Played, ReadError, Seen, counting, field, played, poll_once,
+    Played, ReadError, Seen, counting, field, marked, played, poll_once,
     qpack::{
         CAPACITY_220, Peer, Reading, accepted, authority_and_path, blocked_request, decoder_stream,
         dynamic_get, failure_chain, headers_frame, insert_with_literal_name, opened_request,
@@ -32,9 +32,9 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
     field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue},
     method::Method,
-    target::RequestTarget,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_driver::nitori_hetero::sum::Sum3;
 use sakuya_var_int::VarInt;
 
 const DECOMPRESSION_FAILED: ErrorCode = ErrorCode::new(VarInt::from_u32(0x0200));
@@ -42,12 +42,16 @@ const DECOMPRESSION_FAILED: ErrorCode = ErrorCode::new(VarInt::from_u32(0x0200))
 /// The authority and the path of the request that the headers make.
 fn path_of(headers: hatate_connection::Headers) -> (Vec<u8>, Vec<u8>) {
     let head = request_of(headers);
-    let RequestTarget::Uri(uri) = head.target() else {
+    let Sum3::V0(uri) = head.target() else {
         panic!("a request with a URI");
     };
     (
-        uri.authority().expect("an authority").to_bytes().to_vec(),
-        uri.path_and_query().as_bytes().to_vec(),
+        uri.authority
+            .expect("an authority")
+            .value
+            .to_bytes()
+            .to_vec(),
+        uri.path_and_query.value.as_bytes().to_vec(),
     )
 }
 
@@ -617,10 +621,10 @@ fn two_connections_exchange_dynamic_table_entries_and_preserve_never_index() {
         });
         Headers {
             pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-                method: Method::GET,
-                scheme: Scheme::HTTPS,
-                authority: Some(Authority::new(b"example.com").unwrap()),
-                path: PathAndQuery::from_static("/").unwrap(),
+                method: marked(Method::GET),
+                scheme: marked(Scheme::HTTPS),
+                authority: Some(marked(Authority::new(b"example.com").unwrap())),
+                path: marked(PathAndQuery::from_static("/").unwrap()),
             }),
             fields,
         }

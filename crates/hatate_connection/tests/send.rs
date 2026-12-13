@@ -220,7 +220,11 @@ fn connection_with_config_and_custom_send_policy_is_send() {
             encoder_policy: CustomSendPolicy::default(),
         },
     };
-    let mut driver = ConnectionDriver::with_config(server, Role::Server, config.clone());
+    let mut driver = ConnectionDriver::<LayerChoices<MemoryLayer, CustomSendPolicy>>::with_config(
+        server,
+        Role::Server,
+        config.clone(),
+    );
     assert_send(&driver);
     let _ = Pin::new(&mut driver).poll(&mut Context::from_waker(Waker::noop()));
     assert_send(&driver);

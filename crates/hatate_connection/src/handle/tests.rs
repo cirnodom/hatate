@@ -16,8 +16,9 @@ use sakuya_var_int::VarInt;
 use crate::{
     AcceptRequestError, ConnectionDriver, ConnectionHandle, Headers, LayerChoices,
     OpenRequestError, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
-    ResponsePseudoHeaders, SharedConnectionDriver,
+    SharedConnectionDriver,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError},
+    request_reader::tests::marked,
     test_support::{MemoryLayer, memory_layers},
 };
 
@@ -91,10 +92,10 @@ fn request(method: Method, content_length: Option<&'static str>) -> Headers {
     }
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method,
-            scheme: Scheme::HTTPS,
-            authority: Some(Authority::new(&b"example.com"[..]).unwrap()),
-            path: PathAndQuery::from_static("/index").unwrap(),
+            method: marked(method),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(Authority::new(&b"example.com"[..]).unwrap())),
+            path: marked(PathAndQuery::from_static("/index").unwrap()),
         }),
         fields,
     }
@@ -109,9 +110,7 @@ fn response(status: u16, content_length: Option<&'static str>) -> Headers {
         ));
     }
     Headers {
-        pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
-            status: StatusCode::new(status).unwrap(),
-        }),
+        pseudo: PseudoHeaders::Response(marked(StatusCode::new(status).unwrap())),
         fields,
     }
 }

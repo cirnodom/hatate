@@ -23,8 +23,8 @@ use nitori_driver::{
 };
 
 use crate::{
+    ConnectionComposition,
     codeless::CodelessReceiveStream,
-    config::ConnectionChoices,
     error::{ConnectionError, SingleStreamKind},
     protocol::WireParts,
     qpack_table::QpackTables,
@@ -71,17 +71,19 @@ fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
 }
 
 #[export_needs]
-impl<T: ConnectionChoices, Q: Composition> CallKind<Q, PeerUnidirectional<T>> for PeerStream<T> {
+impl<T: ConnectionComposition, Q: Composition> CallKind<Q, PeerUnidirectional<T>>
+    for PeerStream<T>
+{
     type Needs = List![
-        Mut<PeerSide>,
+        Mut<PeerSide<T>>,
         Mut<Closing>,
-        Mut<QpackTables<T::EncoderPolicy>>,
+        Mut<QpackTables<crate::EncoderPolicyOf<T::Choices>>>,
         OwnAddress<KeyAddress<Connection<T>, PeerUnidirectional<T>>>,
         Requests<NodeRequest<Connection<T>, PeerUnidirectional<T>>>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
-    fn start(start: &mut PeerStart<T::Layer>) -> Self {
+    fn start(start: &mut PeerStart<crate::LayerOf<T::Choices>>) -> Self {
         // invariant: the node is started once, with its stream.
         let stream = start.stream.take().expect("the stream is taken once");
         PeerStream::new(stream, start.role)
@@ -99,7 +101,7 @@ impl<T: ConnectionChoices, Q: Composition> CallKind<Q, PeerUnidirectional<T>> fo
 /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
 pub(crate) async fn peer_stream<
-    T: ConnectionChoices,
+    T: ConnectionComposition,
     W: CallFamily<
             C = PeerStream<T>,
             K = PeerUnidirectional<T>,
@@ -107,7 +109,7 @@ pub(crate) async fn peer_stream<
         >,
 >(
     host: &mut impl LentAccess<Family = W>,
-    stream: <T::Layer as QuicLayer>::ReceiveStream,
+    stream: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
     role: Role,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
@@ -130,7 +132,7 @@ pub(crate) async fn peer_stream<
 }
 
 /// Marks a stream of a kind the peer opens once as opened, or says it was.
-fn claim<T: ConnectionChoices, W>(
+fn claim<T: ConnectionComposition, W>(
     host: &mut impl LentAccess<Family = W>,
     kind: SingleStreamKind,
 ) -> Result<(), ConnectionError>
@@ -161,10 +163,10 @@ macro_rules! read_class {
     ($name:ident, $class:ty, $role:expr) => {
         async fn $name<T, W>(
             host: &mut impl LentAccess<Family = W>,
-            stream: <T::Layer as QuicLayer>::ReceiveStream,
+            stream: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
         ) -> Result<(), ConnectionError>
         where
-            T: ConnectionChoices,
+            T: ConnectionComposition,
             W: CallFamily<
                     C = PeerStream<T>,
                     K = PeerUnidirectional<T>,
@@ -172,7 +174,7 @@ macro_rules! read_class {
                 >,
         {
             type Stream<T> = CodelessReceiveStream<
-                <<T as ConnectionChoices>::Layer as QuicLayer>::ReceiveStream,
+                <crate::LayerOf<<T as ConnectionComposition>::Choices> as QuicLayer>::ReceiveStream,
             >;
             let start =
                 <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, ()> as DecodeFrom<

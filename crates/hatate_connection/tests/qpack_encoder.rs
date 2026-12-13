@@ -14,7 +14,7 @@ use std::{
 
 use bytes::Bytes;
 use common::{
-    response_headers,
+    marked, response_headers,
     spy::{
         SpyConn, SpyLayer, decode_decoder_instructions, decode_encoder_instructions,
         first_headers_prefix_and_lines, make_req, read_spy_end, read_spy_head, run_spy, settle_spy,
@@ -24,7 +24,7 @@ use common::{
 };
 use hatate_connection::{
     ConnectionConfig, Headers, NameListPolicy, PseudoHeaders, QpackConfig, RequestPseudoHeaders,
-    ResponsePseudoHeaders, quic::BidirectionalStream, test_support::memory_layers,
+    quic::BidirectionalStream, test_support::memory_layers,
 };
 use hatate_qpack::{
     decoder_instruction::DecoderInstruction,
@@ -448,10 +448,10 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
     });
     let req_sensitive = Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme: Scheme::HTTPS,
-            authority: Some(Authority::new(b"example.com").unwrap()),
-            path: PathAndQuery::from_static("/secret").unwrap(),
+            method: marked(Method::GET),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(Authority::new(b"example.com").unwrap())),
+            path: marked(PathAndQuery::from_static("/secret").unwrap()),
         }),
         fields: sensitive_fields,
     };
@@ -462,9 +462,7 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
         FieldValue::from_static("session=secret; HttpOnly").unwrap(),
     ));
     let resp_sensitive = Headers {
-        pseudo: PseudoHeaders::Response(ResponsePseudoHeaders {
-            status: StatusCode::new(200).unwrap(),
-        }),
+        pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
         fields: resp_fields,
     };
 

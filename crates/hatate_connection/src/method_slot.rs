@@ -32,23 +32,13 @@ pub(crate) enum MethodClass {
 
 impl MethodClass {
     /// The class of `method`.
-    pub(crate) fn of(method: &Method) -> Self {
-        if *method == Method::CONNECT {
+    pub(crate) fn of<D: nitori_bytes::AsBuf>(method: &Method<D>) -> Self {
+        if method == &Method::CONNECT {
             Self::Connect
-        } else if *method == Method::HEAD {
+        } else if method == &Method::HEAD {
             Self::Head
         } else {
             Self::Other
-        }
-    }
-
-    /// A method of this class, which the rules about the content of a
-    /// response cannot tell from the method of the request.
-    pub(crate) const fn representative(self) -> Method {
-        match self {
-            Self::Connect => Method::CONNECT,
-            Self::Head => Method::HEAD,
-            Self::Other => Method::GET,
         }
     }
 
@@ -82,6 +72,7 @@ impl MethodSlot {
     }
 
     /// Notes the method of the request.
+    #[cfg(test)]
     pub(crate) fn set(&self, method: &Method) {
         self.set_class(MethodClass::of(method));
     }

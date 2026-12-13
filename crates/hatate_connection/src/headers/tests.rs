@@ -2,19 +2,20 @@
 use alloc::vec::Vec;
 
 use iku_semantics::{
-    field::{FieldName, FieldSection, FieldValue},
-    head::{RequestHead, RequestHeadError, ResponseHead},
+    field::{FieldIndexing, FieldName, FieldSection, FieldValue},
+    head::{IndexedRequestControl, RequestControlError},
     method::Method,
-    protocol::Protocol,
     status::StatusCode,
-    target::RequestTarget,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_driver::nitori_hetero::sum::Sum3;
 
 use super::*;
+use crate::head::ReceivedRequestHead;
 use crate::head::test_support::{
-    decode_request_head, decode_response_head, decode_trailers, section,
+    decode_request_head, decode_response_head, decode_trailers, marked, section,
 };
+use crate::{RequestHead, ResponseHead};
 
 const LIMIT: usize = 16384;
 
@@ -56,10 +57,10 @@ fn standard(
 ) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method,
-            scheme: Scheme::HTTPS,
-            authority,
-            path: path("/"),
+            method: marked(method),
+            scheme: marked(Scheme::HTTPS),
+            authority: authority.map(marked),
+            path: marked(path("/")),
         }),
         fields: fields(extra),
     }
@@ -83,10 +84,10 @@ fn the_head_of_a_request_for_a_resource_is_its_four_pseudo_header_fields() {
     assert_eq!(
         headers.pseudo,
         PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
-            path: path("/index.html?q=1"),
+            method: marked(Method::GET),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(authority("example.com"))),
+            path: marked(path("/index.html?q=1")),
         })
     );
     assert_eq!(headers.pseudo.kind(), HeadersKind::Request);
@@ -104,14 +105,16 @@ fn an_options_request_for_the_server_is_the_asterisk_form_and_has_no_path() {
     assert_eq!(
         headers.pseudo,
         PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
+            method_indexing: FieldIndexing::Allow,
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(authority("example.com"))),
+            path_indexing: FieldIndexing::Allow,
         })
     );
     // Back, it is an OPTIONS request with the target `*`.
     let head = RequestHead::try_from(headers).unwrap();
     assert_eq!(*head.method(), Method::OPTIONS);
-    assert!(matches!(head.target(), RequestTarget::Asterisk(_)));
+    assert!(matches!(head.target(), Sum3::V2(_)));
 }
 
 #[test]
@@ -120,35 +123,12 @@ fn a_connect_request_is_its_authority_alone() {
     assert_eq!(
         headers.pseudo,
         PseudoHeaders::Request(RequestPseudoHeaders::Connect {
-            authority: authority("example.com:443")
+            method_indexing: FieldIndexing::Allow,
+            authority: marked(authority("example.com:443")),
         })
     );
     let head = RequestHead::try_from(headers).unwrap();
     assert_eq!(*head.method(), Method::CONNECT);
-}
-
-#[test]
-fn an_extended_connect_request_has_the_protocol_and_is_a_connect() {
-    let protocol = Protocol::from_static("websocket").unwrap();
-    let headers = Headers {
-        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect {
-            protocol: protocol.clone(),
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
-            path: path("/chat"),
-        }),
-        fields: fields(&[("sec-websocket-version", "13")]),
-    };
-    let head = RequestHead::try_from(headers.clone()).unwrap();
-    assert_eq!(*head.method(), Method::CONNECT);
-    assert_eq!(head.protocol(), Some(&protocol));
-    assert_eq!(
-        request_headers(ReceivedRequestHead {
-            head,
-            with_authority: true
-        }),
-        headers
-    );
 }
 
 #[test]
@@ -160,12 +140,41 @@ fn the_head_of_a_response_is_its_status_and_informational_ones_are_the_same() {
         assert_eq!(
             headers.pseudo,
             PseudoHeaders::Response(ResponsePseudoHeaders {
-                status: StatusCode::new(status.parse().unwrap()).unwrap()
+                value: StatusCode::new(status.parse().unwrap()).unwrap(),
+                indexing: FieldIndexing::Allow,
             })
         );
         assert_eq!(headers.pseudo.kind(), HeadersKind::Response);
         assert_eq!(ResponseHead::try_from(headers).unwrap(), head);
     }
+}
+
+#[test]
+fn pseudo_header_policies_survive_conversions_with_heads() {
+    let mut request = request_head(GET);
+    let Sum3::V0(indexing) = request.indexing_mut() else {
+        panic!("expected a URI request");
+    };
+    *indexing.method = FieldIndexing::Never;
+    *indexing.path_and_query = FieldIndexing::NoInsert;
+    let headers = request_headers(ReceivedRequestHead {
+        head: request.clone(),
+        with_authority: true,
+    });
+    let PseudoHeaders::Request(RequestPseudoHeaders::Standard { method, path, .. }) =
+        &headers.pseudo
+    else {
+        panic!("expected request pseudo-headers for a URI");
+    };
+    assert_eq!(method.indexing, FieldIndexing::Never);
+    assert_eq!(path.indexing, FieldIndexing::NoInsert);
+    assert_eq!(RequestHead::try_from(headers).unwrap(), request);
+
+    let mut response = decode_response_head(section(&[(":status", "200")]), LIMIT).unwrap();
+    response.control.indexing = FieldIndexing::Never;
+    let headers = response_headers(response.clone());
+    assert_eq!(headers.pseudo, PseudoHeaders::Response(response.control));
+    assert_eq!(ResponseHead::try_from(headers).unwrap(), response);
 }
 
 #[test]
@@ -221,12 +230,14 @@ fn headers_of_another_kind_are_no_head_and_the_error_names_both() {
 fn a_request_without_authority_takes_the_one_its_host_field_gives() {
     let headers = standard(Method::GET, None, &[("host", "Example.COM:8443")]);
     let head = RequestHead::try_from(headers).unwrap();
-    let RequestTarget::Uri(target) = head.target() else {
+    let Sum3::V0(target) = head.target() else {
         panic!("a URI target");
     };
-    assert_eq!(target.authority(), Some(&authority("example.com:8443")));
+    let target_authority = target.authority.unwrap();
+    assert_eq!(target_authority, &marked(authority("example.com:8443")));
+    assert_eq!(target_authority.value.host_bytes(), b"Example.COM");
     // The Host field stays among the fields.
-    assert!(head.fields().contains(&FieldName::HOST));
+    assert!(head.fields.contains(&FieldName::HOST));
     // `:authority` wins when there is both.
     let headers = standard(
         Method::GET,
@@ -263,8 +274,10 @@ fn a_scheme_that_needs_an_authority_is_not_made_a_target_without_one() {
     // The asterisk form too.
     let headers = Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
-            scheme: Scheme::HTTPS,
+            method_indexing: FieldIndexing::Allow,
+            scheme: marked(Scheme::HTTPS),
             authority: None,
+            path_indexing: FieldIndexing::Allow,
         }),
         fields: fields(&[]),
     };
@@ -287,7 +300,7 @@ fn a_method_that_does_not_agree_with_the_target_is_reported_by_the_head() {
     let RequestHeadFromHeadersError::InconsistentRequest { source } = error else {
         panic!("{error:?}");
     };
-    let _: RequestHeadError = source;
+    assert_eq!(source, RequestControlError::ConnectWithoutAuthorityForm);
 }
 
 #[test]
@@ -318,7 +331,7 @@ fn request_head_with(
 ) -> RequestHead {
     let mut head = request_head(lines);
     for &(name, value) in extra {
-        head.fields_mut()
+        head.fields
             .append(iku_semantics::field::FieldLine::with_default_indexing(
                 FieldName::from_static(name).unwrap(),
                 FieldValue::from_static(value).unwrap(),
@@ -344,18 +357,32 @@ fn the_headers_of_a_request_head_leave_out_what_http3_does_not_carry() {
     );
     let headers = Headers::from(&head);
     // The connection-specific fields are gone, those a `Connection` line
-    // lists with them, and `TE` with only `trailers` stays, after the
-    // others.
+    // lists with them, and `TE` with only `trailers` stays, in its
+    // original position.
     assert_eq!(names(&headers), [b"accept".to_vec(), b"te".to_vec()]);
     assert_eq!(
         headers.pseudo,
         PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
-            path: path("/index.html?q=1"),
+            method: marked(Method::GET),
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(authority("example.com"))),
+            path: marked(path("/index.html?q=1")),
         })
     );
+    let head = request_head_with(
+        GET,
+        &[
+            ("te", "trailers"),
+            ("x", "one"),
+            ("te", "Trailers"),
+            ("x", "two"),
+        ],
+    );
+    assert_eq!(
+        names(&Headers::from(&head)),
+        [b"te".to_vec(), b"x".to_vec(), b"te".to_vec(), b"x".to_vec()]
+    );
+
     // A `TE` that holds more than `trailers` goes too.
     let head = request_head_with(GET, &[("te", "trailers, gzip")]);
     assert_eq!(names(&Headers::from(&head)), Vec::<Vec<u8>>::new());
@@ -385,7 +412,7 @@ fn the_headers_of_a_request_head_do_not_have_the_host_field_when_the_head_has_an
     else {
         panic!("{headers:?}");
     };
-    assert_eq!(got, &authority("example.com"));
+    assert_eq!(got, &marked(authority("example.com")));
     // The head the headers make is the one they came from, but for the Host
     // field.
     let back = RequestHead::try_from(headers).unwrap();
@@ -403,7 +430,8 @@ fn the_headers_of_the_other_request_heads_have_the_forms_of_their_targets() {
     assert_eq!(
         headers.pseudo,
         PseudoHeaders::Request(RequestPseudoHeaders::Connect {
-            authority: authority("example.com:443"),
+            method_indexing: FieldIndexing::Allow,
+            authority: marked(authority("example.com:443")),
         })
     );
     assert!(headers.fields.is_empty());
@@ -421,9 +449,9 @@ fn the_headers_of_the_other_request_heads_have_the_forms_of_their_targets() {
 
 #[test]
 fn the_headers_of_a_response_head_leave_out_what_http3_does_not_carry() {
-    let head = ResponseHead::new(
-        StatusCode::new(200).unwrap(),
-        fields(&[
+    let head = ResponseHead {
+        control: marked(StatusCode::new(200).unwrap()),
+        fields: fields(&[
             ("content-type", "text/plain"),
             ("connection", "close, x-listed"),
             ("x-listed", "1"),
@@ -432,7 +460,7 @@ fn the_headers_of_a_response_head_leave_out_what_http3_does_not_carry() {
             ("te", "trailers"),
             ("content-length", "4"),
         ]),
-    );
+    };
     let headers = Headers::from(&head);
     assert_eq!(
         names(&headers),
@@ -441,7 +469,8 @@ fn the_headers_of_a_response_head_leave_out_what_http3_does_not_carry() {
     assert_eq!(
         headers.pseudo,
         PseudoHeaders::Response(ResponsePseudoHeaders {
-            status: StatusCode::new(200).unwrap(),
+            value: StatusCode::new(200).unwrap(),
+            indexing: FieldIndexing::Allow,
         })
     );
     // The head is the same one again, without the fields.

@@ -94,16 +94,22 @@ impl Closing {
 
 /// What the peer's control stream and QPACK streams have given so far.
 #[derive(Numbered)]
-pub struct PeerSide {
+pub struct PeerSideTag;
+
+pub struct PeerSide<T: crate::ConnectionComposition> {
     pub(crate) control: bool,
     pub(crate) qpack_encoder: bool,
     pub(crate) qpack_decoder: bool,
-    pub(crate) settings: Option<Settings<SettingList>>,
+    pub(crate) settings: Option<Settings<SettingList<crate::protocol::Selected<T>>>>,
     pub(crate) goaway: Option<GoawayId>,
     pub(crate) max_push_id: Option<PushId>,
 }
 
-impl PeerSide {
+impl<T: crate::ConnectionComposition> Numbered for PeerSide<T> {
+    type Number = <PeerSideTag as Numbered>::Number;
+}
+
+impl<T: crate::ConnectionComposition> PeerSide<T> {
     pub(crate) fn new() -> Self {
         Self {
             control: false,
@@ -161,6 +167,10 @@ pub struct LocalSide {
 }
 
 impl LocalSide {
+    pub(crate) const fn settings_sent(&self) -> bool {
+        !matches!(self.stream_stage, LocalStreamStage::OpeningControl { .. })
+    }
+
     /// Asks for a GOAWAY frame with `id` ([RFC 9114 §5.2]), by an endpoint
     /// in `role`. A frame asked for before the previous one was sent
     /// replaces it.

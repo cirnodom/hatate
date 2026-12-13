@@ -5,22 +5,17 @@ mod common;
 use std::cell::Cell;
 
 use common::{
-    Seen, accept, content, data_lengths, field, open, pair, read_all, read_frame, read_head,
-    request, request_headers, request_of, response_headers, status_of, trailers, write_data,
-    yield_now,
+    Seen, accept, connect_head, content, data_lengths, field, open, pair, read_all, read_frame,
+    read_head, request, request_headers, request_of, response_headers, status_of, trailers,
+    write_data, yield_now,
 };
 use hatate_connection::{
-    Headers, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, WriteRequestStreamError,
+    Headers, PseudoHeaders, ReadRequestStreamError, ResponseHead, WriteRequestStreamError,
     quic::StreamId,
 };
 use hatate_wire::error_code::ErrorCode;
-use iku_semantics::{
-    field::FieldSection,
-    head::{RequestHead, ResponseHead},
-    method::Method,
-    target::RequestTarget,
-};
-use iku_uri::Authority;
+use iku_semantics::method::Method;
+use nitori_driver::nitori_hetero::sum::Sum3;
 use sakuya_var_int::VarInt;
 
 #[test]
@@ -64,7 +59,7 @@ fn a_get_without_content_is_answered() {
     let (id, head) = served.unwrap();
     assert_eq!(id, StreamId::new(VarInt::from_u32(0)));
     assert_eq!(head.method(), &Method::GET);
-    assert_eq!(field(head.fields(), "accept"), Some(b"*/*".to_vec()));
+    assert_eq!(field(&head.fields, "accept"), Some(b"*/*".to_vec()));
     let (client_id, response) = answered.unwrap();
     assert_eq!(client_id, id);
     assert_eq!(status_of(response), 200);
@@ -149,9 +144,9 @@ fn a_post_with_content_and_trailers_is_answered_with_the_same() {
     };
     let head = request_of(head.clone());
     assert_eq!(head.method(), &Method::POST);
-    assert_eq!(field(head.fields(), "connection"), None);
-    assert_eq!(field(head.fields(), "keep-alive"), None);
-    assert_eq!(field(head.fields(), "te"), Some(b"trailers".to_vec()));
+    assert_eq!(field(&head.fields, "connection"), None);
+    assert_eq!(field(&head.fields, "keep-alive"), None);
+    assert_eq!(field(&head.fields, "te"), Some(b"trailers".to_vec()));
     assert_eq!(content(&seen), b"hello world");
     assert_eq!(request_trailers.pseudo, PseudoHeaders::Trailers);
     assert_eq!(
@@ -201,7 +196,7 @@ fn a_te_that_is_not_trailers_is_not_sent() {
             }
         }),
     ]);
-    assert_eq!(field(head.unwrap().fields(), "te"), None);
+    assert_eq!(field(&head.unwrap().fields, "te"), None);
 }
 
 #[test]
@@ -258,16 +253,6 @@ fn informational_responses_come_before_the_final_one_and_are_all_given() {
     assert_eq!(statuses, [103, 102, 404]);
 }
 
-fn connect_head() -> RequestHead {
-    RequestHead::new(
-        Method::CONNECT,
-        RequestTarget::Authority(Authority::new(b"example.com:443").unwrap()),
-        None,
-        FieldSection::new(),
-    )
-    .unwrap()
-}
-
 #[test]
 fn a_connect_tunnel_carries_bytes_both_ways() {
     let mut pair = pair();
@@ -308,7 +293,7 @@ fn a_connect_tunnel_carries_bytes_both_ways() {
     ]);
     let head = target.unwrap();
     assert_eq!(head.method(), &Method::CONNECT);
-    assert!(matches!(head.target(), RequestTarget::Authority(_)));
+    assert!(matches!(head.target(), Sum3::V1(_)));
     assert_eq!(at_server, b"HELO");
     assert_eq!(at_client, b"220 ready221 bye");
 }
@@ -542,56 +527,8 @@ fn a_host_field_is_not_written_for_a_request_with_an_authority() {
         }),
     ]);
     let head = served.expect("the request is accepted");
-    assert_eq!(field(head.fields(), "host"), None);
-    assert_eq!(field(head.fields(), "accept"), Some(b"*/*".to_vec()));
-}
-
-#[test]
-fn a_client_writes_no_request_with_a_protocol_the_server_did_not_enable() {
-    let mut pair = pair();
-    let client = pair.client.handle();
-    let head = RequestHead::new(
-        Method::CONNECT,
-        RequestTarget::Uri(
-            iku_semantics::target::TargetUri::new(
-                iku_uri::Scheme::from_static("https").unwrap(),
-                Some(Authority::new(b"example.com").unwrap()),
-                iku_uri::PathAndQuery::from_static("/chat").unwrap(),
-            )
-            .unwrap(),
-        ),
-        Some(
-            iku_semantics::protocol::Protocol::new(bytes::Bytes::from_static(b"websocket"))
-                .unwrap(),
-        ),
-        FieldSection::new(),
-    )
-    .unwrap();
-    let mut refused = None;
-    let mut then = None;
-    pair.run(vec![Box::pin(async {
-        let (_reader, mut writer) = open(&client).await;
-        let headers = Headers::from(&head);
-        assert!(matches!(
-            headers.pseudo,
-            PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect { .. })
-        ));
-        refused = Some(writer.write_headers(&headers).await);
-        // The writer is as it was: a request without it is written.
-        then = Some(
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
-                .await,
-        );
-    })]);
-    assert!(
-        matches!(
-            refused,
-            Some(Err(WriteRequestStreamError::ExtendedConnectNotEnabled))
-        ),
-        "{refused:?}"
-    );
-    assert!(matches!(then, Some(Ok(()))), "{then:?}");
+    assert_eq!(field(&head.fields, "host"), None);
+    assert_eq!(field(&head.fields, "accept"), Some(b"*/*".to_vec()));
 }
 
 #[test]
@@ -627,5 +564,5 @@ fn the_heads_of_iku_are_what_the_two_ends_give_back() {
     assert_eq!(served.unwrap(), sent);
     let answered = answered.unwrap();
     assert_eq!(answered.status().get(), 201);
-    assert_eq!(field(answered.fields(), "location"), Some(b"/a/b".to_vec()));
+    assert_eq!(field(&answered.fields, "location"), Some(b"/a/b".to_vec()));
 }

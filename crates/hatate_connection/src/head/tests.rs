@@ -24,6 +24,7 @@ use iku_semantics::field::{
     FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldSection, FieldValue,
 };
 use nitori_codec::host::EncodeHostExt as _;
+use nitori_driver::nitori_hetero::sum::Sum3;
 
 const LIMIT: usize = 16384;
 
@@ -183,12 +184,12 @@ fn the_rfc_9204_appendix_b_1_line_is_read() {
     wire.extend_from_slice(b"/index.html");
     let head = decode_request_head(Bytes::from(wire), LIMIT).unwrap();
     assert_eq!(head.method().as_bytes(), b"GET");
-    let iku_semantics::target::RequestTarget::Uri(uri) = head.target() else {
+    let Sum3::V0(uri) = head.target() else {
         panic!("expected a URI");
     };
-    assert_eq!(uri.scheme().as_bytes(), b"https");
-    assert_eq!(uri.path_and_query().as_bytes(), b"/index.html");
-    assert_eq!(uri.authority().unwrap().host_bytes(), b"example.com");
+    assert_eq!(uri.scheme.value.as_bytes(), b"https");
+    assert_eq!(uri.path_and_query.value.as_bytes(), b"/index.html");
+    assert_eq!(uri.authority.unwrap().value.host_bytes(), b"example.com");
 }
 
 #[test]
@@ -200,10 +201,13 @@ fn a_huffman_literal_is_decoded() {
         0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
     ]);
     let head = decode_request_head(Bytes::from(wire), LIMIT).unwrap();
-    let iku_semantics::target::RequestTarget::Uri(uri) = head.target() else {
+    let Sum3::V0(uri) = head.target() else {
         panic!("expected a URI");
     };
-    assert_eq!(uri.authority().unwrap().host_bytes(), b"www.example.com");
+    assert_eq!(
+        uri.authority.unwrap().value.host_bytes(),
+        b"www.example.com"
+    );
 }
 
 #[test]

@@ -258,30 +258,6 @@ fn a_request_of_the_standard_form_does_not_have_the_method_connect() {
 }
 
 #[test]
-fn a_request_with_a_protocol_needs_the_peer_to_have_enabled_it() {
-    let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
-    refused!(
-        rig,
-        open,
-        extended_connect(),
-        WriteRequestStreamError::ExtendedConnectNotEnabled
-    );
-    // The same writer takes a request that is none.
-    rig.run(open.writer.write_headers(&get(&[]))).unwrap();
-
-    let mut open = rig.writer(Role::Client);
-    open.writer.enable_extended_connect();
-    rig.run(open.writer.write_headers(&extended_connect()))
-        .unwrap();
-    let written = open.written();
-    assert_eq!(
-        frames::read_back_with_extended_connect(&mut rig, &written),
-        [Seen::Headers(extended_connect())]
-    );
-}
-
-#[test]
 fn a_101_response_is_refused_and_the_other_informational_ones_are_not() {
     let mut rig = Rig::new();
     let mut open = rig.writer(Role::Server);
@@ -320,10 +296,10 @@ fn request_to(
 ) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
-            method: Method::GET,
-            scheme,
-            authority,
-            path: PathAndQuery::from_static("/").unwrap(),
+            method: marked(Method::GET),
+            scheme: marked(scheme),
+            authority: authority.map(marked),
+            path: marked(PathAndQuery::from_static("/").unwrap()),
         }),
         fields: fields(extra),
     }
@@ -366,8 +342,10 @@ fn a_host_field_that_differs_from_the_authority_is_refused() {
         open,
         Headers {
             pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
-                scheme: Scheme::HTTPS,
-                authority: Some(authority("example.com")),
+                method_indexing: FieldIndexing::Allow,
+                scheme: marked(Scheme::HTTPS),
+                authority: Some(marked(authority("example.com"))),
+                path_indexing: FieldIndexing::Allow,
             }),
             fields: fields(&[("host", "other.example")]),
         },
@@ -409,8 +387,10 @@ fn an_http_request_without_an_authority_and_a_host_field_is_refused() {
         open,
         Headers {
             pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
-                scheme: Scheme::HTTPS,
+                method_indexing: FieldIndexing::Allow,
+                scheme: marked(Scheme::HTTPS),
                 authority: None,
+                path_indexing: FieldIndexing::Allow,
             }),
             fields: fields(&[]),
         },
@@ -443,13 +423,14 @@ fn the_authority_of_a_connect_request_has_a_port() {
         open,
         Headers {
             pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Connect {
-                authority: authority("example.com"),
+                method_indexing: FieldIndexing::Allow,
+                authority: marked(authority("example.com")),
             }),
             fields: fields(&[]),
         },
         WriteRequestStreamError::Malformed {
             source: MalformedMessageError::InconsistentRequest {
-                source: RequestHeadError::ConnectWithoutPort
+                source: RequestControlError::ConnectWithoutPort
             }
         }
     );

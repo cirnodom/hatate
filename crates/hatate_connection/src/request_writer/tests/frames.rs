@@ -84,6 +84,62 @@ fn adapters_consume_owned_input_or_a_reference_and_share_the_writer_checks() {
 }
 
 #[test]
+fn the_writer_accepts_segmented_field_lines_and_keeps_the_never_indexed_policy() {
+    use bytes::{Buf, buf::Chain};
+    use iku_semantics::field::FieldLine;
+    use nitori_bytes::AsBuf;
+
+    struct Segmented<'a>(&'a [u8], &'a [u8]);
+
+    impl AsBuf for Segmented<'_> {
+        type Buf<'a>
+            = Chain<&'a [u8], &'a [u8]>
+        where
+            Self: 'a;
+
+        fn as_buf(&self) -> Self::Buf<'_> {
+            self.0.chain(self.1)
+        }
+    }
+
+    let name = *b"accept";
+    let value = *b"*/*";
+    let input = Headers {
+        pseudo: get(&[]).pseudo,
+        fields: [
+            FieldLine {
+                name: FieldName::from_lowercase(Segmented(&name[..3], &name[3..])).unwrap(),
+                value: FieldValue::new(Segmented(&value[..1], &value[1..])).unwrap(),
+                indexing: FieldIndexing::Never,
+            },
+            FieldLine {
+                name: FieldName::from_lowercase(Segmented(b"x-", b"test")).unwrap(),
+                value: FieldValue::new(Segmented(b"sec", b"ond")).unwrap(),
+                indexing: FieldIndexing::Allow,
+            },
+        ]
+        .into_iter()
+        .collect::<FieldSection<_>>(),
+    };
+    let mut expected = get(&[("accept", "*/*"), ("x-test", "second")]);
+    expected.fields.iter_mut().next().unwrap().indexing = FieldIndexing::Never;
+
+    let mut rig = Rig::new();
+    let mut borrowed = rig.writer(Role::Client);
+    let mut owned = rig.writer(Role::Client);
+    rig.run(async {
+        borrowed.writer.write_headers(&input).await.unwrap();
+        owned.writer.write_headers(input).await.unwrap();
+    });
+    for bytes in [borrowed.written(), owned.written()] {
+        assert_eq!(
+            read_back(&mut rig, Role::Server, &bytes),
+            [Seen::Headers(expected.clone())]
+        );
+    }
+}
+
+#[test]
 fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
     let mut rig = Rig::new();
     let mut open = rig.writer(Role::Client);
@@ -189,8 +245,10 @@ fn the_other_forms_of_a_request_are_written_and_read_back() {
     let mut rig = Rig::new();
     let asterisk = Headers {
         pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Asterisk {
-            scheme: Scheme::HTTPS,
-            authority: Some(authority("example.com")),
+            method_indexing: FieldIndexing::Allow,
+            scheme: marked(Scheme::HTTPS),
+            authority: Some(marked(authority("example.com"))),
+            path_indexing: FieldIndexing::Allow,
         }),
         fields: fields(&[]),
     };
@@ -203,53 +261,31 @@ fn the_other_forms_of_a_request_are_written_and_read_back() {
             [Seen::Headers(head)]
         );
     }
-    let mut open = rig.writer(Role::Client);
-    open.writer.enable_extended_connect();
-    let head = extended_connect();
-    rig.run(open.writer.write_headers(&head)).unwrap();
-    let bytes = open.written();
-    assert_eq!(
-        read_back_with_extended_connect(&mut rig, &bytes),
-        [Seen::Headers(head)]
-    );
-}
-
-/// As [`read_back`] for a server that enabled the extended CONNECT.
-pub(super) fn read_back_with_extended_connect(rig: &mut Rig, bytes: &[u8]) -> Vec<Seen> {
-    let (mut reader, peer) = rig.reader_on(Role::Server, bytes);
-    reader.enable_extended_connect();
-    peer.end();
-    let mut seen = Vec::new();
-    loop {
-        match rig.run(read_frame(&mut reader)).unwrap() {
-            Seen::End => return seen,
-            frame => seen.push(frame),
-        }
-    }
 }
 
 #[test]
 fn the_head_that_a_head_of_iku_makes_is_written_without_the_fields_http3_lacks() {
+    use iku_semantics::{
+        head::{IndexedHttpRequestControl, StandardRequests},
+        target::TargetUri,
+    };
+
     let mut rig = Rig::new();
-    let head = iku_semantics::head::RequestHead::new(
-        Method::POST,
-        iku_semantics::target::RequestTarget::Uri(
-            iku_semantics::target::TargetUri::new(
-                Scheme::HTTPS,
-                Some(authority("example.com")),
-                PathAndQuery::from_static("/submit").unwrap(),
-            )
-            .unwrap(),
-        ),
-        None,
-        fields(&[
+    let target = TargetUri::new(
+        Scheme::HTTPS,
+        Some(authority("example.com")),
+        PathAndQuery::from_static("/submit").unwrap(),
+    )
+    .unwrap();
+    let head = crate::RequestHead {
+        control: IndexedHttpRequestControl::standard(Method::POST, target).unwrap(),
+        fields: fields(&[
             ("host", "example.com"),
             ("connection", "keep-alive"),
             ("te", "trailers"),
             ("content-type", "text/plain"),
         ]),
-    )
-    .unwrap();
+    };
     let headers = Headers::from(&head);
     let mut open = rig.writer(Role::Client);
     rig.run(open.writer.write_headers(&headers)).unwrap();
@@ -263,7 +299,8 @@ fn the_head_that_a_head_of_iku_makes_is_written_without_the_fields_http3_lacks()
         .iter()
         .map(|line| line.name.as_bytes())
         .collect();
-    assert_eq!(names, [&b"content-type"[..], b"te"]);
+    // Removing Host and Connection must preserve the order of the surviving lines.
+    assert_eq!(names, [&b"te"[..], b"content-type"]);
 }
 
 #[test]
@@ -301,4 +338,76 @@ fn only_data_frames_follow_the_head_of_a_connect_request() {
             Seen::Data(b" bytes".to_vec()),
         ]
     );
+}
+
+#[test]
+fn borrowed_and_owned_pseudo_headers_keep_segmented_method_path_and_policies() {
+    use bytes::{Buf, buf::Chain};
+    use iku_pseudo_headers::{AuthorityField, MethodField, PathField, SchemeField, StorageFor};
+    use iku_semantics::field::WithIndexing;
+
+    struct Mixed<'a>(core::marker::PhantomData<&'a [u8]>);
+    impl<'a> StorageFor<MethodField> for Mixed<'a> {
+        type Data = Chain<&'a [u8], &'a [u8]>;
+    }
+    impl<'a> StorageFor<AuthorityField> for Mixed<'a> {
+        type Data = &'a [u8];
+    }
+    impl StorageFor<SchemeField> for Mixed<'_> {
+        type Data = Vec<u8>;
+    }
+    impl<'a> StorageFor<PathField> for Mixed<'a> {
+        type Data = Chain<&'a [u8], &'a [u8]>;
+    }
+
+    let method = *b"CuSToM";
+    let path = *b"/Path?X";
+    let request = iku_pseudo_headers::RequestPseudoHeaders::<Mixed<'_>>::Standard {
+        method: WithIndexing {
+            value: Method::new(method[..2].chain(&method[2..])).unwrap(),
+            indexing: FieldIndexing::Never,
+        },
+        scheme: marked(Scheme::new(b"HtTpS".to_vec()).unwrap()),
+        authority: Some(marked(
+            Authority::from_data(b"EXAMple.COM:0443".as_slice()).unwrap(),
+        )),
+        path: WithIndexing {
+            value: PathAndQuery::new(path[..1].chain(&path[1..])).unwrap(),
+            indexing: FieldIndexing::Never,
+        },
+    };
+    let input = Headers {
+        pseudo: PseudoHeaders::Request(request),
+        fields: fields(&[]),
+    };
+    let mut rig = Rig::new();
+    let mut borrowed = rig.writer(Role::Client);
+    let mut owned = rig.writer(Role::Client);
+    rig.run(borrowed.writer.write_headers(&input)).unwrap();
+    rig.run(owned.writer.write_headers(input)).unwrap();
+    for bytes in [borrowed.written(), owned.written()] {
+        let seen = read_back(&mut rig, Role::Server, &bytes);
+        let [
+            Seen::Headers(Headers {
+                pseudo:
+                    PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+                        method,
+                        scheme,
+                        authority: Some(authority),
+                        path,
+                    }),
+                ..
+            }),
+        ] = seen.as_slice()
+        else {
+            panic!("expected a standard request")
+        };
+        assert_eq!(method.value.as_bytes(), b"CuSToM");
+        assert_eq!(scheme.value.as_bytes(), b"https");
+        assert_eq!(authority.value.host_bytes(), b"example.com");
+        assert_eq!(authority.value.port(), Some(443));
+        assert_eq!(path.value.as_bytes(), b"/Path?X");
+        assert_eq!(method.indexing, FieldIndexing::Never);
+        assert_eq!(path.indexing, FieldIndexing::Never);
+    }
 }

@@ -10,11 +10,12 @@
 use hatate_wire::Role;
 use iku_semantics::{
     connection::is_connection_specific,
-    field::{FieldName, FieldSection},
+    field::{Field, FieldLine, FieldName, FieldSection},
     method::Method,
     status::StatusClass,
     te::has_member_other_than_trailers,
 };
+use nitori_bytes::AsBuf;
 
 use super::error::{ConnectionSpecificFieldName, WriteRequestStreamError};
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
     WrongPseudoHeadersError,
     head::{check_content_length, check_request_headers},
     method_slot::MethodClass,
+    protocol::WireRequest,
 };
 
 /// Where the writer is in the frames of the message it writes.
@@ -45,23 +47,11 @@ pub(super) enum Stage {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Checks {
     role: Role,
-    /// Whether the peer enabled the extended CONNECT with
-    /// SETTINGS_ENABLE_CONNECT_PROTOCOL, so that a request may have
-    /// `:protocol`.
-    extended_connect: bool,
 }
 
 impl Checks {
     pub(super) const fn new(role: Role) -> Self {
-        Self {
-            role,
-            extended_connect: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) const fn enable_extended_connect(&mut self) {
-        self.extended_connect = true;
+        Self { role }
     }
 
     /// Whether a DATA frame may be written at `stage`.
@@ -79,10 +69,10 @@ impl Checks {
     /// Whether a HEADERS frame of `headers` may be written at `stage`, and
     /// the stage after it. `request` is the class of the method of the
     /// request a server answers, if it is known.
-    pub(super) fn headers<W, L, E>(
+    pub(super) fn headers<N: AsBuf, V: AsBuf, W, L, E>(
         self,
         stage: Stage,
-        headers: &Headers,
+        headers: &Headers<FieldSection<FieldLine<N, V>>, WireRequest>,
         request: Option<MethodClass>,
     ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         match stage {
@@ -105,22 +95,22 @@ impl Checks {
     }
 
     /// The head of a request, which a client writes.
-    fn request<W, L, E>(
+    fn request<N: AsBuf, V: AsBuf, W, L, E>(
         self,
-        pseudo: &RequestPseudoHeaders,
-        headers: &Headers,
+        pseudo: &WireRequest,
+        headers: &Headers<FieldSection<FieldLine<N, V>>, WireRequest>,
     ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         fields(&headers.fields, true)?;
+        let WireRequest::Http(pseudo) = pseudo else {
+            crate::head::check_extended_headers(pseudo, &headers.fields)
+                .map_err(|source| WriteRequestStreamError::Malformed { source })?;
+            return Ok(Stage::Tunnel);
+        };
         let stage = match pseudo {
-            RequestPseudoHeaders::Standard { method, .. } if *method == Method::CONNECT => {
+            RequestPseudoHeaders::Standard { method, .. } if method.value == Method::CONNECT => {
                 return Err(WriteRequestStreamError::ConnectInStandardRequest);
             }
-            RequestPseudoHeaders::ExtendedConnect { .. } if !self.extended_connect => {
-                return Err(WriteRequestStreamError::ExtendedConnectNotEnabled);
-            }
-            RequestPseudoHeaders::Connect { .. } | RequestPseudoHeaders::ExtendedConnect { .. } => {
-                Stage::Tunnel
-            }
+            RequestPseudoHeaders::Connect { .. } => Stage::Tunnel,
             RequestPseudoHeaders::Standard { .. } | RequestPseudoHeaders::Asterisk { .. } => {
                 Stage::Content
             }
@@ -131,13 +121,13 @@ impl Checks {
     }
 
     /// The head of a response, which a server writes.
-    fn response<W, L, E>(
+    fn response<N: AsBuf, V: AsBuf, W, L, E>(
         response: ResponsePseudoHeaders,
-        headers: &Headers,
+        headers: &Headers<FieldSection<FieldLine<N, V>>, WireRequest>,
         request: Option<MethodClass>,
     ) -> Result<Stage, WriteRequestStreamError<W, L, E>> {
         fields(&headers.fields, false)?;
-        let status = response.status;
+        let status = response.value;
         if status.get() == 101 {
             return Err(WriteRequestStreamError::SwitchingProtocols);
         }
@@ -153,18 +143,19 @@ impl Checks {
 
 /// The class of the method of the request that `pseudo` are the pseudo-header
 /// fields of.
-pub(super) fn method_class(pseudo: &RequestPseudoHeaders) -> MethodClass {
+pub(crate) fn method_class(pseudo: &WireRequest) -> MethodClass {
+    let WireRequest::Http(pseudo) = pseudo else {
+        return MethodClass::Connect;
+    };
     match pseudo {
-        RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(method),
-        RequestPseudoHeaders::Connect { .. } | RequestPseudoHeaders::ExtendedConnect { .. } => {
-            MethodClass::Connect
-        }
+        RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(&method.value),
+        RequestPseudoHeaders::Connect { .. } => MethodClass::Connect,
         RequestPseudoHeaders::Asterisk { .. } => MethodClass::Other,
     }
 }
 
-fn misplaced<W, L, E>(
-    headers: &Headers,
+fn misplaced<F, W, L, E>(
+    headers: &Headers<F, WireRequest>,
     expected: HeadersKind,
 ) -> WriteRequestStreamError<W, L, E> {
     WriteRequestStreamError::MisplacedPseudoHeaders {
@@ -175,8 +166,8 @@ fn misplaced<W, L, E>(
     }
 }
 
-fn expect_kind<W, L, E>(
-    headers: &Headers,
+fn expect_kind<F, W, L, E>(
+    headers: &Headers<F, WireRequest>,
     expected: HeadersKind,
 ) -> Result<(), WriteRequestStreamError<W, L, E>> {
     if headers.pseudo.kind() == expected {
@@ -191,16 +182,18 @@ fn expect_kind<W, L, E>(
 /// but `trailers` ([RFC 9114 §4.2]).
 ///
 /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
-fn fields<W, L, E>(
-    fields: &FieldSection,
+fn fields<F: Field, W, L, E>(
+    fields: &FieldSection<F>,
     request: bool,
 ) -> Result<(), WriteRequestStreamError<W, L, E>> {
     for line in fields.iter() {
-        let name = &line.name;
+        let name = line.name();
         let allowed = request && *name == FieldName::TE && !has_member_other_than_trailers(fields);
         if is_connection_specific(name) && !allowed {
+            // The original FieldName already validates these same bytes.
+            let name = FieldName::from_buf(name.as_buf()).expect("a field name is valid");
             return Err(WriteRequestStreamError::ConnectionSpecificField {
-                name: ConnectionSpecificFieldName::new(name.clone()),
+                name: ConnectionSpecificFieldName::new(name),
             });
         }
     }

@@ -16,7 +16,8 @@ use nitori_driver::{
 };
 
 use crate::{
-    config::{ConnectionChoices, QpackConfig},
+    ConnectionComposition,
+    config::QpackConfig,
     quic::{QuicLayer, StreamId},
     state::Quic,
 };
@@ -46,22 +47,25 @@ impl<T> Numbered for Connection<T> {
 /// ([RFC 9114 §3]), and the QPACK configuration.
 ///
 /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
-pub struct ConnectionStart<T: ConnectionChoices> {
-    pub(crate) layer: Option<T::Layer>,
+pub struct ConnectionStart<T: ConnectionComposition> {
+    pub(crate) layer: Option<crate::LayerOf<T::Choices>>,
     pub(crate) role: Role,
-    pub(crate) qpack: Option<QpackConfig<T::EncoderPolicy>>,
+    pub(crate) offer: Option<crate::protocol::Offer<crate::protocol::Selected<T>>>,
+    pub(crate) qpack: Option<QpackConfig<crate::EncoderPolicyOf<T::Choices>>>,
 }
 
-impl<T: ConnectionChoices> ConnectionStart<T> {
+impl<T: ConnectionComposition> ConnectionStart<T> {
     pub(crate) const fn new(
-        layer: T::Layer,
+        layer: crate::LayerOf<T::Choices>,
         role: Role,
-        qpack: QpackConfig<T::EncoderPolicy>,
+        qpack: QpackConfig<crate::EncoderPolicyOf<T::Choices>>,
+        offer: Option<crate::protocol::Offer<crate::protocol::Selected<T>>>,
     ) -> Self {
         Self {
             layer: Some(layer),
             role,
             qpack: Some(qpack),
+            offer,
         }
     }
 }
@@ -88,14 +92,16 @@ pub enum ConnectionAsk<R, W> {
     },
 }
 
-impl<T: ConnectionChoices> NodeKind for Connection<T> {
+impl<T: ConnectionComposition> NodeKind for Connection<T> {
     type Children = List![
         SlotVec<StreamId, PeerUnidirectional<T>>,
         SlotVec<StreamId, RequestStream<T>>
     ];
     type Start = ConnectionStart<T>;
-    type Request =
-        ConnectionAsk<<T::Layer as QuicLayer>::ReceiveStream, <T::Layer as QuicLayer>::SendStream>;
+    type Request = ConnectionAsk<
+        <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+        <crate::LayerOf<T::Choices> as QuicLayer>::SendStream,
+    >;
     type Handler = ConnectionHandler<T>;
 }
 
@@ -117,9 +123,9 @@ pub struct PeerStart<Y: QuicLayer> {
     pub(crate) role: Role,
 }
 
-impl<T: ConnectionChoices> NodeKind for PeerUnidirectional<T> {
+impl<T: ConnectionComposition> NodeKind for PeerUnidirectional<T> {
     type Children = List0;
-    type Start = PeerStart<T::Layer>;
+    type Start = PeerStart<crate::LayerOf<T::Choices>>;
     type Request = PeerAsk;
     type Handler = PeerHandler<T>;
 }
@@ -136,7 +142,9 @@ pub enum PeerAsk {
 pub struct PeerHandler<T>(PhantomData<fn() -> T>);
 
 #[export_needs]
-impl<T: ConnectionChoices> HandleRequest<PeerUnidirectional<T>, WakePriority> for PeerHandler<T> {
+impl<T: ConnectionComposition> HandleRequest<PeerUnidirectional<T>, WakePriority>
+    for PeerHandler<T>
+{
     type Needs = List![];
 
     fn handle<P: HandlerFor<PeerUnidirectional<T>, Self, WakePriority>>(
@@ -170,9 +178,9 @@ pub struct RequestStart<Y: QuicLayer> {
     pub(crate) send: Option<Y::SendStream>,
 }
 
-impl<T: ConnectionChoices> NodeKind for RequestStream<T> {
+impl<T: ConnectionComposition> NodeKind for RequestStream<T> {
     type Children = List0;
-    type Start = RequestStart<T::Layer>;
+    type Start = RequestStart<crate::LayerOf<T::Choices>>;
     type Request = RequestAsk;
     type Handler = RequestHandler<T>;
 }
@@ -188,7 +196,7 @@ pub enum RequestAsk {
 pub struct RequestHandler<T>(PhantomData<fn() -> T>);
 
 #[export_needs]
-impl<T: ConnectionChoices> HandleRequest<RequestStream<T>, WakePriority> for RequestHandler<T> {
+impl<T: ConnectionComposition> HandleRequest<RequestStream<T>, WakePriority> for RequestHandler<T> {
     type Needs = List![];
 
     fn handle<P: HandlerFor<RequestStream<T>, Self, WakePriority>>(
@@ -208,14 +216,14 @@ impl<T: ConnectionChoices> HandleRequest<RequestStream<T>, WakePriority> for Req
 pub struct ConnectionHandler<T>(PhantomData<fn() -> T>);
 
 #[export_needs]
-impl<T: ConnectionChoices> HandleRequest<Connection<T>, WakePriority> for ConnectionHandler<T> {
-    type Needs = List![Ref<Quic<T::Layer>>];
+impl<T: ConnectionComposition> HandleRequest<Connection<T>, WakePriority> for ConnectionHandler<T> {
+    type Needs = List![Ref<Quic<crate::LayerOf<T::Choices>>>];
 
     fn handle<P: HandlerFor<Connection<T>, Self, WakePriority>>(
         mut edit: Edit<'_, Connection<T>, P>,
         ask: ConnectionAsk<
-            <T::Layer as QuicLayer>::ReceiveStream,
-            <T::Layer as QuicLayer>::SendStream,
+            <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+            <crate::LayerOf<T::Choices> as QuicLayer>::SendStream,
         >,
     ) {
         // The identifier of a stream is its own, so the key is free unless

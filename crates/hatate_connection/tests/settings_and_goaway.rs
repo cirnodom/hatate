@@ -67,35 +67,14 @@ fn unselected_extended_connect_setting_is_ignored_on_both_roles() {
 }
 
 #[test]
-fn a_peer_setting_does_not_enable_extended_connect_for_a_base_client() {
+fn a_base_client_writes_requests_before_and_after_the_ignored_setting() {
     use common::{open, request_headers, run};
-    use hatate_connection::{
-        Headers, PseudoHeaders, RequestPseudoHeaders, WriteRequestStreamError,
-    };
-    use iku_semantics::{field::FieldSection, method::Method, protocol::Protocol};
-    use iku_uri::{Authority, PathAndQuery, Scheme};
+    use iku_semantics::method::Method;
 
     let mut played = played(Role::Client);
     let client = played.driver.handle();
-    let mut opened = None;
-    run(
-        &mut [&mut played.driver],
-        vec![Box::pin(async {
-            opened = Some(open(&client).await);
-        })],
-    );
-    let (_reader, mut writer) = opened.unwrap();
     assert!(!client.peer_settings_received());
 
-    let headers = Headers {
-        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::ExtendedConnect {
-            protocol: Protocol::from_static("websocket").unwrap(),
-            scheme: Scheme::from_static("https").unwrap(),
-            authority: Some(Authority::new(b"example.com").unwrap()),
-            path: PathAndQuery::from_static("/chat").unwrap(),
-        }),
-        fields: FieldSection::new(),
-    };
     let control = played.peer_stream(&[0x00, 0x04, 0x02, 0x08]);
     for received in [false, true] {
         if received {
@@ -106,27 +85,15 @@ fn a_peer_setting_does_not_enable_extended_connect_for_a_base_client() {
         run(
             &mut [&mut played.driver],
             vec![Box::pin(async {
-                let result = writer.write_headers(&headers).await;
-                assert!(
-                    matches!(
-                        result,
-                        Err(WriteRequestStreamError::ExtendedConnectNotEnabled)
-                    ),
-                    "{result:?}"
-                );
+                let (_reader, mut writer) = open(&client).await;
+                writer
+                    .write_headers(&request_headers(Method::GET, "/", &[]))
+                    .await
+                    .unwrap();
+                writer.finish().unwrap();
             })],
         );
     }
-    // A rejected attempt leaves the stream at its initial HEADERS.
-    run(
-        &mut [&mut played.driver],
-        vec![Box::pin(async {
-            writer
-                .write_headers(&request_headers(Method::GET, "/", &[]))
-                .await
-                .unwrap();
-        })],
-    );
     assert_eq!(played.closed_with(), None);
 }
 
