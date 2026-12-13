@@ -230,6 +230,31 @@ fn try_insert_encodes_static_relative_and_literal_names_and_syncs_with_decoder()
 }
 
 #[test]
+fn decoder_stores_raw_literals_outside_the_receive_buffer() {
+    // Insert With Literal Name with both Huffman flags clear.
+    let instruction = b"\x48x-custom\x05Value";
+    let range = 128..128 + instruction.len();
+    let mut receive_buffer = vec![0; 4096];
+    receive_buffer[range.clone()].copy_from_slice(instruction);
+    let receive_buffer = Bytes::from(receive_buffer);
+
+    let capacity = VarInt::from_u32(256);
+    let mut decoder = DecoderTable::new(capacity);
+    decoder.set_capacity(capacity.get()).unwrap();
+    receive_buffer
+        .slice(range)
+        .sync_apply_to_decoder_unpin(&mut decoder, capacity)
+        .unwrap();
+
+    let entry = decoder.entry(AbsoluteIndex::new(0)).unwrap();
+    assert_eq!(entry.name.as_ref(), b"x-custom");
+    assert_eq!(entry.value.as_ref(), b"Value");
+    let receive_addresses = receive_buffer.as_ptr_range();
+    assert!(!receive_addresses.contains(&entry.name.as_ptr()));
+    assert!(!receive_addresses.contains(&entry.value.as_ptr()));
+}
+
+#[test]
 fn dynamic_lookups_respect_acknowledgments_at_every_split() {
     fn check(
         encoder: &EncoderTable<AllowAllPolicy>,
@@ -393,15 +418,33 @@ fn insertion_checks_capacity_and_policy_before_copying_segmented_fields() {
 
 #[test]
 fn insertion_shares_existing_bytes_with_the_table_entry() {
-    let name = Bytes::from(b"x-custom".to_vec());
-    let value = Bytes::from(b"Value".to_vec());
-    let pointers = (name.as_ptr(), value.as_ptr());
-    let mut encoder = allow_all_table(256);
+    let mut encoder = allow_all_table(64);
+    let name_bytes = b"x-custom";
+    let value_bytes = b"Value";
+    let pointers = {
+        let name_range = 128..128 + name_bytes.len();
+        let value_range = 256..256 + value_bytes.len();
+        let mut backing = vec![0; 4096];
+        backing[name_range.clone()].copy_from_slice(name_bytes);
+        backing[value_range.clone()].copy_from_slice(value_bytes);
+        let backing = Bytes::from(backing);
+        let name = backing.slice(name_range);
+        let value = backing.slice(value_range);
 
-    assert!(encoder.try_insert(&name, &value, true).is_some());
-    drop((name, value));
+        assert!(encoder.try_insert(&name, &value, true).is_some());
+        (name.as_ptr(), value.as_ptr())
+    };
+
     let entry = encoder.entries.front().unwrap();
     assert_eq!((entry.name.as_ptr(), entry.value.as_ptr()), pointers);
+    assert_eq!(entry.name.as_ref(), name_bytes);
+    assert_eq!(entry.value.as_ref(), value_bytes);
+    let entry_size = 32 + (name_bytes.len() + value_bytes.len()) as u64;
+    assert_eq!(encoder.size(), entry_size);
+
+    encoder.apply(&increment(1)).unwrap();
+    assert!(encoder.try_insert(b"x", b"1", true).is_some());
+    assert!(!encoder.has_exact(name_bytes, value_bytes));
 }
 
 #[test]
