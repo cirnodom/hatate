@@ -121,7 +121,7 @@ pub struct QpackTablesTag;
 
 /// The state QPACK keeps for a connection.
 #[derive(Debug)]
-pub(crate) struct QpackTables<P, S> {
+pub struct QpackTables<P, S> {
     /// The decoder's dynamic table.
     pub(crate) decoder: DecoderTable,
     /// The encoder's dynamic table and outstanding section ledger.
@@ -135,8 +135,7 @@ pub(crate) struct QpackTables<P, S> {
 }
 
 /// The QPACK state of a connection with the type choices `T`.
-pub(crate) type QpackTablesOf<T> =
-    QpackTables<crate::EncoderPolicyOf<T>, crate::EncoderTableStorageOf<T>>;
+pub type QpackTablesOf<T> = QpackTables<crate::EncoderPolicyOf<T>, crate::EncoderTableStorageOf<T>>;
 
 impl<P, S> Numbered for QpackTables<P, S> {
     type Number = <QpackTablesTag as Numbered>::Number;

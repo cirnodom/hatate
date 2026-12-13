@@ -12,26 +12,30 @@ use hatate_qpack::section::SectionPrefix;
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
+    call::{Composition, PartsOf, RootOf},
     component::{ArgsOf, Build, Component, Part, PartList},
     composition,
-    driver::{Driver, OperationView, ViewField},
+    driver::{Driver, Lend, Lent},
     export_needs,
     id::Numbered,
-    need::{Pos, View},
+    need::{Mut, Need, Pos, View},
     nitori_hetero::{List, list, list_pat},
     part,
-    structure::KeyAddress,
+    structure::{KeyAddress, NodeKind},
 };
 
 use crate::{
-    ConnectionComposition,
+    ConnectionComposition, LayerOf,
     clock::StoppedClock,
     config::ConnectionConfig,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     head::{DecodeHeadError, Decoded},
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
-    protocol::{PartListSettings, PartLocals, Selected, Selection, SettingList, local_settings},
+    protocol::{
+        PartDriverArgs, PartListSettings, PartLocals, PartStarts, Selected, Selection, SettingList,
+        part_starts,
+    },
     qpack_table::{
         DecodeFailure, DecoderTable, HeadersFrame, QpackTables, QpackTablesOf, SectionToken,
     },
@@ -51,12 +55,14 @@ use crate::{
     },
 };
 
+pub(crate) mod host;
+
 #[derive(Numbered)]
 pub struct CoreTag;
 
 /// The part that holds the connection together: the layer, the streams of
-/// both sides and how the connection ends.
-pub(crate) struct Core<T>(PhantomData<fn() -> T>);
+/// both sides and how the connection ends. Every composition has it first.
+pub struct Core<T>(PhantomData<fn() -> T>);
 
 impl<T> Numbered for Core<T> {
     type Number = <CoreTag as Numbered>::Number;
@@ -66,17 +72,17 @@ impl<T> Numbered for Core<T> {
 pub struct QpackTag;
 
 /// QPACK, as a part of the connection: the state of the encoder, and of the
-/// decoder with its dynamic table.
-pub(crate) struct Qpack<T>(PhantomData<fn() -> T>);
+/// decoder with its dynamic table. Every composition has it second.
+pub struct Qpack<T>(PhantomData<fn() -> T>);
 
 impl<T> Numbered for Qpack<T> {
     type Number = <QpackTag as Numbered>::Number;
 }
 
 part! {
-    impl<T: ConnectionComposition, L> Part<L> for Core<T> {
+    pub impl<T: ConnectionComposition, L> Part<L> for Core<T> {
         type Args = ();
-        components [Connection<T>: [Quic<crate::LayerOf<T::Choices>>, Closing, PeerSide<T>, LocalSide, Incoming<crate::LayerOf<T::Choices>>]];
+        components [Connection<T>: [Quic<LayerOf<T::Choices>>, Closing, PeerSide<T>, LocalSide, Incoming<LayerOf<T::Choices>>]];
         calls [
             Connection<T>: [
                 LocalStreams<T>,
@@ -93,15 +99,15 @@ part! {
 }
 
 part! {
-    impl<T: ConnectionComposition, L> Part<L> for Qpack<T> {
+    pub impl<T: ConnectionComposition, L> Part<L> for Qpack<T> {
         type Args = ();
         components [Connection<T>: [QpackTablesOf<T::Choices>]];
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, L: PartList<L>> Build<Core<T>, L, Connection<T>>
-    for Quic<crate::LayerOf<T::Choices>>
+    for Quic<LayerOf<T::Choices>>
 {
     fn build<P: Pos>(
         start: &mut ConnectionStart<T>,
@@ -115,13 +121,13 @@ impl<T: ConnectionComposition, L: PartList<L>> Build<Core<T>, L, Connection<T>>
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, L: PartList<L>> Component<Core<T>, L, Connection<T>>
-    for Quic<crate::LayerOf<T::Choices>>
+    for Quic<LayerOf<T::Choices>>
 {
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
     for QpackTablesOf<T::Choices>
 {
@@ -140,7 +146,7 @@ impl<T: ConnectionComposition, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, L: PartList<L>> Component<Qpack<T>, L, Connection<T>>
     for QpackTablesOf<T::Choices>
 {
@@ -149,7 +155,7 @@ impl<T: ConnectionComposition, L: PartList<L>> Component<Qpack<T>, L, Connection
 /// A component that starts empty, and has no behavior of its own.
 macro_rules! empty_component {
     ($part:ident, $component:ty, $new:expr) => {
-        #[export_needs]
+        #[export_needs(export)]
         impl<T: ConnectionComposition, L: PartList<L>> Build<$part<T>, L, Connection<T>>
             for $component
         {
@@ -163,7 +169,7 @@ macro_rules! empty_component {
             }
         }
 
-        #[export_needs]
+        #[export_needs(export)]
         impl<T: ConnectionComposition, L: PartList<L>> Component<$part<T>, L, Connection<T>>
             for $component
         {
@@ -174,18 +180,20 @@ macro_rules! empty_component {
 empty_component!(Core, Closing, Closing::default());
 empty_component!(Core, PeerSide<T>, PeerSide::new());
 empty_component!(Core, LocalSide, LocalSide::default());
-empty_component!(Core, Incoming<crate::LayerOf<T::Choices>>, Incoming::new());
+empty_component!(Core, Incoming<LayerOf<T::Choices>>, Incoming::new());
 
-/// The composition of an HTTP/3 connection parameterized by `T`.
-struct Http3<T>(PhantomData<fn() -> T>);
+/// The composition of the driver of an HTTP/3 connection without extensions,
+/// parameterized by `T`: what a choice of implementations on its own
+/// composes ([`ConnectionComposition`]).
+pub struct Http3<T>(PhantomData<fn() -> T>);
 
 composition! {
     impl<T: ConnectionComposition> for Http3<T>: Connection<T>, StoppedClock, WakePriority;
     parts [Core<T>, Qpack<T>];
     views {
-        ConnectionView for Connection<T>;
-        PeerStreamView for PeerUnidirectional<T> under Connection<T> key StreamId;
-        RequestStreamView for RequestStream<T> under Connection<T> key StreamId;
+        pub ConnectionView for Connection<T>;
+        pub PeerStreamView for PeerUnidirectional<T> under Connection<T> key StreamId;
+        pub RequestStreamView for RequestStream<T> under Connection<T> key StreamId;
     }
     handlers [
         Connection<T>: ConnectionHandler<T>,
@@ -195,6 +203,60 @@ composition! {
     locators {}
     scoped {}
 }
+
+impl<C: crate::ConnectionChoices> DriverComposition<C> for Http3<C> {
+    fn driver_args(list_pat![()]: PartDriverArgs<C>) -> ArgsOf<PartsOf<Self>> {
+        list![(), ()]
+    }
+}
+
+/// What the driver's own operations borrow of the connection node: the
+/// components of [`Core`] and [`Qpack`].
+#[doc(hidden)]
+pub type CoreNeeds<T> = List![
+    Mut<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>,
+    Mut<Closing>,
+    Mut<PeerSide<T>>,
+    Mut<LocalSide>,
+    Mut<Incoming<LayerOf<<T as ConnectionComposition>::Choices>>>,
+    Mut<QpackTablesOf<<T as ConnectionComposition>::Choices>>
+];
+
+/// The composition of the driver of a connection with the composition `T`
+/// ([`ConnectionComposition::Driver`]): its root is the connection node
+/// `Connection<T>`, its first parts are [`Core`] and [`Qpack`], and the
+/// connection node lends what the driver's own operations borrow
+/// ([`CoreNeeds`]). [`composition!`](crate::composition!) writes one with the
+/// driver parts the protocol parts bring after those two.
+///
+/// The bound names the start of the root rather than the root itself: an
+/// equality on the root would replace it by `Connection<T>` where the
+/// composition is used, which loses what the composition proves of its root.
+#[doc(hidden)]
+pub trait DriverComposition<T: ConnectionComposition>:
+    Composition<
+        Root: NodeKind<Start = ConnectionStart<T>>,
+        Clock = StoppedClock,
+        Priority = WakePriority,
+    > + Lend<RootOf<Self>, CoreNeeds<T>>
+{
+    /// The arguments of the driver parts, in their order, from those of the
+    /// protocol parts ([`PartDriverArgs`]): `()` for [`Core`] and [`Qpack`],
+    /// then those of the protocol parts that bring a driver part.
+    fn driver_args(args: PartDriverArgs<T>) -> ArgsOf<PartsOf<Self>>;
+}
+
+/// The components of the connection node that the driver's own operations
+/// borrow ([`CoreNeeds`]).
+struct CoreView<'a, T: ConnectionComposition> {
+    quic: &'a mut Quic<LayerOf<T::Choices>>,
+    closing: &'a mut Closing,
+    peer: &'a mut PeerSide<T>,
+    local: &'a mut LocalSide,
+    incoming: &'a mut Incoming<LayerOf<T::Choices>>,
+    tables: &'a mut QpackTablesOf<T::Choices>,
+}
+
 /// A connection: the driver of an HTTP/3 connection with type choices `T`,
 /// which is a future that completes with how the connection ended.
 ///
@@ -218,7 +280,7 @@ composition! {
 /// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
 pub struct ConnectionDriver<T: ConnectionComposition> {
-    driver: Driver<Http3<T>>,
+    driver: Driver<T::Driver>,
     /// The settings the protocol parts put in this endpoint's SETTINGS.
     local_settings: hatate_wire::settings::set::Settings<SettingList<T>>,
     role: Role,
@@ -233,7 +295,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// A connection of an endpoint in `role` on `layer` with default
     /// [`ConnectionConfig`], which opens its control and QPACK streams and
     /// accepts the peer's when first polled.
-    pub fn new(layer: crate::LayerOf<T::Choices>, role: Role) -> Self
+    pub fn new(layer: LayerOf<T::Choices>, role: Role) -> Self
     where
         crate::EncoderPolicyOf<T::Choices>: Default,
     {
@@ -242,7 +304,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
 
     /// A connection of an endpoint in `role` on `layer` with `config`.
     pub fn with_config(
-        layer: crate::LayerOf<T::Choices>,
+        layer: LayerOf<T::Choices>,
         role: Role,
         config: ConnectionConfig<T::Choices>,
     ) -> Self {
@@ -261,22 +323,28 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// fills its settings from its parameters and the `role` of this
     /// endpoint; the SETTINGS frame holds the settings of HTTP/3 followed by
     /// those of the parts, in the order of the parts. A part that fills no
-    /// slot, such as extended CONNECT on a client, adds no setting.
+    /// slot, such as extended CONNECT on a client, adds no setting. A part
+    /// that brings a driver part builds it from its share of its parameters
+    /// ([`PartSettings::DriverArgs`]).
     ///
     /// [`PartSettings::Local`]: crate::protocol::PartSettings::Local
+    /// [`PartSettings::DriverArgs`]: crate::protocol::PartSettings::DriverArgs
     pub fn with_settings(
-        layer: crate::LayerOf<T::Choices>,
+        layer: LayerOf<T::Choices>,
         role: Role,
         config: ConnectionConfig<T::Choices>,
         local: PartLocals<T>,
     ) -> Self {
-        let local = local_settings::<T>(local, role);
+        let PartStarts {
+            settings,
+            driver_args,
+        } = part_starts::<T>(local, role);
         Self {
-            local_settings: local.table,
+            local_settings: settings.table,
             driver: Driver::new(
                 StoppedClock,
-                ConnectionStart::new(layer, role, config.qpack, local.frame),
-                list![(), ()],
+                ConnectionStart::new(layer, role, config.qpack, settings.frame),
+                T::Driver::driver_args(driver_args),
                 WakePriority::Ordinary,
             ),
             role,
@@ -295,13 +363,45 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.end.as_ref()
     }
 
-    /// Runs `op` on the root of the connection, or gives `None` when the
-    /// driver cannot be entered: an earlier entry panicked.
-    fn try_enter<O>(
+    /// Runs `op` on the components of the connection node the driver's own
+    /// operations borrow, or gives `None` when the driver cannot be entered:
+    /// an earlier entry panicked.
+    fn try_enter<O>(&mut self, op: impl for<'a> FnOnce(CoreView<'a, T>) -> O) -> Option<O> {
+        self.lend::<CoreNeeds<T>, _>(|list_pat![quic, closing, peer, local, incoming, tables]| {
+            op(CoreView {
+                quic,
+                closing,
+                peer,
+                local,
+                incoming,
+                tables,
+            })
+        })
+    }
+
+    /// Lends the needs `N` of the connection node to `f`, for the driver part
+    /// a protocol part brings ([`composition!`](crate::composition!)) to
+    /// reach its components from its handles: the shared connection
+    /// ([`SharedConnection::with`](crate::SharedConnection::with)) gives the
+    /// driver. `None` when the driver cannot be entered: an earlier entry
+    /// panicked, and the connection is not used after that.
+    ///
+    /// # Panics
+    ///
+    /// A panic in `f` unwinds through this call, and leaves the driver unable
+    /// to be entered again.
+    #[doc(hidden)]
+    pub fn lend<N: Need, R>(
         &mut self,
-        op: impl for<'a> FnOnce(<Http3<T> as OperationView<Connection<T>>>::View<'a>) -> O,
-    ) -> Option<O> {
-        self.driver.operate(&KeyAddress::here(), op).ok().flatten()
+        f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
+    ) -> Option<R>
+    where
+        T::Driver: Lend<RootOf<T::Driver>, N>,
+    {
+        self.driver
+            .lend::<RootOf<T::Driver>, N, R>(&KeyAddress::here(), f)
+            .ok()
+            .flatten()
     }
 
     /// Runs `op` on the root of the connection.
@@ -311,10 +411,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// When an earlier entry of the driver panicked: the connection is not
     /// used after that, and every operation of the handles says so
     /// ([`ConnectionHandle`](crate::ConnectionHandle)).
-    fn enter<O>(
-        &mut self,
-        op: impl for<'a> FnOnce(<Http3<T> as OperationView<Connection<T>>>::View<'a>) -> O,
-    ) -> O {
+    fn enter<O>(&mut self, op: impl for<'a> FnOnce(CoreView<'a, T>) -> O) -> O {
         // invariant: the root of a connection lives until the driver is
         // dropped, so the entry fails only after an earlier panic, which
         // the documentation of the handle makes the caller's to heed.
@@ -323,11 +420,11 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
 
     /// Reads a field of the peer's state.
     fn peer<R>(&mut self, read: impl FnOnce(&PeerSide<T>) -> R) -> R {
-        self.enter(|view| read(ViewField::<PeerSide<T>>::field(&view)))
+        self.enter(|core| read(core.peer))
     }
 
     pub(crate) fn connect_advertised(&mut self) -> bool {
-        self.enter(|view| ViewField::<LocalSide>::field(&view).settings_sent())
+        self.enter(|core| core.local.settings_sent())
             && Selected::<T>::advertises_extended_connect(&self.local_settings)
     }
 
@@ -410,12 +507,13 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Some(end) = &self.end {
             return Err(ConnectionEndedError { end: end.clone() }.into());
         }
-        self.enter(|view| {
-            let list_pat![quic, local, incoming] = view.into_fields::<List![
-                Quic<crate::LayerOf<T::Choices>>,
-                LocalSide,
-                Incoming<crate::LayerOf<T::Choices>>
-            ]>();
+        self.enter(|core| {
+            let CoreView {
+                quic,
+                local,
+                incoming,
+                ..
+            } = core;
             let role = quic.role;
             // A client names a Push ID, and has no requests to turn away.
             let dispatched = if role == Role::Server {
@@ -472,12 +570,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
-        self.enter(|view| {
-            let list_pat![tables, closing] =
-                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
-            tables.poll_decode(closing, cx, stream, decode)
-        })
-        .map(Ok)
+        self.enter(|core| core.tables.poll_decode(core.closing, cx, stream, decode))
+            .map(Ok)
     }
 
     /// Whether the dynamic table has the insertions that the section of the
@@ -497,22 +591,14 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
-        self.enter(|view| {
-            let list_pat![tables, _] =
-                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
-            tables.poll_section_ready(cx, stream, prefix)
-        })
-        .map(Ok)
+        self.enter(|core| core.tables.poll_section_ready(cx, stream, prefix))
+            .map(Ok)
     }
 
     /// How many streams are blocked on the dynamic table now.
     #[cfg(test)]
     pub(crate) fn blocked_streams(&mut self) -> usize {
-        self.enter(|view| {
-            let list_pat![tables, _] =
-                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
-            tables.blocked_streams()
-        })
+        self.enter(|core| core.tables.blocked_streams())
     }
 
     /// Tells the peer's encoder that the application stopped reading the
@@ -527,11 +613,9 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if self.end.is_some() {
             return;
         }
-        let _ = self.try_enter(|view| {
-            let list_pat![tables, closing] =
-                view.into_fields::<List![QpackTablesOf<T::Choices>, Closing]>();
-            if closing.reason.is_none() {
-                tables.cancel_stream(closing, stream);
+        let _ = self.try_enter(|core| {
+            if core.closing.reason.is_none() {
+                core.tables.cancel_stream(core.closing, stream);
             }
         });
     }
@@ -563,25 +647,21 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
                 Some(true) => {}
             }
         }
-        self.enter(|view| {
-            ViewField::<QpackTablesOf<T::Choices>>::into_field(view).encode_headers(stream, headers)
-        })
-        .map_err(EncodeHeadersError::PayloadTooLong)
+        self.enter(|core| core.tables.encode_headers(stream, headers))
+            .map_err(EncodeHeadersError::PayloadTooLong)
     }
 
     /// Rolls back an unacknowledged HEADERS section registered by
     /// [`encode_headers`](Self::encode_headers) if writing the frame failed or
     /// was cancelled. Safe to call after an earlier driver panic.
     pub(crate) fn rollback_headers(&mut self, stream: StreamId, token: SectionToken) {
-        let _ = self.try_enter(|view| {
-            ViewField::<QpackTablesOf<T::Choices>>::into_field(view)
-                .encoder
-                .rollback_outstanding(stream, token);
+        let _ = self.try_enter(|core| {
+            core.tables.encoder.rollback_outstanding(stream, token);
         });
     }
 
     fn record(&mut self, record: impl FnOnce(&mut Closing)) {
-        self.enter(|view| record(ViewField::<Closing>::into_field(view)));
+        self.enter(|core| record(core.closing));
     }
 
     /// The request stream queued first, waiting for one, for a task of the
@@ -594,14 +674,11 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub(crate) fn poll_request(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<DispatchedRequest<crate::LayerOf<T::Choices>>, ConnectionEnd>> {
+    ) -> Poll<Result<DispatchedRequest<LayerOf<T::Choices>>, ConnectionEnd>> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
-        self.enter(|view| {
-            ViewField::<Incoming<crate::LayerOf<T::Choices>>>::into_field(view).poll_next(cx)
-        })
-        .map(Ok)
+        self.enter(|core| core.incoming.poll_next(cx)).map(Ok)
     }
 
     /// The layer to open a bidirectional stream for a request on, for a task
@@ -611,19 +688,15 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// # Errors
     ///
     /// [`RequestLayerError`]: the connection ended, or the peer sent GOAWAY.
-    pub(crate) fn request_layer(
-        &mut self,
-    ) -> Result<crate::LayerOf<T::Choices>, RequestLayerError> {
+    pub(crate) fn request_layer(&mut self) -> Result<LayerOf<T::Choices>, RequestLayerError> {
         if let Some(end) = &self.end {
             return Err(RequestLayerError::Ended { end: end.clone() });
         }
-        self.enter(|view| {
-            let list_pat![quic, peer] =
-                view.into_fields::<List![Quic<crate::LayerOf<T::Choices>>, PeerSide<T>]>();
-            if let Some(goaway) = peer.goaway {
+        self.enter(|core| {
+            if let Some(goaway) = core.peer.goaway {
                 return Err(RequestLayerError::Goaway { goaway });
             }
-            Ok(quic.layer.clone())
+            Ok(core.quic.layer.clone())
         })
     }
 
@@ -651,16 +724,16 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
 
     /// How the connection ended, once its closing call has settled it.
     fn take_end(&mut self) -> Option<ConnectionEnd> {
-        self.enter(|view| ViewField::<Closing>::into_field(view).end.take())
+        self.enter(|core| core.closing.end.take())
     }
 
     /// Wakes the tasks of the application that wait for the connection: for
     /// a request, for the end of the layer, or for the table of QPACK.
     fn wake_applications(&mut self) {
-        self.enter(|view| {
-            ViewField::<Incoming<crate::LayerOf<T::Choices>>>::into_field(view).wake_all()
+        self.enter(|core| {
+            core.incoming.wake_all();
+            core.tables.wake_blocked();
         });
-        self.enter(|view| ViewField::<QpackTablesOf<T::Choices>>::into_field(view).wake_blocked());
         self.wake_enders();
     }
 
@@ -674,10 +747,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if self.end.is_some() {
             return;
         }
-        let closed = self.try_enter(|view| {
-            ViewField::<Quic<crate::LayerOf<T::Choices>>>::into_field(view)
-                .layer
-                .close(ErrorCode::H3_INTERNAL_ERROR);
+        let closed = self.try_enter(|core| {
+            core.quic.layer.close(ErrorCode::H3_INTERNAL_ERROR);
         });
         if closed.is_some() {
             self.end = Some(ConnectionEnd::DriverDropped);
@@ -716,7 +787,7 @@ pub(crate) enum RequestLayerError {
 impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// The request stream queued first, without waiting, as the application
     /// takes it over.
-    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<crate::LayerOf<T::Choices>>> {
+    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<LayerOf<T::Choices>>> {
         match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
             Poll::Ready(Ok(request)) => Some(request),
             Poll::Ready(Err(_)) | Poll::Pending => None,
@@ -724,7 +795,11 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// Whether the node of the request stream `id` is in the tree.
-    pub(crate) fn request_node_live(&mut self, id: StreamId) -> bool {
+    pub(crate) fn request_node_live(&mut self, id: StreamId) -> bool
+    where
+        T::Driver: Composition<Root = Connection<T>>
+            + nitori_driver::driver::OperationView<RequestStream<T>>,
+    {
         let at = KeyAddress::<Connection<T>, Connection<T>>::child::<RequestStream<T>, _>(id);
         self.driver.operate(&at, |_| ()).unwrap().is_some()
     }

@@ -34,7 +34,7 @@ use nitori_io::calls::WriteAllHostExt as _;
 use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
-    ConnectionComposition,
+    ConnectionComposition, LayerOf,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     protocol::{FrameSetting, SettingList as Settings},
     qpack_table::QpackTablesOf,
@@ -140,10 +140,10 @@ fn goaway_frame(id: GoawayId) -> Vec<u8> {
     bytes
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for LocalStreams<T> {
     type Needs = List![
-        Mut<Quic<crate::LayerOf<T::Choices>>>,
+        Mut<Quic<LayerOf<T::Choices>>>,
         Mut<LocalSide>,
         Ref<QpackTablesOf<T::Choices>>,
         Mut<Closing>
@@ -166,7 +166,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Lo
 /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 #[call]
-pub(crate) async fn local_streams<
+pub async fn local_streams<
     T: ConnectionComposition,
     W: CallFamily<C = LocalStreams<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
@@ -237,12 +237,12 @@ async fn open<Y: QuicLayer>(
         .map_err(|_| ConnectionError::LocalStreamClosed { kind })
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
     for SendEncoderInstructions<T>
 {
     type Needs = List![
-        Mut<Quic<crate::LayerOf<T::Choices>>>,
+        Mut<Quic<LayerOf<T::Choices>>>,
         Mut<LocalSide>,
         Mut<QpackTablesOf<T::Choices>>,
         Mut<Closing>
@@ -265,7 +265,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 /// [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
 #[call]
-pub(crate) async fn send_encoder_instructions<
+pub async fn send_encoder_instructions<
     T: ConnectionComposition,
     W: CallFamily<
             C = SendEncoderInstructions<T>,
@@ -332,12 +332,12 @@ async fn run_send_encoder_instructions<
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
     for SendDecoderInstructions<T>
 {
     type Needs = List![
-        Mut<Quic<crate::LayerOf<T::Choices>>>,
+        Mut<Quic<LayerOf<T::Choices>>>,
         Mut<LocalSide>,
         Mut<QpackTablesOf<T::Choices>>,
         Mut<Closing>
@@ -368,7 +368,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>>
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 #[call]
-pub(crate) async fn send_decoder_instructions<
+pub async fn send_decoder_instructions<
     T: ConnectionComposition,
     W: CallFamily<
             C = SendDecoderInstructions<T>,
@@ -433,10 +433,10 @@ async fn run_send_decoder_instructions<
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Accept<T> {
     type Needs = List![
-        Mut<Quic<crate::LayerOf<T::Choices>>>,
+        Mut<Quic<LayerOf<T::Choices>>>,
         Requests<NodeRequest<Connection<T>, Connection<T>>>
     ];
     type Plan = Declared<Self>;
@@ -451,7 +451,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
 ///
 /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
-pub(crate) async fn accept<
+pub async fn accept<
     T: ConnectionComposition,
     W: CallFamily<C = Accept<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
@@ -475,10 +475,10 @@ pub(crate) async fn accept<
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for AcceptRequests<T> {
     type Needs = List![
-        Mut<Quic<crate::LayerOf<T::Choices>>>,
+        Mut<Quic<LayerOf<T::Choices>>>,
         Ref<LocalSide>,
         Mut<Closing>,
         Mut<QpackTablesOf<T::Choices>>,
@@ -508,7 +508,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
 /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 #[call]
-pub(crate) async fn accept_requests<
+pub async fn accept_requests<
     T: ConnectionComposition,
     W: CallFamily<C = AcceptRequests<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
@@ -537,8 +537,8 @@ fn accepted_bidirectional<T: ConnectionComposition>(
     closing: &mut Closing,
     tables: &mut QpackTablesOf<T::Choices>,
     requests: RequestBox<'_, NodeRequest<Connection<T>, Connection<T>>>,
-    mut receive: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
-    mut send: <crate::LayerOf<T::Choices> as QuicLayer>::SendStream,
+    mut receive: <LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+    mut send: <LayerOf<T::Choices> as QuicLayer>::SendStream,
 ) {
     match role {
         Role::Client => closing.fail(ConnectionError::ServerBidirectionalStream),
@@ -558,9 +558,9 @@ fn accepted_bidirectional<T: ConnectionComposition>(
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Closer<T> {
-    type Needs = List![Mut<Quic<crate::LayerOf<T::Choices>>>, Mut<Closing>];
+    type Needs = List![Mut<Quic<LayerOf<T::Choices>>>, Mut<Closing>];
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(_: &mut ConnectionStart<T>) -> Self {
@@ -575,7 +575,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Cl
 ///
 /// [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
 #[call]
-pub(crate) async fn closer<
+pub async fn closer<
     T: ConnectionComposition,
     W: CallFamily<C = Closer<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(

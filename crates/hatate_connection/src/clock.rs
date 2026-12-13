@@ -5,7 +5,7 @@ use nitori_clock::MonotonicClock;
 
 /// A clock that never advances: the connection keeps no time yet.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StoppedClock;
+pub struct StoppedClock;
 
 impl MonotonicClock for StoppedClock {
     type Instant = Duration;

@@ -24,14 +24,26 @@ mod head;
 mod headers;
 mod message;
 mod method_slot;
+#[allow(
+    missing_docs,
+    reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
+)]
 mod peer;
 mod policy;
 pub mod protocol;
 mod qpack_table;
 pub mod quic;
+#[allow(
+    missing_docs,
+    reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
+)]
 mod request;
 mod request_reader;
 mod request_writer;
+#[allow(
+    missing_docs,
+    reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
+)]
 mod session;
 mod shared;
 mod state;
@@ -39,6 +51,9 @@ mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+/// What [`composition!`] writes for [`Http`].
+#[doc(hidden)]
+pub use crate::__http_part_entry as Http;
 pub use composition::ConnectionDriver;
 pub use config::{
     ConnectionChoices, ConnectionConfig, EncoderPolicyOf, EncoderTableStorageOf, LayerChoices,
@@ -50,7 +65,7 @@ pub use headers::{
     RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
 pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
-pub use protocol::{Compose, ConnectionComposition};
+pub use protocol::ConnectionComposition;
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
     BuildHeaders, Data, DataPayload, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
@@ -61,6 +76,56 @@ pub use request_writer::{
     WriteRequestStreamError, frame,
 };
 pub use shared::{SharedConnection, SharedConnectionDriver};
+
+/// The declarations of the driver of a connection, for what
+/// [`composition!`] writes and for the driver parts of extensions: the node
+/// kinds of the tree, the driver parts of HTTP/3 with their components and
+/// calls, and the names their declarations are spelled with. Not for use
+/// otherwise; nothing here is stable.
+#[doc(hidden)]
+pub mod driver_declarations {
+    pub use nitori_driver;
+    pub use nitori_driver::{
+        call::{CallKind, Composition, PartsOf},
+        component::{ArgsOf, Build, Component, Part, PartList},
+        need::{Mut, Pos, Ref, View},
+        nitori_hetero::{
+            List,
+            list::{HeadTail, List0, NonEmpty, list},
+        },
+        request::HandleRequest,
+    };
+
+    pub use crate::{
+        ConnectionComposition, LayerOf,
+        clock::StoppedClock,
+        composition::{CoreNeeds, DriverComposition},
+        protocol::PartDriverArgs,
+        quic::StreamId,
+        structure::{
+            Connection, ConnectionStart, PeerStart, PeerUnidirectional, RequestStart,
+            RequestStream, WakePriority,
+        },
+    };
+
+    #[nitori_driver::reexport_declarations(part)]
+    pub use crate::composition::{Core, Qpack};
+    #[nitori_driver::reexport_declarations(CallKind)]
+    pub use crate::peer::PeerStream;
+    #[nitori_driver::reexport_declarations(Build, Component, from = crate::composition)]
+    pub use crate::qpack_table::QpackTablesOf;
+    #[nitori_driver::reexport_declarations(CallKind)]
+    pub use crate::request::ReadRequestStart;
+    #[nitori_driver::reexport_declarations(CallKind)]
+    pub use crate::session::{
+        Accept, AcceptRequests, Closer, LocalStreams, SendDecoderInstructions,
+        SendEncoderInstructions,
+    };
+    #[nitori_driver::reexport_declarations(Build, Component, from = crate::composition)]
+    pub use crate::state::{Closing, Incoming, LocalSide, PeerSide, Quic};
+    #[nitori_driver::reexport_declarations(HandleRequest)]
+    pub use crate::structure::{ConnectionHandler, PeerHandler, RequestHandler};
+}
 
 /// The largest capacity this endpoint lets the peer's encoder give the
 /// dynamic table, which SETTINGS_QPACK_MAX_TABLE_CAPACITY tells the peer

@@ -7,15 +7,16 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, LayerChoices, PseudoHeaders,
-    ReadRequestStreamError, SharedConnectionDriver, WriteRequestStreamError,
+    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
+    LayerChoices, PseudoHeaders, ReadRequestStreamError, SharedConnectionDriver,
+    WriteRequestStreamError,
     error::MalformedMessageError,
     quic::{BidirectionalStream, QuicLayer},
     test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream, memory_layers},
 };
 use hatate_connection_extended_connect::{
-    Composition, ConnectProtocolExt as _, Headers, RequestStreamFrame, Settings,
-    headers_from_request, into_request,
+    ConnectProtocolExt as _, Headers, Part, RequestStreamFrame, Settings, headers_from_request,
+    into_request,
 };
 use hatate_qpack::{
     field_line::FieldLine as WireFieldLine,
@@ -43,14 +44,22 @@ use nitori_driver::nitori_hetero::{
     sum::{Sum2, Sum4},
 };
 
-type Selected<L = MemoryLayer> = Composition<LayerChoices<L>>;
-type Shared<L> = Rc<RefCell<ConnectionDriver<Selected<L>>>>;
+/// HTTP/3 with extended CONNECT on the in-memory layer.
+struct Selected;
+hatate_connection::composition!(impl for Selected: LayerChoices<MemoryLayer>, [Http, Part]);
 
-fn share<L: QuicLayer>(
-    driver: ConnectionDriver<Selected<L>>,
+/// HTTP/3 with extended CONNECT on a layer that holds back its control
+/// stream ([`GatedLayer`]).
+struct GatedSelected;
+hatate_connection::composition!(impl for GatedSelected: LayerChoices<GatedLayer>, [Http, Part]);
+
+type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
+
+fn share<T: ConnectionComposition>(
+    driver: ConnectionDriver<T>,
 ) -> (
-    SharedConnectionDriver<Shared<L>>,
-    ConnectionHandle<Shared<L>>,
+    SharedConnectionDriver<Shared<T>>,
+    ConnectionHandle<Shared<T>>,
 ) {
     let shared = Rc::new(RefCell::new(driver));
     (
@@ -59,8 +68,8 @@ fn share<L: QuicLayer>(
     )
 }
 
-fn drive<L: QuicLayer, F: Future>(
-    drivers: &mut [&mut SharedConnectionDriver<Shared<L>>],
+fn drive<T: ConnectionComposition, F: Future>(
+    drivers: &mut [&mut SharedConnectionDriver<Shared<T>>],
     task: F,
 ) -> F::Output {
     let mut task = pin!(task);
@@ -481,7 +490,7 @@ fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
     let (peer, server) = memory_layers();
     let observer = server.clone();
     let gate = Rc::new(ControlGate::default());
-    let (mut driver, handle) = share(ConnectionDriver::<Selected<GatedLayer>>::new(
+    let (mut driver, handle) = share(ConnectionDriver::<GatedSelected>::new(
         GatedLayer {
             inner: server,
             gate: gate.clone(),

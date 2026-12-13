@@ -1,4 +1,29 @@
 //! Extended CONNECT for HTTP/3 connections (RFC 9220).
+//!
+//! A host selects it by listing [`Part`] after `Http` in the protocol parts
+//! of its composition, and gives the part its [`Settings`]:
+//!
+//! ```
+//! use hatate_connection::{
+//!     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+//!     test_support::{MemoryLayer, memory_layers},
+//! };
+//! use hatate_connection_extended_connect::{Part, Settings};
+//! use hatate_wire::Role;
+//! use nitori_driver::nitori_hetero::list::list;
+//!
+//! /// HTTP/3 with extended CONNECT.
+//! struct Mine;
+//! hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+//!
+//! let (_, layer) = memory_layers();
+//! let driver = ConnectionDriver::<Mine>::with_settings(
+//!     layer,
+//!     Role::Server,
+//!     ConnectionConfig::default(),
+//!     list![(), Settings::default()],
+//! );
+//! ```
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -6,9 +31,23 @@
 use hatate_wire_extended_connect::EnableConnectProtocol;
 
 /// The connection part that contributes the extended CONNECT request form
-/// and SETTINGS_ENABLE_CONNECT_PROTOCOL.
+/// and SETTINGS_ENABLE_CONNECT_PROTOCOL. It brings no driver part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part;
+
+/// What `hatate_connection::composition!` writes for extended CONNECT: the
+/// part brings no driver part. The hidden macro of [`Part`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __extended_connect_part_entry {
+    ([$($next:tt)+] [$($state:tt)*]) => {
+        $($next)+! { $($state)* [ext {} []] }
+    };
+}
+
+/// What `hatate_connection::composition!` writes for extended CONNECT.
+#[doc(hidden)]
+pub use crate::__extended_connect_part_entry as Part;
 
 /// The setting a server sends when extended CONNECT is selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +70,7 @@ pub use control::*;
 
 use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
-    Compose, ConnectionHandle, Http, SharedConnection,
+    ConnectionHandle, Http, SharedConnection,
     protocol::{PartSettings, Selection},
 };
 use hatate_wire::{
@@ -41,11 +80,6 @@ use hatate_wire::{
         set::{SettingList, Settings as ReceivedSettings, SettingsPart},
     },
 };
-use nitori_driver::nitori_hetero::List;
-
-/// HTTP/3 with extended CONNECT, using the host's choices `C`.
-pub type Composition<C> = Compose<C, List![Http, Part]>;
-
 impl<C: hatate_connection::ConnectionChoices> hatate_connection::protocol::Part<C, Http> for Part {
     type Output = Self;
 }

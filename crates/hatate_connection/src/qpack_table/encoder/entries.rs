@@ -36,7 +36,7 @@ impl EncoderEntryMeta {
 
 /// A record queue the encoder can keep its dynamic table entries in: each
 /// entry is one record, the name followed by the value.
-pub(crate) trait EncoderStore:
+pub trait EncoderStore:
     RecordQueue<Meta = EncoderEntryMeta> + IndexedRecordQueue + WithByteCapacity
 {
 }

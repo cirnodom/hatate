@@ -343,6 +343,17 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         self.shared.with(|driver| driver.peer_settings_received())
     }
 
+    /// Runs `op` on the driver of the connection, borrowed for as long as it
+    /// runs, for an extension to reach the components of its driver part
+    /// (`ConnectionDriver::lend`). `op` must not reenter this connection.
+    #[doc(hidden)]
+    pub fn with_driver<R>(
+        &self,
+        op: impl FnOnce(&mut crate::ConnectionDriver<S::Composition>) -> R,
+    ) -> R {
+        self.shared.with(op)
+    }
+
     /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
     /// arrived and had one ([RFC 9114 §7.2.4.1]).
     ///

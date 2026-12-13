@@ -92,10 +92,10 @@ impl Closing {
     }
 }
 
-/// What the peer's control stream and QPACK streams have given so far.
 #[derive(Numbered)]
 pub struct PeerSideTag;
 
+/// What the peer's control stream and QPACK streams have given so far.
 pub struct PeerSide<T: crate::ConnectionComposition> {
     pub(crate) control: bool,
     pub(crate) qpack_encoder: bool,

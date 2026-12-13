@@ -23,7 +23,7 @@ use nitori_driver::{
 };
 
 use crate::{
-    ConnectionComposition,
+    ConnectionComposition, LayerOf,
     codeless::CodelessReceiveStream,
     error::{ConnectionError, SingleStreamKind},
     protocol::WireParts,
@@ -70,7 +70,7 @@ fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
     }
 }
 
-#[export_needs]
+#[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, PeerUnidirectional<T>>
     for PeerStream<T>
 {
@@ -83,7 +83,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, PeerUnidirectional<T>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
-    fn start(start: &mut PeerStart<crate::LayerOf<T::Choices>>) -> Self {
+    fn start(start: &mut PeerStart<LayerOf<T::Choices>>) -> Self {
         // invariant: the node is started once, with its stream.
         let stream = start.stream.take().expect("the stream is taken once");
         PeerStream::new(stream, start.role)
@@ -100,7 +100,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, PeerUnidirectional<T>
 ///
 /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
-pub(crate) async fn peer_stream<
+pub async fn peer_stream<
     T: ConnectionComposition,
     W: CallFamily<
             C = PeerStream<T>,
@@ -109,7 +109,7 @@ pub(crate) async fn peer_stream<
         >,
 >(
     host: &mut impl LentAccess<Family = W>,
-    stream: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+    stream: <LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
     role: Role,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
@@ -163,7 +163,7 @@ macro_rules! read_class {
     ($name:ident, $class:ty, $role:expr) => {
         async fn $name<T, W>(
             host: &mut impl LentAccess<Family = W>,
-            stream: <crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
+            stream: <LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
         ) -> Result<(), ConnectionError>
         where
             T: ConnectionComposition,
@@ -174,7 +174,7 @@ macro_rules! read_class {
                 >,
         {
             type Stream<T> = CodelessReceiveStream<
-                <crate::LayerOf<<T as ConnectionComposition>::Choices> as QuicLayer>::ReceiveStream,
+                <LayerOf<<T as ConnectionComposition>::Choices> as QuicLayer>::ReceiveStream,
             >;
             let start =
                 <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, ()> as DecodeFrom<
