@@ -405,7 +405,9 @@ fn moved_fields_without_an_encoding_at_the_new_width_are_rejected_unwritten() {
     let mut out = Vec::from(*b"unchanged");
     assert!(matches!(
         write_field_line(&mut out, line),
-        Err(WriteError::Index { source }) if source.prefix_bits() == 6
+        Err(WriteError::Prepare {
+            source: PrepareError::Index { source }
+        }) if source.prefix_bits() == 6
     ));
     assert_eq!(out, b"unchanged");
     // A name of length 7 can be padded with a three-bit prefix, but a value
@@ -420,9 +422,47 @@ fn moved_fields_without_an_encoding_at_the_new_width_are_rejected_unwritten() {
     };
     assert!(matches!(
         write_field_line(&mut out, line),
-        Err(WriteError::Value {
-            source: string_literal::WriteError::Padding { .. }
+        Err(WriteError::Prepare {
+            source: PrepareError::Value {
+                source: string_literal::WriteError::Padding { .. }
+            }
         })
     ));
     assert_eq!(out, b"unchanged");
+}
+
+#[test]
+fn changed_value_length_is_preserved_in_both_preparation_errors() {
+    use crate::section::{FieldSectionPayload, FieldSectionPayloadError, SectionPrefix};
+
+    let line = Line::LiteralWithNameReference {
+        never_index: false,
+        name: static_index(0),
+        value: StringLiteral::read_raw(&b"ab"[..], int(3)),
+    };
+    let mut out = Vec::from(*b"unchanged");
+    let WriteError::Prepare { source } = write_field_line(&mut out, line.clone()).unwrap_err()
+    else {
+        panic!("expected a preparation failure");
+    };
+    assert_eq!(out, b"unchanged");
+    assert_eq!(
+        source,
+        PrepareError::Value {
+            source: string_literal::WriteError::PayloadLength {
+                expected: 3,
+                actual: 2,
+            },
+        }
+    );
+    let lines = [
+        Line::Indexed {
+            index: static_index(17),
+        },
+        line,
+    ];
+    assert_eq!(
+        FieldSectionPayload::new(SectionPrefix::default(), lines).unwrap_err(),
+        FieldSectionPayloadError::Line { index: 1, source }
+    );
 }

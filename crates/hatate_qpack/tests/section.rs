@@ -475,7 +475,7 @@ fn invalid_line_padding_reports_line_index_at_construction() {
         error,
         FieldSectionPayloadError::Line {
             index: 1,
-            source: field_line::WriteError::Index { .. }
+            source: field_line::PrepareError::Index { .. }
         }
     ));
 }
@@ -628,7 +628,7 @@ fn payload_prefix_encoded_len_too_long_report_combine_and_unbounded_size_hint() 
         FieldSectionPayload::new(zero_prefix(), core::iter::repeat(bad_line)),
         Err(FieldSectionPayloadError::Line {
             index: 0,
-            source: field_line::WriteError::Index { .. }
+            source: field_line::PrepareError::Index { .. }
         })
     ));
 
@@ -645,4 +645,35 @@ fn payload_prefix_encoded_len_too_long_report_combine_and_unbounded_size_hint() 
     }
     let valid = FieldSectionPayload::new(zero_prefix(), LyingHint(rows().into_iter())).unwrap();
     assert_eq!(valid.known_len(), 7);
+}
+
+#[test]
+fn invalid_name_precedes_capacity_and_has_the_same_cause_in_a_section() {
+    // Two bytes need continuations at one prefix bit but fit in the
+    // three-bit name length of a literal field line.
+    let line = FieldLine::<&[u8], &[u8]>::LiteralWithLiteralName {
+        never_index: false,
+        name: StringLiteral::raw(&b"ab"[..])
+            .unwrap()
+            .with_length_padding::<1>(1)
+            .unwrap(),
+        value: StringLiteral::raw(&b"v"[..]).unwrap(),
+    };
+    let mut destination = [0xaa];
+    let field_line::WriteError::Prepare { source } =
+        field_line::write_field_line(&mut &mut destination[..], line.clone()).unwrap_err()
+    else {
+        panic!("capacity checked before the invalid name");
+    };
+    assert_eq!(destination, [0xaa]);
+    assert!(matches!(
+        source,
+        field_line::PrepareError::Name {
+            source: hatate_qpack::string_literal::WriteError::Padding { .. }
+        }
+    ));
+    assert_eq!(
+        FieldSectionPayload::new(zero_prefix(), [line]).unwrap_err(),
+        FieldSectionPayloadError::Line { index: 0, source }
+    );
 }

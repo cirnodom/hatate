@@ -15,7 +15,7 @@ use crate::{static_table, string_literal};
 
 mod write;
 pub(crate) use write::Prepared;
-pub use write::{WriteError, write_field_line};
+pub use write::{PrepareError, WriteError, write_field_line};
 
 /// A field line's reference, relative to its field section where applicable.
 /// Each index keeps the padding of its encoding.

@@ -10,12 +10,24 @@ use snafu::{ResultExt, Snafu};
 /// A field line cannot be written to the given destination.
 #[derive(Debug, PartialEq, Eq, Snafu)]
 pub enum WriteError {
+    /// The selected representation cannot encode this line.
+    #[snafu(transparent)]
+    Prepare {
+        /// The field that cannot be encoded.
+        source: PrepareError,
+    },
     /// The exact wire size exceeds the available capacity.
     #[snafu(transparent)]
     InsufficientCapacity {
         /// Exact required and available capacities in octets.
         source: InsufficientCapacityError,
     },
+}
+
+/// The chosen representation cannot encode a field line, regardless of
+/// the destination's capacity.
+#[derive(Debug, PartialEq, Eq, Snafu)]
+pub enum PrepareError {
     /// The table index's padding has no encoding at the prefix width of
     /// this representation.
     #[snafu(display("invalid index padding"))]
@@ -43,6 +55,11 @@ pub enum WriteError {
 /// whole line is validated and measured before the first write, so errors
 /// leave the destination unchanged, including when a fixed-size buffer is
 /// too small.
+///
+/// # Errors
+///
+/// [`WriteError::Prepare`] if the representation is invalid, otherwise
+/// [`WriteError::InsufficientCapacity`] if the destination is too small.
 pub fn write_field_line<S: Buf, H: Buf>(
     dst: &mut impl BufMut,
     line: FieldLine<S, H>,
@@ -184,7 +201,7 @@ impl<S: Buf, H: Buf> Prepared<S, H> {
         }
     }
 
-    pub(crate) fn new(line: FieldLine<S, H>) -> Result<Self, WriteError> {
+    pub(crate) fn new(line: FieldLine<S, H>) -> Result<Self, PrepareError> {
         let (head, value) = match line {
             FieldLine::Indexed { index } => {
                 let head = match index {

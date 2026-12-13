@@ -86,7 +86,7 @@ pub enum FieldSectionPayloadError {
         /// Zero-based position in the input.
         index: usize,
         /// The field encoding failure.
-        source: field_line::WriteError,
+        source: field_line::PrepareError,
     },
     /// The total encoded wire length exceeds `u64::MAX`.
     #[snafu(display("encoded field section exceeds u64::MAX octets"))]
