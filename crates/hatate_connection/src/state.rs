@@ -192,7 +192,11 @@ pub struct LocalSide {
 }
 
 impl LocalSide {
-    pub(crate) const fn settings_sent(&self) -> bool {
+    /// Whether this endpoint's SETTINGS frame was sent: its control stream
+    /// is open, and the frame is the first written to it. For the driver
+    /// parts of extensions; not stable.
+    #[doc(hidden)]
+    pub const fn settings_sent(&self) -> bool {
         !matches!(self.stream_stage, LocalStreamStage::OpeningControl { .. })
     }
 
@@ -419,6 +423,14 @@ impl<Y: QuicLayer> Incoming<Y> {
         for waker in self.wakers.drain(..) {
             waker.wake();
         }
+    }
+
+    /// Whether the request stream `stream` waits in the queue for the
+    /// application to take it over. For the driver parts of extensions;
+    /// not stable.
+    #[doc(hidden)]
+    pub fn holds(&self, stream: StreamId) -> bool {
+        self.queue.iter().any(|request| request.id == stream)
     }
 
     /// The request that was queued first, waiting for one. Any number of

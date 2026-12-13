@@ -423,6 +423,11 @@ pub struct DatagramFrameLimits {
     /// larger datagram is not taken. 0 when the peer does not take
     /// datagrams.
     ///
+    /// The transport parameter counts the whole DATAGRAM frame, its type
+    /// and its Length field with the payload; this is the payload alone,
+    /// which the layer gives with those taken off. A layer does not give
+    /// the value of the transport parameter as it is.
+    ///
     /// [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
     pub peer: usize,
 }

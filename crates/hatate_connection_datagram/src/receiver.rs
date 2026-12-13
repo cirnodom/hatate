@@ -69,8 +69,8 @@ impl<S: DatagramConnection> Clone for DatagramReceiver<S> {
 }
 
 /// Dropped, the receiver no longer holds the stream: once none does, and
-/// the sides of the stream are closed, what is left in the queue is
-/// dropped.
+/// the application no longer holds the reader and the writer of the
+/// stream, what is left in the queue is dropped.
 impl<S: DatagramConnection> Drop for DatagramReceiver<S> {
     fn drop(&mut self) {
         let stream = self.stream;

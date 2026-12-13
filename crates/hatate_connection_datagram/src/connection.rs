@@ -1,14 +1,13 @@
 //! What the senders and receivers of the application reach of their
 //! connection: the datagrams of the request streams and the settings of the
-//! peer, lent by the driver ([`DatagramConnection`]); and the declaration
+//! two endpoints, lent by the driver ([`DatagramConnection`]); and the declaration
 //! that a request has semantics for HTTP datagrams.
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf, SharedConnection,
-    driver_declarations::{PeerSide, Quic},
+    driver_declarations::{LocalSide, PeerSide, Quic},
     error::ConnectionEnd,
     quic::{DatagramLayer, StreamId},
 };
-use hatate_wire_datagram::H3Datagram;
 use nitori_driver::{
     call::RootOf,
     driver::Lend,
@@ -33,7 +32,8 @@ pub struct NoDatagramSemanticsError;
 type DatagramNeeds<T> = List![
     Mut<StreamDatagrams<LayerOf<<T as ConnectionComposition>::Choices>>>,
     Ref<PeerSide<T>>,
-    Ref<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>
+    Ref<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>,
+    Ref<LocalSide>
 ];
 
 /// A shared connection whose composition lists HTTP Datagrams
@@ -64,13 +64,16 @@ where
         driver: &mut ConnectionDriver<S::Composition>,
         op: impl FnOnce(DatagramLoan<'_, S::Composition>) -> R,
     ) -> Option<R> {
-        driver.lend::<DatagramNeeds<S::Composition>, _>(|list_pat![datagrams, peer, quic]| {
-            op(DatagramLoan {
-                datagrams,
-                peer,
-                quic,
-            })
-        })
+        driver.lend::<DatagramNeeds<S::Composition>, _>(
+            |list_pat![datagrams, peer, quic, local]| {
+                op(DatagramLoan {
+                    datagrams,
+                    peer,
+                    quic,
+                    local,
+                })
+            },
+        )
     }
 }
 
@@ -87,6 +90,9 @@ where
     pub(crate) peer: &'a PeerSide<T>,
     /// The layer.
     pub(crate) quic: &'a Quic<LayerOf<T::Choices>>,
+    /// This endpoint's control stream, which says whether its SETTINGS were
+    /// sent.
+    pub(crate) local: &'a LocalSide,
 }
 
 /// Runs `op` on what the driver of `shared` lends the senders and
@@ -103,10 +109,6 @@ pub(crate) fn with_datagrams<S: DatagramConnection, R>(
     shared.with(|driver| {
         let state = DriverState {
             end: driver.end().cloned(),
-            sent_h3_datagram: driver
-                .local_settings()
-                .find::<H3Datagram>()
-                .is_some_and(|setting| setting.enabled()),
         };
         S::lend_datagrams(driver, |loan| op(state, loan))
             // invariant: the driver can be entered unless an earlier entry
@@ -119,8 +121,6 @@ pub(crate) fn with_datagrams<S: DatagramConnection, R>(
 pub(crate) struct DriverState {
     /// How the connection ended, if it did.
     pub(crate) end: Option<ConnectionEnd>,
-    /// Whether this endpoint sent SETTINGS_H3_DATAGRAM with the value 1.
-    pub(crate) sent_h3_datagram: bool,
 }
 
 /// Declares that the request on `stream` has semantics for HTTP datagrams

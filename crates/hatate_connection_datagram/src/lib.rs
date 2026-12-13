@@ -75,9 +75,16 @@
 //! bounds of [`Config`]: in the queue of a stream the application took over,
 //! or, for a stream that has not reached the application yet, in a buffer
 //! the connection shares among such streams, from which they move to the
-//! stream when it does. A datagram for a stream the application is done
-//! with, or no longer reads, is dropped, and so is every datagram while this
-//! endpoint has not sent SETTINGS_H3_DATAGRAM with the value 1. A datagram
+//! stream when it does. A stream has not reached the application while it
+//! waits to be accepted, or while it is further than the last one the
+//! application took over. A datagram for a stream the application is done
+//! with, or whose receiving side is closed, is dropped silently
+//! ([RFC 9297 §2.1]), and so is every datagram while this endpoint has not
+//! sent SETTINGS_H3_DATAGRAM with the value 1. So is one for a request
+//! stream of a client that has not reached the queue of requests while a
+//! later stream was accepted first: a server queues the requests in the
+//! order their first frames are read, and does not tell such a stream from
+//! one it is done with. A datagram
 //! that is too short for its Quarter Stream ID, or whose Quarter Stream ID
 //! exceeds 2^60 − 1, fails the connection with H3_DATAGRAM_ERROR
 //! ([`ConnectionError::Datagram`](hatate_connection::error::ConnectionError::Datagram)).
@@ -89,7 +96,8 @@
 //! that has none ([RFC 9297 §2]): for a server, when its writer writes the
 //! final response; for a client, when its reader reads it. Informational
 //! responses do not count. Such a request that has datagrams, or receives
-//! one later, is aborted with H3_DATAGRAM_ERROR: the sending part of the
+//! one later while its receiving side is open, is aborted with
+//! H3_DATAGRAM_ERROR: the sending part of the
 //! stream is reset, and the receiving part stopped. A server whose writer
 //! finds datagrams at the final response does not write it, and the write
 //! fails; otherwise the reader and the writer carry the abort out at their
@@ -97,7 +105,8 @@
 //! ([`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics),
 //! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)),
 //! or when they are reset, stopped, given up or dropped. No sender or
-//! receiver is taken for such a request ([`NoDatagramSemanticsError`]). An
+//! receiver is taken for such a request ([`NoDatagramSemanticsError`]), for
+//! as long as the application holds its reader or its writer. An
 //! application that serves only requests without datagram semantics does
 //! nothing.
 //!

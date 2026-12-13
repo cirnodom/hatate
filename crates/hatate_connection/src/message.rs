@@ -230,8 +230,10 @@ impl<S: SharedConnection> Drop for SendEnd<S> {
 }
 
 /// Tells the protocol parts that track request streams that the sending
-/// side of a stream closed, when it is dropped
-/// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed)):
+/// side of a stream closed, and that the writer of the stream is released,
+/// when it is dropped
+/// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed),
+/// [`TrackRequestStreams::released`](crate::protocol::TrackRequestStreams::released)):
 /// the sending end of the stream holds one, and drops it with itself, which
 /// the writer does when it is dropped, or when a method that consumes it is
 /// done with it, whatever the method did to the stream. It holds the
@@ -266,7 +268,10 @@ impl<S: SharedConnection> Drop for CloseSendSideOnDrop<S> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
             let stream = self.stream;
-            shared.with(|driver| driver.request_side_closed(stream, StreamSide::Send));
+            shared.with(|driver| {
+                driver.request_side_closed(stream, StreamSide::Send);
+                driver.request_released(stream, StreamSide::Send);
+            });
         }
     }
 }
@@ -356,6 +361,10 @@ pub(crate) async fn decode_section<S: SharedConnection, T>(
 /// parts that track request streams that the receiving side of the stream
 /// closed
 /// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed)).
+/// When it is dropped, which the reader does when it is dropped or given
+/// up, it tells them that the reader is released
+/// ([`TrackRequestStreams::released`](crate::protocol::TrackRequestStreams::released)),
+/// even when the connection fails.
 ///
 /// [`cancel_now`]: Self::cancel_now
 /// [`ended`]: Self::ended
@@ -379,7 +388,8 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         }
     }
 
-    /// The connection fails: dropping this tells nothing.
+    /// The connection fails: dropping this tells the encoder nothing, nor
+    /// that the receiving side closed.
     pub(crate) const fn disarm(&mut self) {
         self.armed = false;
     }
@@ -416,6 +426,16 @@ impl<S: SharedConnection> CancelOnDrop<S> {
 
 impl<S: SharedConnection> Drop for CancelOnDrop<S> {
     fn drop(&mut self) {
-        self.cancel_now();
+        let cancel = core::mem::replace(&mut self.armed, false);
+        if cancel || ConnectionDriver::<S::Composition>::TRACKS {
+            let stream = self.stream;
+            self.shared.with(|driver| {
+                if cancel {
+                    driver.cancel_stream(stream);
+                    driver.request_side_closed(stream, StreamSide::Receive);
+                }
+                driver.request_released(stream, StreamSide::Receive);
+            });
+        }
     }
 }

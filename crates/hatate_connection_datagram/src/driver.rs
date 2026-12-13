@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 
 use hatate_connection::{
     ConnectionComposition, ConnectionDriver, LayerOf,
-    driver_declarations::{Closing, Connection, ConnectionStart, Quic},
+    driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
     error::ConnectionError,
     protocol::{StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
@@ -98,7 +98,8 @@ where
     type Needs = List![
         Mut<StreamDatagrams<LayerOf<T::Choices>>>,
         Ref<Quic<LayerOf<T::Choices>>>,
-        Mut<Closing>
+        Mut<Closing>,
+        Ref<Incoming<LayerOf<T::Choices>>>
     ];
     type Plan = Declared<Self>;
     type Op = Self;
@@ -108,7 +109,8 @@ where
 }
 
 /// Receives the datagrams of the peer for as long as the layer lasts, and
-/// keeps each for its request stream ([`StreamDatagrams`]). A datagram that
+/// keeps each for its request stream ([`StreamDatagrams`]), reading the
+/// queue of requests for the streams that wait to be accepted. A datagram that
 /// cannot be read fails the connection with H3_DATAGRAM_ERROR
 /// ([RFC 9297 §2.1]), and the call ends; it ends as well when the layer
 /// ends, which it does when the connection ends.
@@ -124,13 +126,13 @@ pub async fn receive_datagrams<
     LayerOf<T::Choices>: DatagramLayer,
 {
     let layer = host.with(|mut view| {
-        let list_pat![_, quic, _] = view.needs();
+        let list_pat![_, quic, _, _] = view.needs();
         quic.layer().clone()
     });
     while let Ok(datagram) = layer.receive_datagram().await {
         let failed = host.with(|mut view| {
-            let list_pat![datagrams, _, closing] = view.needs();
-            match datagrams.received(datagram) {
+            let list_pat![datagrams, _, closing, incoming] = view.needs();
+            match datagrams.received(datagram, |stream| incoming.holds(stream)) {
                 Ok(()) => false,
                 Err(source) => {
                     closing.fail(ConnectionError::Datagram { source });
@@ -160,6 +162,10 @@ where
 
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
         with_datagrams(driver, |datagrams| datagrams.side_closed(stream, side));
+    }
+
+    fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
+        with_datagrams(driver, |datagrams| datagrams.released(stream, side));
     }
 
     fn final_response(

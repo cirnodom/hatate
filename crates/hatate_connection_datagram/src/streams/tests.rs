@@ -44,7 +44,9 @@ fn datagram(quarter: u8, payload: &[u8]) -> Bytes {
 }
 
 fn receive(datagrams: &mut Datagrams, quarter: u8, payload: &[u8]) {
-    datagrams.received(datagram(quarter, payload)).unwrap();
+    datagrams
+        .received(datagram(quarter, payload), |_| false)
+        .unwrap();
 }
 
 fn payloads(datagrams: &Datagrams, quarter: u32) -> Vec<Vec<u8>> {
@@ -164,27 +166,36 @@ fn without_the_setting_sent_every_datagram_is_dropped() {
     assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
     // A datagram that cannot be read is still an error.
-    assert!(datagrams.received(Bytes::from_static(&[0x40])).is_err());
+    assert!(
+        datagrams
+            .received(Bytes::from_static(&[0x40]), |_| false)
+            .is_err()
+    );
 }
 
 #[test]
 fn a_datagram_that_cannot_be_read_is_an_error() {
     let mut datagrams = default_kept();
     // Too short for its Quarter Stream ID.
-    assert!(datagrams.received(Bytes::new()).is_err());
-    assert!(datagrams.received(Bytes::from_static(&[0x40])).is_err());
+    assert!(datagrams.received(Bytes::new(), |_| false).is_err());
+    assert!(
+        datagrams
+            .received(Bytes::from_static(&[0x40]), |_| false)
+            .is_err()
+    );
     // 2^60, one over the largest Quarter Stream ID.
     assert!(
         datagrams
-            .received(Bytes::from_static(&[0xd0, 0, 0, 0, 0, 0, 0, 0]))
+            .received(Bytes::from_static(&[0xd0, 0, 0, 0, 0, 0, 0, 0]), |_| false)
             .is_err()
     );
     // 2^60 − 1 is read.
     assert!(
         datagrams
-            .received(Bytes::from_static(&[
-                0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
-            ]))
+            .received(
+                Bytes::from_static(&[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+                |_| false
+            )
             .is_ok()
     );
 }
@@ -201,7 +212,13 @@ fn the_final_response_of_an_undeclared_request_with_datagrams_aborts_it() {
     assert!(!datagrams.take_abort(stream(0), StreamSide::Send));
     assert!(datagrams.take_abort(stream(0), StreamSide::Receive));
     assert!(!datagrams.take_abort(stream(0), StreamSide::Receive));
-    // Both sides are closed: the stream is forgotten.
+    // Both sides are closed, but the reader and the writer are held: the
+    // judgement is kept for them.
+    assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
+    assert_eq!(datagrams.declare(stream(0)), Err(NoDatagramSemanticsError));
+    datagrams.released(stream(0), StreamSide::Send);
+    assert_eq!(datagrams.declare(stream(0)), Err(NoDatagramSemanticsError));
+    datagrams.released(stream(0), StreamSide::Receive);
     assert_eq!(datagrams.queued(stream(0)), None);
 }
 
@@ -235,31 +252,69 @@ fn a_declared_request_is_not_aborted() {
 }
 
 #[test]
-fn a_stream_closed_on_both_sides_is_forgotten_once_no_receiver_has_its_queue_to_take() {
+fn a_stream_is_kept_while_its_reader_or_writer_is_held() {
     let mut datagrams = default_kept();
     datagrams.delivered(stream(0));
     datagrams.side_closed(stream(0), StreamSide::Send);
     datagrams.side_closed(stream(0), StreamSide::Receive);
+    assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
+    datagrams.released(stream(0), StreamSide::Send);
+    assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
+    datagrams.released(stream(0), StreamSide::Receive);
     assert_eq!(datagrams.queued(stream(0)), None);
     // A datagram for it is dropped, not kept unclaimed.
     receive(&mut datagrams, 0, b"a");
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
+}
 
-    // A receiver takes what is queued after the sides closed.
+#[test]
+fn a_released_stream_is_forgotten_once_no_receiver_has_its_queue_to_take() {
+    let mut datagrams = default_kept();
+    // A receiver takes what is queued after the reader and the writer were
+    // released.
     datagrams.delivered(stream(1));
     receive(&mut datagrams, 1, b"b");
     datagrams.receiver_held(stream(1));
-    datagrams.side_closed(stream(1), StreamSide::Send);
-    datagrams.side_closed(stream(1), StreamSide::Receive);
+    datagrams.released(stream(1), StreamSide::Send);
+    datagrams.released(stream(1), StreamSide::Receive);
     assert_eq!(datagrams.queued(stream(1)), Some((1, 1)));
     datagrams.receiver_dropped(stream(1));
     assert_eq!(datagrams.queued(stream(1)), None);
 
-    // Without one, the queue goes with the sides.
+    // Without one, the queue goes with them.
     datagrams.delivered(stream(2));
     receive(&mut datagrams, 2, b"c");
-    datagrams.side_closed(stream(2), StreamSide::Send);
+    datagrams.released(stream(2), StreamSide::Send);
     assert_eq!(datagrams.queued(stream(2)), Some((1, 1)));
-    datagrams.side_closed(stream(2), StreamSide::Receive);
+    datagrams.released(stream(2), StreamSide::Receive);
     assert_eq!(datagrams.queued(stream(2)), None);
+}
+
+#[test]
+fn a_datagram_after_the_receiving_side_closed_is_dropped_even_without_semantics() {
+    let mut datagrams = default_kept();
+    datagrams.delivered(stream(0));
+    datagrams.side_closed(stream(0), StreamSide::Receive);
+    assert!(!datagrams.final_response(stream(0), StreamSide::Send));
+    receive(&mut datagrams, 0, b"a");
+    assert!(!datagrams.take_abort(stream(0), StreamSide::Send));
+    assert_eq!(datagrams.queued(stream(0)), Some((0, 0)));
+}
+
+#[test]
+fn a_datagram_of_a_stream_waiting_to_be_accepted_waits_unclaimed() {
+    let mut datagrams = default_kept();
+    datagrams.delivered(stream(2));
+    // The stream 1 waits in the queue of requests, behind the stream 2.
+    datagrams
+        .received(datagram(1, b"a"), |waiting| waiting == stream(1))
+        .unwrap();
+    assert_eq!(datagrams.unclaimed(), (vec![stream(1)], 1));
+    datagrams.delivered(stream(1));
+    assert_eq!(payloads(&datagrams, 1), [b"a".to_vec()]);
+    // One that does not wait is dropped.
+    datagrams
+        .received(datagram(0, b"b"), |waiting| waiting == stream(1))
+        .unwrap();
+    assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
 }

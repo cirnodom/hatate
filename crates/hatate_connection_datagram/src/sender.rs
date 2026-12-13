@@ -93,10 +93,13 @@ impl<S: DatagramConnection> DatagramSender<S> {
     /// # Errors
     ///
     /// [`SendHttpDatagramError`], checked in the order of its variants: the
-    /// connection ended, the peer's SETTINGS have not arrived, the two
-    /// endpoints did not both enable HTTP datagrams, the sending side of the
-    /// stream is closed, the payload is larger than the peer takes
-    /// ([`limits`](Self::limits)), or the layer did not take it.
+    /// connection ended, this endpoint's SETTINGS have not been sent or the
+    /// peer's have not arrived, the two endpoints did not both enable HTTP
+    /// datagrams, the sending side of the stream is closed, the payload is
+    /// larger than the peer takes ([`limits`](Self::limits)), or the layer
+    /// did not take it. A peer that takes no datagram at all is the layer's
+    /// failure ([`SendDatagramError::NotSupportedByPeer`]), whatever the
+    /// size of the payload.
     ///
     /// # Panics
     ///
@@ -114,17 +117,17 @@ impl<S: DatagramConnection> DatagramSender<S> {
             if let Some(end) = state.end {
                 return Err(ConnectionEndedError { end }.into());
             }
-            let Some(peer) = loan.peer.settings() else {
-                return Err(SendHttpDatagramError::SettingsPending);
-            };
             // [RFC 9297 §2.1.1]: an endpoint sends HTTP datagrams only once
-            // both sent the setting with the value 1.
+            // it has both sent and received the setting with the value 1.
             //
             // [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+            let Some(peer) = loan.peer.settings().filter(|_| loan.local.settings_sent()) else {
+                return Err(SendHttpDatagramError::SettingsPending);
+            };
             let peer_sent = peer
                 .find::<hatate_wire_datagram::H3Datagram>()
                 .is_some_and(|setting| setting.enabled());
-            if !(state.sent_h3_datagram && peer_sent) {
+            if !(loan.datagrams.sent_h3_datagram() && peer_sent) {
                 return Err(SendHttpDatagramError::NotNegotiated);
             }
             if !loan.datagrams.send_side_open(stream) {
@@ -132,12 +135,23 @@ impl<S: DatagramConnection> DatagramSender<S> {
             }
             Ok(())
         })?;
-        let limit = self.limits().peer;
-        if payload.len() > limit {
-            return Err(SendHttpDatagramError::TooLarge { limit });
+        let peer = self.layer.datagram_frame_limits().peer;
+        if peer == 0 {
+            // No datagram is taken, whatever its size: the layer's own
+            // failure, reported as it does ([RFC 9221 §3]).
+            //
+            // [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
+            return Err(SendHttpDatagramError::Layer {
+                source: SendDatagramError::NotSupportedByPeer,
+            });
         }
-        let mut datagram =
-            BytesMut::with_capacity(self.quarter_stream_id.encoded_len() + payload.len());
+        let prefix = self.quarter_stream_id.encoded_len();
+        let Some(len) = prefix.checked_add(payload.len()).filter(|&len| len <= peer) else {
+            return Err(SendHttpDatagramError::TooLarge {
+                limit: peer.saturating_sub(prefix),
+            });
+        };
+        let mut datagram = BytesMut::with_capacity(len);
         write_datagram(
             &mut datagram,
             Datagram::new(self.quarter_stream_id, payload),
@@ -171,7 +185,8 @@ pub struct DatagramLimits {
     pub guaranteed: usize,
     /// What the peer takes: a larger payload is not sent
     /// ([`SendHttpDatagramError::TooLarge`]). 0 when the peer takes no
-    /// datagram, or none with this Quarter Stream ID.
+    /// datagram ([`SendHttpDatagramError::Layer`]), or none with this
+    /// Quarter Stream ID beyond the ID itself.
     pub peer: usize,
 }
 
@@ -186,11 +201,12 @@ pub enum SendHttpDatagramError<E> {
         /// That it ended, and how.
         source: ConnectionEndedError,
     },
-    /// The peer's SETTINGS have not arrived: whether it enabled HTTP
-    /// datagrams is not known yet ([RFC 9297 §2.1.1]).
+    /// This endpoint's SETTINGS have not been sent, or the peer's have not
+    /// arrived: HTTP datagrams are sent only once the setting was both sent
+    /// and received ([RFC 9297 §2.1.1]).
     ///
     /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
-    #[snafu(display("the peer's settings have not arrived"))]
+    #[snafu(display("the settings have not been both sent and received"))]
     SettingsPending,
     /// This endpoint or the peer did not send SETTINGS_H3_DATAGRAM with the
     /// value 1, so neither may send HTTP datagrams ([RFC 9297 §2.1.1]).
@@ -206,7 +222,9 @@ pub enum SendHttpDatagramError<E> {
     #[snafu(display("the sending side of the request stream is closed"))]
     SendSideClosed,
     /// The payload is larger than the peer takes
-    /// ([`DatagramLimits::peer`]).
+    /// ([`DatagramLimits::peer`]), with the Quarter Stream ID before it.
+    /// A peer that takes no datagram at all is reported by the layer
+    /// ([`Layer`](Self::Layer)).
     #[snafu(display("an HTTP datagram payload larger than the {limit} bytes the peer takes"))]
     TooLarge {
         /// The largest payload the peer takes, in bytes.

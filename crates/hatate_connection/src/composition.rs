@@ -382,6 +382,15 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         }
     }
 
+    /// Tells the protocol parts that the application no longer holds the
+    /// reader or the writer of the request stream `stream`, as `side` names
+    /// it ([`TrackRequestStreams::released`]).
+    pub(crate) fn request_released(&mut self, stream: StreamId, side: StreamSide) {
+        if Self::TRACKS {
+            <T::Protocol as TrackRequestStreams<T>>::released(self, stream, side);
+        }
+    }
+
     /// Tells the protocol parts that `side` of the request stream `stream`
     /// reached the final response: whether one of them aborts the stream
     /// ([`TrackRequestStreams::final_response`]).

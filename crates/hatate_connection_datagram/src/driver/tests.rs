@@ -310,6 +310,9 @@ fn a_final_response_to_a_request_with_datagrams_and_no_semantics_aborts_the_stre
         Err(hatate_connection::FinishRequestStreamError::DatagramWithoutSemantics)
     ));
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    // The stream is kept, judged, while the reader is held.
+    assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![]));
+    drop(reader);
     assert_eq!(kept(&shared, stream(0)), (None, vec![]));
 }
 

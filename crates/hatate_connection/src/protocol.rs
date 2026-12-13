@@ -381,6 +381,14 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// it, reset it, gave it up or was dropped.
     fn side_closed(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
 
+    /// The application no longer holds the reader or the writer of the
+    /// request stream `stream`, as `side` names it: it was dropped, or a
+    /// method that consumes it is done with it, whatever the method did to
+    /// the stream. Told after the side closed
+    /// ([`side_closed`](Self::side_closed)); a side may close well before,
+    /// while the application still holds its reader or writer.
+    fn released(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
+
     /// The final response of the request on `stream` is reached: a server
     /// writes it, before it is encoded, and a client read it. `side` is the
     /// side that reached it, the sending side of a server and the receiving
@@ -435,6 +443,11 @@ macro_rules! track_request_streams {
                 $head::side_closed(driver, stream, side);
                 $($ty::side_closed(driver, stream, side);)*
                 $r::side_closed(driver, stream, side);
+            }
+            fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
+                $head::released(driver, stream, side);
+                $($ty::released(driver, stream, side);)*
+                $r::released(driver, stream, side);
             }
             fn final_response(
                 driver: &mut ConnectionDriver<T>,
