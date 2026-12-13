@@ -51,13 +51,13 @@ pub use frame::{
 pub use released::ReleasedReceiveStream;
 
 use crate::{
-    LayerOf, SharedConnection,
+    ConnectionDriver, LayerOf, SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::StreamReadError,
     head::MalformedMessageError,
     message::{CancelOnDrop, connection_ended},
     method_slot::MethodSlot,
-    protocol::{ReadRequest, Selected},
+    protocol::{ReadRequest, Selected, StreamSide},
     quic::{QuicLayer, ReceiveError, StreamId},
     state::RequestFrames,
 };
@@ -487,6 +487,25 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             // The failure was reported by an earlier read.
             (None, None) => ReadRequestStreamError::Failed,
         }
+    }
+
+    /// Whether a protocol part aborted the stream because an HTTP datagram
+    /// came for a request without datagram semantics ([RFC 9297 §2]): the
+    /// receiving part is stopped with H3_DATAGRAM_ERROR now, and the read
+    /// that asks fails.
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    fn aborted(&mut self) -> bool {
+        let id = self.id;
+        if ConnectionDriver::<S::Composition>::TRACKS
+            && self
+                .shared
+                .with(|driver| driver.take_stream_abort(id, StreamSide::Receive))
+        {
+            self.stop_sending(hatate_wire_datagram::H3_DATAGRAM_ERROR);
+            return true;
+        }
+        false
     }
 
     /// An earlier read was dropped before it completed: the stream is given

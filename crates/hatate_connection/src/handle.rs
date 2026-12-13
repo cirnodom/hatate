@@ -243,12 +243,20 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         // the stream is not used ([RFC 9114 §5.2]).
         //
         // [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-        if let Err(error) = self.shared.with(|driver| driver.request_layer()) {
+        let id = send.stream_id();
+        // The application takes the stream over with this check.
+        let checked = self.shared.with(|driver| {
+            let checked = driver.request_layer().map(drop);
+            if checked.is_ok() {
+                driver.request_delivered(id);
+            }
+            checked
+        });
+        if let Err(error) = checked {
             receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
             send.reset(ErrorCode::H3_REQUEST_CANCELLED);
             return Err(to_error(error));
         }
-        let id = send.stream_id();
         let slot = MethodSlot::new();
         Ok(BidirectionalStream {
             receive: RequestStreamReader::unread(self.shared.clone(), id, Role::Client, receive)

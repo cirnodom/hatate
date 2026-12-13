@@ -6,7 +6,7 @@
 //! forms; each part also implements [`PartStart`], which gives the settings
 //! it puts in SETTINGS and takes the parameters the host gives it.
 
-use crate::{ConnectionChoices, Http};
+use crate::{ConnectionChoices, ConnectionDriver, Http, quic::StreamId};
 use alloc::vec::Vec;
 use core::ops::Add;
 use frunk_core::{
@@ -36,7 +36,8 @@ pub trait ConnectionComposition: Sized + 'static {
         + PartListStart<
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
                        + 'static,
-        > + 'static;
+        > + TrackRequestStreams<Self>
+        + 'static;
     /// The composition of the driver: the driver parts of HTTP/3 and those
     /// the protocol parts bring, which [`composition!`](crate::composition!)
     /// writes.
@@ -303,17 +304,17 @@ pub(crate) struct LocalSettings<T: ConnectionComposition> {
 
 /// What the parameters the host gives the protocol parts of `T` start: the
 /// settings of this endpoint, and the driver parts of the protocol parts.
-pub(crate) struct PartStarts<T: ConnectionComposition> {
+pub(crate) struct StartedParts<T: ConnectionComposition> {
     pub(crate) settings: LocalSettings<T>,
     pub(crate) driver_args: PartDriverArgs<T>,
 }
 
 /// The settings every part of `T` fills from `locals` for an endpoint in
 /// `role`, and the arguments of their driver parts.
-pub(crate) fn part_starts<T: ConnectionComposition>(
+pub(crate) fn start_parts<T: ConnectionComposition>(
     locals: PartLocals<T>,
     role: Role,
-) -> PartStarts<T> {
+) -> StartedParts<T> {
     let mut parameters = Vec::new();
     let driver_args = T::Protocol::local_parameters(locals, role, &mut parameters);
     let mut table = Settings::new();
@@ -333,11 +334,132 @@ pub(crate) fn part_starts<T: ConnectionComposition>(
                 .unwrap_or_else(|_| unreachable!("the slots hold valid settings of distinct types"))
         })
         .collect();
-    PartStarts {
+    StartedParts {
         settings: LocalSettings { table, frame },
         driver_args,
     }
 }
+
+/// A side of a request stream, as the protocol parts that track request
+/// streams are told of it ([`TrackRequestStreams`]). Not stable.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamSide {
+    /// The receiving part of the stream, which the application reads with
+    /// the reader of the stream.
+    Receive,
+    /// The sending part, which it writes with the writer.
+    Send,
+}
+
+/// What a protocol part is told of the request streams of the application:
+/// for a part that keeps something of each stream, such as the HTTP
+/// datagrams that come for it. Every part implements it; a part that keeps
+/// nothing implements it empty, which is the default of every method. The
+/// list of the parts of a composition tells each part in turn. Not stable.
+///
+/// The connection tells the parts from its handles and from the readers
+/// and writers of the streams, while they borrow it
+/// ([`SharedConnection::with`](crate::SharedConnection::with)): a method
+/// reaches what its part keeps through
+/// [`ConnectionDriver::lend`](crate::ConnectionDriver::lend), and does not
+/// borrow the shared connection again.
+#[doc(hidden)]
+pub trait TrackRequestStreams<T: ConnectionComposition> {
+    /// Whether telling the part does anything. The connection tells a list
+    /// of parts only when one of them tracks, so that a composition without
+    /// such a part does not borrow the connection to tell it.
+    const TRACKS: bool = false;
+
+    /// The application took over the request stream `stream`: a server
+    /// accepted it, or a client opened it.
+    fn delivered(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
+
+    /// The `side` of the request stream `stream` closed, as far as the
+    /// application is concerned: its reader read it to its end, stopped it,
+    /// gave it up or was dropped, or the peer reset it; its writer finished
+    /// it, reset it, gave it up or was dropped.
+    fn side_closed(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
+
+    /// The final response of the request on `stream` is reached: a server
+    /// writes it, before it is encoded, and a client read it. `side` is the
+    /// side that reached it, the sending side of a server and the receiving
+    /// side of a client.
+    ///
+    /// `true` when the part aborts the stream: the caller aborts `side`
+    /// now, and the other side is aborted by its next operation
+    /// ([`take_abort`](Self::take_abort)).
+    fn final_response(
+        _driver: &mut ConnectionDriver<T>,
+        _stream: StreamId,
+        _side: StreamSide,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the part aborted `side` of the request stream `stream` since
+    /// it was last asked, which the reader or writer that asks carries out:
+    /// asked at the start of each operation that may fail.
+    fn take_abort(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) -> bool {
+        false
+    }
+
+    /// The connection ended: the tasks of the application that wait on the
+    /// part are woken to find it.
+    fn connection_ended(_driver: &mut ConnectionDriver<T>) {}
+}
+
+/// HTTP/3 itself keeps nothing of the request streams beyond the core.
+impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
+
+macro_rules! track_request_streams {
+    (empty $empty:path) => {
+        impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {}
+    };
+    (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
+     ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
+        impl<
+            T: ConnectionComposition,
+            $head: TrackRequestStreams<T>,
+            $($ty: TrackRequestStreams<T>,)*
+            $r: FullList + TrackRequestStreams<T>,
+        > TrackRequestStreams<T> for $krate::list::$shape<$head, $($ty,)* $r>
+        {
+            const TRACKS: bool = $head::TRACKS $(|| $ty::TRACKS)* || $r::TRACKS;
+            fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+                $head::delivered(driver, stream);
+                $($ty::delivered(driver, stream);)*
+                $r::delivered(driver, stream);
+            }
+            fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
+                $head::side_closed(driver, stream, side);
+                $($ty::side_closed(driver, stream, side);)*
+                $r::side_closed(driver, stream, side);
+            }
+            fn final_response(
+                driver: &mut ConnectionDriver<T>,
+                stream: StreamId,
+                side: StreamSide,
+            ) -> bool {
+                // Every part is told, whichever aborts.
+                $head::final_response(driver, stream, side)
+                    $(| $ty::final_response(driver, stream, side))*
+                    | $r::final_response(driver, stream, side)
+            }
+            fn take_abort(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
+                $head::take_abort(driver, stream, side)
+                    $(| $ty::take_abort(driver, stream, side))*
+                    | $r::take_abort(driver, stream, side)
+            }
+            fn connection_ended(driver: &mut ConnectionDriver<T>) {
+                $head::connection_ended(driver);
+                $($ty::connection_ended(driver);)*
+                $r::connection_ended(driver);
+            }
+        }
+    };
+}
+for_list_shapes!(track_request_streams);
 
 /// A completed selection of protocol parts: the request forms they add to
 /// HTTP/3, and how the settings of the two endpoints gate them.

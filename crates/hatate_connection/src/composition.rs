@@ -33,8 +33,8 @@ use crate::{
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartListStart, PartLocals, PartStarts, Selected, Selection, SettingList,
-        part_starts,
+        PartDriverArgs, PartListStart, PartLocals, Selected, Selection, SettingList, StartedParts,
+        StreamSide, TrackRequestStreams, start_parts,
     },
     qpack_table::{
         DecodeFailure, DecoderTable, HeadersFrame, QpackTables, QpackTablesOf, SectionToken,
@@ -335,10 +335,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         config: ConnectionConfig<T::Choices>,
         local: PartLocals<T>,
     ) -> Self {
-        let PartStarts {
+        let StartedParts {
             settings,
             driver_args,
-        } = part_starts::<T>(local, role);
+        } = start_parts::<T>(local, role);
         Self {
             local_settings: settings.table,
             driver: Driver::new(
@@ -359,6 +359,41 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     #[doc(hidden)]
     pub const fn local_settings(&self) -> &hatate_wire::settings::set::Settings<SettingList<T>> {
         &self.local_settings
+    }
+
+    /// Whether a protocol part of the composition tracks the request streams
+    /// ([`TrackRequestStreams`]): the handles, readers and writers borrow
+    /// the connection to tell the parts only then.
+    pub(crate) const TRACKS: bool = <T::Protocol as TrackRequestStreams<T>>::TRACKS;
+
+    /// Tells the protocol parts that the application took over the request
+    /// stream `stream` ([`TrackRequestStreams::delivered`]).
+    pub(crate) fn request_delivered(&mut self, stream: StreamId) {
+        if Self::TRACKS {
+            <T::Protocol as TrackRequestStreams<T>>::delivered(self, stream);
+        }
+    }
+
+    /// Tells the protocol parts that `side` of the request stream `stream`
+    /// closed ([`TrackRequestStreams::side_closed`]).
+    pub(crate) fn request_side_closed(&mut self, stream: StreamId, side: StreamSide) {
+        if Self::TRACKS {
+            <T::Protocol as TrackRequestStreams<T>>::side_closed(self, stream, side);
+        }
+    }
+
+    /// Tells the protocol parts that `side` of the request stream `stream`
+    /// reached the final response: whether one of them aborts the stream
+    /// ([`TrackRequestStreams::final_response`]).
+    pub(crate) fn final_response(&mut self, stream: StreamId, side: StreamSide) -> bool {
+        Self::TRACKS && <T::Protocol as TrackRequestStreams<T>>::final_response(self, stream, side)
+    }
+
+    /// Whether a protocol part aborted `side` of the request stream `stream`
+    /// for its reader or writer to carry out
+    /// ([`TrackRequestStreams::take_abort`]).
+    pub(crate) fn take_stream_abort(&mut self, stream: StreamId, side: StreamSide) -> bool {
+        Self::TRACKS && <T::Protocol as TrackRequestStreams<T>>::take_abort(self, stream, side)
     }
 
     /// The role of this endpoint.
@@ -695,7 +730,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Some(end) = &self.end {
             return Poll::Ready(Err(end.clone()));
         }
-        self.enter(|core| core.incoming.poll_next(cx)).map(Ok)
+        let request = core::task::ready!(self.enter(|core| core.incoming.poll_next(cx)));
+        // The application takes it over now.
+        self.request_delivered(request.id);
+        Poll::Ready(Ok(request))
     }
 
     /// The layer to open a bidirectional stream for a request on, for a task
@@ -745,13 +783,17 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// Wakes the tasks of the application that wait for the connection: for
-    /// a request, for the end of the layer, or for the table of QPACK.
+    /// a request, for the end of the layer, for the table of QPACK, or on a
+    /// protocol part ([`TrackRequestStreams::connection_ended`]).
     fn wake_applications(&mut self) {
         self.enter(|core| {
             core.incoming.wake_all();
             core.tables.wake_blocked();
         });
         self.wake_enders();
+        if Self::TRACKS {
+            <T::Protocol as TrackRequestStreams<T>>::connection_ended(self);
+        }
     }
 
     /// Ends the connection, which nothing drives any more:

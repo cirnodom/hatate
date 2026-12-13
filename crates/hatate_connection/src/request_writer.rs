@@ -48,12 +48,12 @@ use checks::{Checks, Stage};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
-    Headers, LayerOf, PseudoHeaders, SharedConnection,
+    ConnectionDriver, Headers, LayerOf, PseudoHeaders, SharedConnection,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
-    message::{SendEnd, SendFailure},
+    message::{CloseSendSideOnDrop, SendEnd, SendFailure},
     method_slot::MethodSlot,
-    protocol::{Selected, SendRequest},
+    protocol::{Selected, SendRequest, StreamSide},
     qpack_table::SectionToken,
     quic::{QuicLayer, SendError, SendStream, StreamId},
 };
@@ -230,6 +230,10 @@ pub struct RequestStreamWriter<S: SharedConnection> {
     role: Role,
     /// The sending end of the stream, until the stream is given up.
     send: SendEnd<LayerOf<S::Choices>>,
+    /// Tells the protocol parts that the sending side closed when the writer
+    /// is done with: it is only dropped.
+    #[expect(dead_code, reason = "it does its work when it is dropped")]
+    send_side: CloseSendSideOnDrop<S>,
     checks: Checks,
     stage: Stage,
     /// Where the method of the request is noted: a client notes it for the
@@ -251,9 +255,11 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         role: Role,
         method: Option<MethodSlot>,
     ) -> Self {
+        let id = send.stream_id();
         Self {
+            send_side: CloseSendSideOnDrop::new(&shared, id),
             shared,
-            id: send.stream_id(),
+            id,
             role,
             send: SendEnd::new(send),
             checks: Checks::new(role),
@@ -267,6 +273,29 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
     pub const fn id(&self) -> StreamId {
         self.id
+    }
+
+    /// Whether the stream was aborted because an HTTP datagram came for a
+    /// request without datagram semantics ([RFC 9297 §2]), which only a
+    /// protocol part that tracks the request streams does: the sending part
+    /// is reset with H3_DATAGRAM_ERROR now, if it was not before, and the
+    /// operation that asks fails.
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    fn aborted(&mut self) -> bool {
+        if self.send.aborted() {
+            return true;
+        }
+        let id = self.id;
+        if ConnectionDriver::<S::Composition>::TRACKS
+            && self
+                .shared
+                .with(|driver| driver.take_stream_abort(id, StreamSide::Send))
+        {
+            self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
+            return true;
+        }
+        false
     }
 
     /// Writes one [`frame::Headers`] or [`frame::Data`] on this stream.
@@ -314,6 +343,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     {
         use iku_semantics::field::FieldSection;
 
+        if self.aborted() {
+            return Err(WriteRequestStreamError::DatagramWithoutSemantics);
+        }
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
@@ -337,6 +369,22 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         };
         let request = self.method.as_ref().and_then(MethodSlot::get);
         let next = self.checks.headers(self.stage, &headers, request)?;
+        if self.role == Role::Server && self.stage == Stage::Head && next != Stage::Head {
+            // The final response, before it is encoded: a request without
+            // datagram semantics that has datagrams is aborted ([RFC 9297
+            // §2]), and the response is not written.
+            //
+            // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+            let id = self.id;
+            if ConnectionDriver::<S::Composition>::TRACKS
+                && self
+                    .shared
+                    .with(|driver| driver.final_response(id, StreamSide::Send))
+            {
+                self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
+                return Err(WriteRequestStreamError::DatagramWithoutSemantics);
+            }
+        }
         let class = match &headers.pseudo {
             PseudoHeaders::Request(pseudo) => Some(method_class(pseudo)),
             _ => None,
@@ -424,6 +472,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         P: EncodedLen<Length: Widen<u64>>,
         for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
     {
+        if self.aborted() {
+            return Err(WriteRequestStreamError::DatagramWithoutSemantics);
+        }
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
@@ -478,10 +529,17 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// the case for a client that wrote no request head and a server that
     /// wrote no final response ([RFC 9114 §4.1]), the stream cannot be
     /// written, or the writer was abandoned. The stream is then reset with
-    /// H3_REQUEST_CANCELLED.
+    /// H3_REQUEST_CANCELLED. Or the stream was aborted for an HTTP datagram
+    /// ([`FinishRequestStreamError::DatagramWithoutSemantics`]), and is
+    /// reset with H3_DATAGRAM_ERROR.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    pub fn finish(self) -> Result<(), FinishRequestStreamError<SendError<LayerOf<S::Choices>>>> {
+    pub fn finish(
+        mut self,
+    ) -> Result<(), FinishRequestStreamError<SendError<LayerOf<S::Choices>>>> {
+        if self.aborted() {
+            return Err(FinishRequestStreamError::DatagramWithoutSemantics);
+        }
         let Self {
             shared,
             send,

@@ -1,0 +1,215 @@
+//! HTTP Datagrams on the request streams of an HTTP/3 connection
+//! ([RFC 9297]).
+//!
+//! A host selects them by listing [`Part`] in the protocol parts of its
+//! composition, after `Http` and any other part, and gives the part its
+//! [`Config`]. The layer of QUIC must send and receive datagrams
+//! ([`DatagramLayer`]).
+//!
+//! ```
+//! use hatate_connection::{
+//!     ConnectionConfig, ConnectionDriver, Http, LayerChoices,
+//!     test_support::{MemoryLayer, memory_layers},
+//! };
+//! use hatate_connection_datagram::{Config, Part};
+//! use hatate_wire::Role;
+//! use nitori_driver::nitori_hetero::list::list;
+//!
+//! /// HTTP/3 with HTTP Datagrams.
+//! struct Mine;
+//! hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+//!
+//! let (_, layer) = memory_layers();
+//! let driver = ConnectionDriver::<Mine>::with_settings(
+//!     layer,
+//!     Role::Server,
+//!     ConnectionConfig::default(),
+//!     list![(), Config::default()],
+//! );
+//! ```
+//!
+//! Both endpoints send SETTINGS_H3_DATAGRAM with the value 1 by default
+//! ([RFC 9297 §2.1.1]). The connection receives the datagrams of the peer and
+//! keeps each for the request stream its Quarter Stream ID names
+//! ([RFC 9297 §2.1]), within the bounds of [`Config`]: in the queue of a
+//! stream the application took over, or, for a stream that has not reached
+//! the application yet, in a buffer the connection shares among such
+//! streams, from which they move to the stream when it does. A datagram for
+//! a stream the application is done with, or no longer reads, is dropped,
+//! and so is every datagram while this endpoint has not sent
+//! SETTINGS_H3_DATAGRAM with the value 1. A datagram that is too short for
+//! its Quarter Stream ID, or whose Quarter Stream ID exceeds 2^60 − 1, fails
+//! the connection with H3_DATAGRAM_ERROR
+//! ([`ConnectionError::Datagram`](hatate_connection::error::ConnectionError::Datagram)).
+//!
+//! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html
+//! [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+//! [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+#![feature(impl_trait_in_assoc_type)]
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(
+    missing_docs,
+    clippy::std_instead_of_core,
+    clippy::std_instead_of_alloc,
+    clippy::alloc_instead_of_core
+)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+mod driver;
+mod streams;
+
+use core::num::NonZeroUsize;
+
+use frunk_core::hlist::{HCons, HNil};
+use hatate_connection::{
+    ConnectionChoices, LayerOf,
+    protocol::{DivideLocal, DividedLocal, PartStart},
+    quic::DatagramLayer,
+};
+use hatate_wire::{
+    Role,
+    settings::{
+        Keyed,
+        set::{SettingList, SettingsPart},
+    },
+};
+use hatate_wire_datagram::H3Datagram;
+
+#[doc(hidden)]
+pub use driver::DatagramDriverArgs;
+
+/// The connection part of HTTP Datagrams: SETTINGS_H3_DATAGRAM, and the
+/// datagrams of the request streams. It brings a driver part, which receives
+/// the datagrams. It adds no request form: it may follow any part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part;
+
+/// What `hatate_connection::composition!` writes for HTTP Datagrams: the
+/// driver part, and its declarations. The hidden macro of [`Part`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __datagram_part_entry {
+    ([$($next:tt)+] [$($state:tt)*]) => {
+        $($next)+! {
+            $($state)*
+            [ext { use $crate::driver_declarations::*; } [DatagramDriverPart<T>]]
+        }
+    };
+}
+
+/// What `hatate_connection::composition!` writes for HTTP Datagrams.
+#[doc(hidden)]
+pub use crate::__datagram_part_entry as Part;
+
+/// The declarations of the driver part of HTTP Datagrams, for what
+/// `hatate_connection::composition!` writes. Not for use otherwise; nothing
+/// here is stable.
+#[doc(hidden)]
+pub mod driver_declarations {
+    #[nitori_driver::reexport_declarations(part)]
+    pub use crate::driver::DatagramDriverPart;
+    #[nitori_driver::reexport_declarations(CallKind)]
+    pub use crate::driver::ReceiveDatagrams;
+    #[nitori_driver::reexport_declarations(Build, Component, from = crate::driver)]
+    pub use crate::streams::StreamDatagrams;
+}
+
+/// HTTP Datagrams follow any part, and leave the request forms as they
+/// were.
+impl<C: ConnectionChoices, Previous> hatate_connection::protocol::Part<C, Previous> for Part
+where
+    LayerOf<C>: DatagramLayer,
+{
+    type Output = Previous;
+}
+
+/// What the host gives HTTP Datagrams when the connection starts: the
+/// setting this endpoint sends, and the bounds of the datagrams the
+/// connection keeps for the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// SETTINGS_H3_DATAGRAM, which both endpoints send: `None` leaves it
+    /// out. The connection keeps the datagrams of the peer only while this
+    /// endpoint sends it with the value 1 ([RFC 9297 §2.1.1]); otherwise the
+    /// peer may not send any, and those that come are dropped.
+    ///
+    /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+    pub h3_datagram: Option<H3Datagram>,
+    /// The bounds of the queue of each request stream the application took
+    /// over: a datagram that does not fit is dropped.
+    pub stream_queue: QueueBounds,
+    /// The bounds of the buffer of the datagrams for request streams that
+    /// have not reached the application: the oldest are dropped to make room
+    /// for one that comes.
+    pub unclaimed: QueueBounds,
+}
+
+impl Default for Config {
+    /// SETTINGS_H3_DATAGRAM with the value 1, and the default bounds.
+    fn default() -> Self {
+        Self {
+            h3_datagram: Some(H3Datagram::new(true)),
+            stream_queue: QueueBounds::default(),
+            unclaimed: QueueBounds::default(),
+        }
+    }
+}
+
+/// How many datagrams a queue holds, and how many bytes of payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueBounds {
+    /// The most datagrams.
+    pub datagrams: NonZeroUsize,
+    /// The most bytes of their payloads together.
+    pub bytes: usize,
+}
+
+impl Default for QueueBounds {
+    /// 64 datagrams, and 64 KiB.
+    fn default() -> Self {
+        const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+        Self {
+            datagrams: DATAGRAMS,
+            bytes: 64 * 1024,
+        }
+    }
+}
+
+/// The setting goes to SETTINGS, and the bounds to the driver part, with
+/// whether the setting is 1.
+impl DivideLocal<Option<H3Datagram>, DatagramDriverArgs> for Config {
+    fn divide_local(self) -> DividedLocal<Option<H3Datagram>, DatagramDriverArgs> {
+        DividedLocal {
+            settings: self.h3_datagram,
+            driver_args: DatagramDriverArgs {
+                stream_queue: self.stream_queue,
+                unclaimed: self.unclaimed,
+                sent_h3_datagram: self.h3_datagram.is_some_and(|setting| setting.enabled()),
+            },
+        }
+    }
+}
+
+/// Both roles fill the slot of SETTINGS_H3_DATAGRAM from
+/// [`Config::h3_datagram`] ([RFC 9297 §2.1.1]).
+///
+/// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+impl PartStart for Part {
+    type Wire = hatate_wire_datagram::Part;
+    type Local = Config;
+    type SettingsLocal = Option<H3Datagram>;
+    type DriverArgs = DatagramDriverArgs;
+    fn local_slots(
+        h3_datagram: Option<H3Datagram>,
+        _role: Role,
+    ) -> <<hatate_wire_datagram::Part as SettingsPart>::Settings as SettingList>::Slots {
+        HCons {
+            head: h3_datagram.map(Keyed::new),
+            tail: HNil,
+        }
+    }
+}

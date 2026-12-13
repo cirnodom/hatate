@@ -51,8 +51,8 @@ cargo test --locked --workspace --all-targets
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
-cargo build --locked -p hatate_qpack -p hatate_wire -p hatate_wire_qpack -p hatate_wire_datagram -p hatate_wire_extended_connect -p hatate_connection -p hatate_connection_extended_connect --target x86_64-unknown-none
-for package in hatate_qpack hatate_wire hatate_wire_qpack hatate_wire_datagram hatate_wire_extended_connect hatate_connection hatate_connection_extended_connect; do cargo clippy --locked -p "$package" --no-default-features --target x86_64-unknown-none -- -D warnings; done
+cargo build --locked -p hatate_qpack -p hatate_wire -p hatate_wire_qpack -p hatate_wire_datagram -p hatate_wire_extended_connect -p hatate_connection -p hatate_connection_datagram -p hatate_connection_extended_connect --target x86_64-unknown-none
+for package in hatate_qpack hatate_wire hatate_wire_qpack hatate_wire_datagram hatate_wire_extended_connect hatate_connection hatate_connection_datagram hatate_connection_extended_connect; do cargo clippy --locked -p "$package" --no-default-features --target x86_64-unknown-none -- -D warnings; done
 ```
 
 ## Fuzzing

@@ -208,6 +208,17 @@ pub enum ConnectionError {
         /// Why the encoder cannot take it.
         source: DecoderInstructionError,
     },
+    /// An HTTP/3 datagram of the peer is malformed: it is too short for its
+    /// Quarter Stream ID, or the Quarter Stream ID exceeds 2^60 − 1
+    /// ([RFC 9297 §2.1]). The connection reads datagrams only when its
+    /// composition has the datagram part.
+    ///
+    /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+    #[snafu(display("an HTTP/3 datagram is malformed"))]
+    Datagram {
+        /// Why it is.
+        source: hatate_wire_datagram::ReadDatagramError,
+    },
 }
 
 impl ConnectionError {
@@ -233,6 +244,11 @@ impl ConnectionError {
             Self::QpackEncoderInstruction { .. } => QpackErrorCode::EncoderStreamError.into(),
             Self::QpackDecoderInstruction { .. } => QpackErrorCode::DecoderStreamError.into(),
             Self::QpackDecoderBacklog { .. } => ErrorCode::H3_EXCESSIVE_LOAD,
+            // The code of every malformed datagram ([RFC 9297 §2.1]), which
+            // the source gives as well.
+            //
+            // [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+            Self::Datagram { .. } => hatate_wire_datagram::H3_DATAGRAM_ERROR,
         }
     }
 }

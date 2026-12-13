@@ -14,12 +14,12 @@ use super::{
     read_section, request_content, response_content,
 };
 use crate::{
-    BuildHeaders, HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
+    BuildHeaders, ConnectionDriver, HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
     error::FrameOrderError,
     head::{self, MalformedMessageError},
     message::maximum_section_size,
     method_slot::{MethodClass, MethodSlot},
-    protocol::{ReadRequest, Selected},
+    protocol::{ReadRequest, Selected, StreamSide},
     state::RequestFrames,
 };
 
@@ -34,6 +34,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Stage::Ended => return Ok(Step::End),
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
             _ => {}
+        }
+        if self.aborted() {
+            return Err(ReadRequestStreamError::DatagramWithoutSemantics);
         }
         if self.payload_truncated() {
             return Err(self.fail_connection(Breach::Truncated));
@@ -197,6 +200,20 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                     .unwrap_or(MethodClass::Other);
                 self.content = response_content(method, status, section.length);
                 self.stage = Stage::Content;
+                // The final response: a request without datagram semantics
+                // that has datagrams is aborted ([RFC 9297 §2]), and the
+                // response is not given.
+                //
+                // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+                let id = self.id;
+                if ConnectionDriver::<S::Composition>::TRACKS
+                    && self
+                        .shared
+                        .with(|driver| driver.final_response(id, StreamSide::Receive))
+                {
+                    self.stop_sending(hatate_wire_datagram::H3_DATAGRAM_ERROR);
+                    return Err(ReadRequestStreamError::DatagramWithoutSemantics);
+                }
             }
             head::Message::Trailers => self.stage = Stage::Trailers,
         }
@@ -226,7 +243,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The stream ended at a frame boundary: all was well after the head of
     /// the message, and the message is incomplete before it.
     fn end<T>(&mut self) -> Result<Step<T>, ReaderError<S>> {
-        self.cancellation.disarm();
+        self.cancellation.ended();
         if let Some(io) = self.input.take_io() {
             io.done();
         }

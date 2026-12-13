@@ -145,6 +145,21 @@ pub enum ReadRequestStreamError<E> {
     /// more.
     #[snafu(display("an earlier read failed, or the reader was stopped"))]
     Failed,
+    /// An HTTP datagram came for the request, and the request has no
+    /// semantics for HTTP datagrams: the application did not take a sender
+    /// or a receiver of datagrams for it before its final response
+    /// ([RFC 9297 §2]). The stream is aborted with H3_DATAGRAM_ERROR, which
+    /// is the code of this error: its receiving part is stopped, its sending
+    /// part is reset, and the reader reads no more. Only a connection whose
+    /// composition has the datagram part aborts a stream for this.
+    ///
+    /// A client finds it when it reads the final response and datagrams
+    /// came already, and the response is not given; a datagram that comes
+    /// later is found by the next read.
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
+    DatagramWithoutSemantics,
 }
 
 /// The code of the failure of the connection or of the stream that the error
@@ -160,6 +175,7 @@ impl<E> ErrorCodeOf<ErrorCode> for ReadRequestStreamError<E> {
             Self::UnexpectedFrame { .. } => Some(ErrorCode::H3_FRAME_UNEXPECTED),
             Self::PushNotAllowed => Some(ErrorCode::H3_ID_ERROR),
             Self::Incomplete => Some(ErrorCode::H3_REQUEST_INCOMPLETE),
+            Self::DatagramWithoutSemantics => Some(hatate_wire_datagram::H3_DATAGRAM_ERROR),
             Self::Malformed { .. } => Some(ErrorCode::H3_MESSAGE_ERROR),
             Self::Decompression { .. } | Self::TooManyBlockedStreams => {
                 Some(QpackErrorCode::DecompressionFailed.into())

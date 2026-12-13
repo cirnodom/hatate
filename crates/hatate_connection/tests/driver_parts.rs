@@ -77,6 +77,8 @@ mod probe {
         type Output = hatate_connection::Http;
     }
 
+    impl<T: ConnectionComposition> hatate_connection::protocol::TrackRequestStreams<T> for Probe {}
+
     /// What the host gives the probe: a value for its driver part, and
     /// nothing for its settings.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

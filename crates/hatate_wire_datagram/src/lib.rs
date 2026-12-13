@@ -34,7 +34,7 @@ use hatate_wire::{
     stream_type::StreamTypePart,
 };
 use nitori_call::ReceiverAccess;
-use nitori_io::{Combine, Read, Value};
+use nitori_io::{Combine, Read, Value, error::IncompleteError};
 use sakuya_var_int::{
     VarInt, VarIntField,
     codec::{ReadVarIntFieldError, read_var_int_field, write_var_int_field},
@@ -293,6 +293,50 @@ impl ReadDatagramError {
         &self.source
     }
 }
+
+/// A copy of the same failure, so that a connection that fails with it can
+/// give it to every handle.
+impl Clone for ReadDatagramError {
+    fn clone(&self) -> Self {
+        let source = match &self.source {
+            ReadVarIntFieldError::VarInt { source } => ReadVarIntFieldError::VarInt {
+                source: IncompleteError::new(source.expected(), source.completed())
+                    // invariant: the counts are those of an incomplete read,
+                    // which `IncompleteError::new` checked when it was made.
+                    .unwrap_or_else(|_| unreachable!("an incomplete read stays incomplete")),
+            },
+            ReadVarIntFieldError::Value { value, source } => ReadVarIntFieldError::Value {
+                value: *value,
+                source: *source,
+            },
+        };
+        Self { source }
+    }
+}
+
+/// Two failures are equal when they are the same failure: a source that ends
+/// at the same point of the Quarter Stream ID, or the same value over
+/// 2^60 − 1.
+impl PartialEq for ReadDatagramError {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.source, &other.source) {
+            (
+                ReadVarIntFieldError::VarInt { source },
+                ReadVarIntFieldError::VarInt { source: other },
+            ) => source.expected() == other.expected() && source.completed() == other.completed(),
+            (
+                ReadVarIntFieldError::Value { value, source },
+                ReadVarIntFieldError::Value {
+                    value: other_value,
+                    source: other,
+                },
+            ) => value == other_value && source == other,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ReadDatagramError {}
 
 /// Always [`H3_DATAGRAM_ERROR`].
 impl ErrorCodeOf<ErrorCode> for ReadDatagramError {

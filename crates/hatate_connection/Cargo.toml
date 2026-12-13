@@ -18,6 +18,7 @@ bytes.workspace = true
 frunk_core.workspace = true
 hatate_qpack.workspace = true
 hatate_wire.workspace = true
+hatate_wire_datagram.workspace = true
 hatate_wire_qpack.workspace = true
 iku_pseudo_headers.workspace = true
 iku_semantics.workspace = true

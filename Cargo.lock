@@ -46,6 +46,7 @@ dependencies = [
  "hatate_connection",
  "hatate_qpack",
  "hatate_wire",
+ "hatate_wire_datagram",
  "hatate_wire_qpack",
  "iku_pseudo_headers",
  "iku_semantics",
@@ -60,6 +61,23 @@ dependencies = [
  "nitori_sync",
  "sakuya_var_int",
  "snafu",
+]
+
+[[package]]
+name = "hatate_connection_datagram"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "frunk_core",
+ "hatate_connection",
+ "hatate_connection_extended_connect",
+ "hatate_wire",
+ "hatate_wire_datagram",
+ "hatate_wire_extended_connect",
+ "iku_semantics",
+ "nitori_call",
+ "nitori_driver",
+ "sakuya_var_int",
 ]
 
 [[package]]

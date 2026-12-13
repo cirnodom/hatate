@@ -84,6 +84,12 @@ impl<C: hatate_connection::ConnectionChoices> hatate_connection::protocol::Part<
     type Output = Self;
 }
 
+/// Extended CONNECT keeps nothing of the request streams.
+impl<T: hatate_connection::ConnectionComposition>
+    hatate_connection::protocol::TrackRequestStreams<T> for Part
+{
+}
+
 /// A server fills the slot of SETTINGS_ENABLE_CONNECT_PROTOCOL from
 /// [`Settings`]; a client leaves it empty, for a client's setting has no
 /// effect ([RFC 8441 §3]).

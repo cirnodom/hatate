@@ -1,0 +1,23 @@
+[package]
+name = "hatate_connection_datagram"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "HTTP Datagrams (RFC 9297) on the request streams of an HTTP/3 connection"
+
+[dependencies]
+hatate_connection.workspace = true
+hatate_wire.workspace = true
+hatate_wire_datagram.workspace = true
+bytes.workspace = true
+frunk_core.workspace = true
+nitori_call.workspace = true
+nitori_driver.workspace = true
+
+[dev-dependencies]
+hatate_connection = { workspace = true, features = ["test-support"] }
+hatate_connection_extended_connect.workspace = true
+sakuya_var_int.workspace = true
+iku_semantics.workspace = true
+hatate_wire_extended_connect.workspace = true

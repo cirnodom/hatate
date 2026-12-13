@@ -12,9 +12,10 @@ use nitori_io::{
 };
 
 use crate::{
-    SharedConnection,
+    ConnectionDriver, SharedConnection,
     error::{ConnectionEnd, ConnectionEndedError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
+    protocol::StreamSide,
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendError, SendStream, StreamId},
 };
@@ -42,8 +43,19 @@ pub(crate) enum SendFailure<W> {
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 pub(crate) struct SendEnd<Y: QuicLayer> {
     stream: Option<Y::SendStream>,
+    state: SendEndState,
+}
+
+/// Where the writes of a [`SendEnd`] are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendEndState {
+    /// No write is under way.
+    Ready,
     /// A write was begun and has not completed.
-    busy: bool,
+    Busy,
+    /// The stream was reset for a protocol part ([`SendEnd::abort`]): it is
+    /// written no more, and not reset again.
+    Aborted,
 }
 
 /// How the connection ended, if it did, as the error of an operation that
@@ -84,15 +96,19 @@ impl<Y: QuicLayer> SendEnd<Y> {
     pub(crate) const fn new(stream: Y::SendStream) -> Self {
         Self {
             stream: Some(stream),
-            busy: false,
+            state: SendEndState::Ready,
         }
     }
 
     /// Begins a write: the end is busy until [`complete`](Self::complete) says
     /// the write left no frame half written. A write that is dropped, or that fails inside a frame,
     /// leaves it busy, which abandons the end.
+    ///
+    /// The writer asks whether the end was [`aborted`](Self::aborted) before
+    /// it begins: an aborted end fails as one that is abandoned, which writes
+    /// no more either.
     pub(crate) fn begin(&mut self) -> Result<&mut Y::SendStream, SendFailure<SendError<Y>>> {
-        if self.busy {
+        if self.state != SendEndState::Ready {
             return Err(SendFailure::Abandoned);
         }
         let stream = self
@@ -101,20 +117,42 @@ impl<Y: QuicLayer> SendEnd<Y> {
             // invariant: the stream is taken by the methods that consume the
             // end, and this is another one.
             .expect("an end that is not consumed has its stream");
-        self.busy = true;
+        self.state = SendEndState::Busy;
         Ok(stream)
     }
 
     /// Whether a write was dropped before it completed, or failed inside a
     /// frame: the end writes no more.
-    pub(crate) const fn abandoned(&self) -> bool {
-        self.busy
+    pub(crate) fn abandoned(&self) -> bool {
+        self.state == SendEndState::Busy
+    }
+
+    /// Whether the stream was reset for a protocol part
+    /// ([`abort`](Self::abort)): the end writes no more.
+    pub(crate) fn aborted(&self) -> bool {
+        self.state == SendEndState::Aborted
     }
 
     /// The write begun with [`begin`](Self::begin) is over, and no frame is
     /// half written.
-    pub(crate) const fn complete(&mut self) {
-        self.busy = false;
+    pub(crate) fn complete(&mut self) {
+        if self.state == SendEndState::Busy {
+            self.state = SendEndState::Ready;
+        }
+    }
+
+    /// Resets the stream with `code` for a protocol part that aborts it,
+    /// while the writer that holds the end is not consumed: the end writes
+    /// no more, and the stream is not reset again. A write that was under
+    /// way is abandoned with it.
+    pub(crate) fn abort(&mut self, code: ErrorCode) {
+        if self.state == SendEndState::Aborted {
+            return;
+        }
+        self.state = SendEndState::Aborted;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.reset(code);
+        }
     }
 
     /// Gives the stream up as it is, which is no longer the end's to reset
@@ -125,7 +163,7 @@ impl<Y: QuicLayer> SendEnd<Y> {
 
     /// Ends what is written: the message is complete.
     pub(crate) fn finish(mut self) -> Result<(), SendFailure<SendError<Y>>> {
-        if self.busy {
+        if self.state != SendEndState::Ready {
             return Err(SendFailure::Abandoned);
         }
         let stream = self
@@ -144,9 +182,12 @@ impl<Y: QuicLayer> SendEnd<Y> {
         }
     }
 
-    /// Abandons the stream with `code`.
+    /// Abandons the stream with `code`, unless it was reset already
+    /// ([`abort`](Self::abort)).
     pub(crate) fn reset(mut self, code: ErrorCode) {
-        if let Some(mut stream) = self.stream.take() {
+        if let Some(mut stream) = self.stream.take()
+            && self.state != SendEndState::Aborted
+        {
             stream.reset(code);
         }
     }
@@ -154,8 +195,40 @@ impl<Y: QuicLayer> SendEnd<Y> {
 
 impl<Y: QuicLayer> Drop for SendEnd<Y> {
     fn drop(&mut self) {
-        if let Some(stream) = self.stream.as_mut() {
+        if let Some(stream) = self.stream.as_mut()
+            && self.state != SendEndState::Aborted
+        {
             stream.reset(ErrorCode::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
+/// Tells the protocol parts that track request streams that the sending
+/// side of a stream closed, when it is dropped
+/// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed)):
+/// the writer of the stream holds one, and drops it with itself, or when a
+/// method that consumes the writer is done with it, whatever the method did
+/// to the stream. It holds the connection only when a part tracks.
+pub(crate) struct CloseSendSideOnDrop<S: SharedConnection> {
+    shared: Option<S>,
+    stream: StreamId,
+}
+
+impl<S: SharedConnection> CloseSendSideOnDrop<S> {
+    /// For the sending side of the request stream `stream`, which is open.
+    pub(crate) fn new(shared: &S, stream: StreamId) -> Self {
+        Self {
+            shared: ConnectionDriver::<S::Composition>::TRACKS.then(|| shared.clone()),
+            stream,
+        }
+    }
+}
+
+impl<S: SharedConnection> Drop for CloseSendSideOnDrop<S> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            let stream = self.stream;
+            shared.with(|driver| driver.request_side_closed(stream, StreamSide::Send));
         }
     }
 }
@@ -241,7 +314,13 @@ pub(crate) async fn decode_section<S: SharedConnection, T>(
 /// gives up reading; a reader that is dropped without that tells it when it
 /// drops this. It also removes the stream from the blocked ones.
 ///
+/// With that, and when the stream ended ([`ended`]), it tells the protocol
+/// parts that track request streams that the receiving side of the stream
+/// closed
+/// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed)).
+///
 /// [`cancel_now`]: Self::cancel_now
+/// [`ended`]: Self::ended
 ///
 /// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
@@ -262,20 +341,37 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         }
     }
 
-    /// The stream was read to its end, or the connection fails: dropping this
-    /// tells nothing.
+    /// The connection fails: dropping this tells nothing.
     pub(crate) const fn disarm(&mut self) {
         self.armed = false;
     }
 
+    /// The stream was read to its end: the encoder is told nothing, and the
+    /// protocol parts are told that the receiving side closed. Dropping this
+    /// tells nothing more.
+    pub(crate) fn ended(&mut self) {
+        if self.armed {
+            self.armed = false;
+            if ConnectionDriver::<S::Composition>::TRACKS {
+                let stream = self.stream;
+                self.shared
+                    .with(|driver| driver.request_side_closed(stream, StreamSide::Receive));
+            }
+        }
+    }
+
     /// The reading of the stream is given up now, though the reader is not
     /// dropped yet: tells the encoder, and removes the stream from the
-    /// blocked ones. Dropping this tells nothing more.
+    /// blocked ones, and tells the protocol parts that the receiving side
+    /// closed. Dropping this tells nothing more.
     pub(crate) fn cancel_now(&mut self) {
         if self.armed {
             self.armed = false;
             let stream = self.stream;
-            self.shared.with(|driver| driver.cancel_stream(stream));
+            self.shared.with(|driver| {
+                driver.cancel_stream(stream);
+                driver.request_side_closed(stream, StreamSide::Receive);
+            });
         }
     }
 }
