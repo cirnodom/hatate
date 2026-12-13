@@ -81,7 +81,7 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
         } = stream;
         assert_send(&reader);
         assert_send(&writer);
-        assert_send(&reader.next_frame());
+        assert_send(&reader.next_frame::<RequestStreamFrame<_>>());
         let headers: Headers = request_headers(Method::GET, "/", &[]);
         assert_send(&writer.write_headers(&headers));
         assert_send(&writer.write_data(Bytes::from_static(b"payload")));
@@ -122,7 +122,7 @@ fn block_on<T>(driver: &mut SharedConnectionDriver<Shared>, task: impl Future<Ou
 async fn read_to_end(reader: &mut Reader) -> (Vec<Headers>, Vec<u8>) {
     let mut heads = Vec::new();
     let mut content = Vec::new();
-    while let Some(frame) = reader.next_frame().await.unwrap() {
+    while let Some(frame) = reader.next_frame::<RequestStreamFrame<_>>().await.unwrap() {
         match frame {
             RequestStreamFrame::Headers(headers) => heads.push(headers),
             RequestStreamFrame::Data(Data(mut payload)) => {
@@ -245,7 +245,7 @@ fn connection_with_config_and_custom_send_policy_is_send() {
         } = stream;
         assert_send(&reader);
         assert_send(&writer);
-        assert_send(&reader.next_frame());
+        assert_send(&reader.next_frame::<RequestStreamFrame<_>>());
         let headers: Headers = request_headers(Method::GET, "/", &[]);
         assert_send(&writer.write_headers(&headers));
         assert_send(&writer.write_data(Bytes::from_static(b"payload")));

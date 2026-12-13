@@ -614,7 +614,7 @@ pub fn spy_pair() -> (
 pub async fn read_spy_head<P: DynamicTablePolicy + 'static>(
     reader: &mut RequestStreamReader<SpyShared<P>>,
 ) -> Headers {
-    match reader.next_frame().await.unwrap() {
+    match reader.next_frame::<RequestStreamFrame<_>>().await.unwrap() {
         Some(RequestStreamFrame::Headers(h)) => h,
         other => panic!("expected HEADERS, got {other:?}"),
     }
@@ -623,7 +623,13 @@ pub async fn read_spy_head<P: DynamicTablePolicy + 'static>(
 pub async fn read_spy_end<P: DynamicTablePolicy + 'static>(
     reader: &mut RequestStreamReader<SpyShared<P>>,
 ) {
-    assert!(reader.next_frame().await.unwrap().is_none());
+    assert!(
+        reader
+            .next_frame::<RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 pub fn make_req(

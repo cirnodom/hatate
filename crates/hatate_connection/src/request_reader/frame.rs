@@ -4,11 +4,98 @@ use core::pin::Pin;
 use hatate_wire::frame::payload::{FramePayload, PayloadLimit, PayloadSource};
 use nitori_call::{Receiver, ReceiverFamily};
 
+use iku_semantics::field::{FieldLine, FieldSection};
+
 use crate::{
-    Headers, LayerOf, SharedConnection,
+    Headers, LayerOf, PseudoHeaders, SharedConnection,
     codeless::{Codeless, StoppedOnDrop},
     quic::QuicLayer,
 };
+
+/// Builds one received head or trailer section from its typed pseudo-headers
+/// and its ordinary field lines. A builder can choose a different storage
+/// layout from the one exposed by its output.
+pub trait BuildHeaders: Sized {
+    /// The completed head or trailers.
+    type Output;
+    /// A local failure to represent a valid HTTP message.
+    type Error;
+
+    /// Starts a new section, including one with no ordinary fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns the local error if the builder cannot accept this form.
+    fn begin(pseudo: PseudoHeaders) -> Result<Self, Self::Error>;
+
+    /// Takes one ordinary field line in section order, with its policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the local error if the builder cannot store the line.
+    fn push(&mut self, field: FieldLine) -> Result<(), Self::Error>;
+
+    /// Completes the head after the last ordinary field line.
+    ///
+    /// # Errors
+    ///
+    /// Returns the local error if the builder cannot produce the head.
+    fn finish(self) -> Result<Self::Output, Self::Error>;
+}
+
+impl BuildHeaders for Headers {
+    type Output = Self;
+    type Error = !;
+
+    fn begin(pseudo: PseudoHeaders) -> Result<Self, !> {
+        Ok(Self {
+            pseudo,
+            fields: FieldSection::new(),
+        })
+    }
+
+    fn push(&mut self, field: FieldLine) -> Result<(), !> {
+        self.fields.append(field);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self, !> {
+        Ok(self)
+    }
+}
+
+/// What a request stream reader can deliver for a HEADERS or DATA frame.
+///
+/// `P` is the payload borrowing the stream for this read. A local failure
+/// building a head belongs to the consumed HEADERS frame. Transport and
+/// protocol failures are returned by the reader itself.
+pub trait ReceiveFrame<P>: Sized {
+    /// Collects the fields of a HEADERS frame.
+    type Builder: BuildHeaders;
+
+    /// Delivers the result of building the message head or trailers.
+    fn headers(
+        result: Result<
+            <Self::Builder as BuildHeaders>::Output,
+            <Self::Builder as BuildHeaders>::Error,
+        >,
+    ) -> Self;
+
+    /// Delivers the payload without first reading its contents.
+    fn data(payload: Data<P>) -> Self;
+}
+
+impl<P> ReceiveFrame<P> for RequestStreamFrame<P> {
+    type Builder = Headers;
+
+    fn headers(Ok(headers): Result<Headers, !>) -> Self {
+        Self::Headers(headers)
+    }
+
+    fn data(payload: Data<P>) -> Self {
+        Self::Data(payload)
+    }
+}
 
 /// A frame of a request stream that carries a message: HEADERS or DATA
 /// ([RFC 9114 §4.1]).

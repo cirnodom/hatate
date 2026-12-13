@@ -50,8 +50,8 @@ pub use headers::{
 };
 pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
 pub use request_reader::{
-    Data, DataPayload, ReadRequestStreamError, ReceivedRequestFrame, ReleasedReceiveStream,
-    RequestStreamFrame, RequestStreamReader,
+    BuildHeaders, Data, DataPayload, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
+    ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,
 };
 pub use request_writer::{
     ConnectionSpecificFieldName, DataPayloadSink, FinishRequestStreamError, RequestStreamWriter,

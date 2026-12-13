@@ -118,7 +118,8 @@ fn the_raw_stream_is_given_at_the_frame_the_reader_is_at() {
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
-        let Some(RequestStreamFrame::Data(Data(mut payload))) = reader.next_frame().await.unwrap()
+        let Some(RequestStreamFrame::Data(Data(mut payload))) =
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
         else {
             panic!("a DATA frame");
         };

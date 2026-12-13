@@ -221,7 +221,7 @@ fn a_response_reader_dropped_before_the_end_stops_the_server_with_h3_request_can
         vec![Box::pin(async {
             read_head(&mut reader).await;
             let Some(RequestStreamFrame::Data(Data(mut payload))) =
-                reader.next_frame().await.unwrap()
+                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
             else {
                 panic!("a DATA frame");
             };

@@ -45,7 +45,9 @@ use iku_semantics::method::Method;
 use nitori_codec::staged::MapIo;
 
 pub use error::ReadRequestStreamError;
-pub use frame::{Data, DataPayload, ReceivedRequestFrame, RequestStreamFrame};
+pub use frame::{
+    BuildHeaders, Data, DataPayload, ReceiveFrame, ReceivedRequestFrame, RequestStreamFrame,
+};
 pub use released::ReleasedReceiveStream;
 
 use crate::{
@@ -111,8 +113,8 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 ///
 /// It is the reading end of a server's request and of a client's response.
 /// [`next_frame`](Self::next_frame) gives the frames of the message in
-/// order, as [`RequestStreamFrame`]s: the HEADERS frames, whose field
-/// sections are decoded into [`Headers`], and the DATA frames, whose payloads
+/// order using the selected [`ReceiveFrame`] implementation. For example,
+/// [`RequestStreamFrame`] holds decoded [`Headers`] or DATA frames whose payloads
 /// are read from the reader. A server reads the head of the request, the
 /// DATA frames, and the trailers; a client reads the informational
 /// responses, the final response, the DATA frames and the trailers. The
@@ -308,7 +310,10 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// ([`ReadRequestStreamError::Incomplete`]), and the reader reads no
     /// more; the sending end of the stream is not touched.
     ///
-    /// A HEADERS frame is given decoded; a DATA frame is given with its
+    /// Choose a [`ReceiveFrame`] implementation at the call site, for example
+    /// `reader.next_frame::<RequestStreamFrame<_>>().await`. A builder error
+    /// is delivered with the HEADERS frame. The reader has consumed that
+    /// frame and can read the next one. A DATA frame is given with its
     /// payload, which borrows the reader and is read from it. What is left of
     /// a payload that was not read to its end is skipped by the next call.
     ///
@@ -318,14 +323,22 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// or the reader was abandoned or failed before.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-    pub async fn next_frame(
-        &mut self,
-    ) -> Result<
-        Option<ReceivedRequestFrame<'_, S>>,
-        ReadRequestStreamError<ReceiveError<LayerOf<S::Choices>>>,
-    > {
+    pub async fn next_frame<'a, F>(
+        &'a mut self,
+    ) -> Result<Option<F>, ReadRequestStreamError<ReceiveError<LayerOf<S::Choices>>>>
+    where
+        F: ReceiveFrame<DataPayload<'a, S>>,
+    {
         match self.step().await? {
-            Step::Headers(headers) => Ok(Some(RequestStreamFrame::Headers(headers))),
+            Step::Headers(headers) => {
+                let result = F::Builder::begin(headers.pseudo).and_then(|mut builder| {
+                    for line in headers.fields {
+                        builder.push(line)?;
+                    }
+                    builder.finish()
+                });
+                Ok(Some(F::headers(result)))
+            }
             Step::Data { length } => {
                 let frames = self
                     .input
@@ -334,9 +347,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                     // reader that has its frames does.
                     .expect("a reader that read a DATA frame has its frames");
                 let payload = frames.frame().into_payload();
-                Ok(Some(RequestStreamFrame::Data(Data(DataPayload::new(
-                    payload, length,
-                )))))
+                Ok(Some(F::data(Data(DataPayload::new(payload, length)))))
             }
             Step::End => Ok(None),
         }

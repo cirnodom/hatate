@@ -126,10 +126,18 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
         Box::pin(async {
             let stream = server.accept_request().await.unwrap();
             let (mut reader, mut writer) = (stream.receive, stream.send);
-            let Some(RequestStreamFrame::Headers(head)) = reader.next_frame().await.unwrap() else {
+            let Some(RequestStreamFrame::Headers(head)) =
+                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            else {
                 panic!("the head of the request");
             };
-            assert!(reader.next_frame().await.unwrap().is_none());
+            assert!(
+                reader
+                    .next_frame::<RequestStreamFrame<_>>()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             served = Some((reader.id(), head));
             writer
                 .write_headers(&response(200, Some("0")))
@@ -145,10 +153,18 @@ fn a_request_a_client_opens_is_accepted_by_the_server_and_answered() {
                 .await
                 .unwrap();
             writer.finish().unwrap();
-            let Some(RequestStreamFrame::Headers(head)) = reader.next_frame().await.unwrap() else {
+            let Some(RequestStreamFrame::Headers(head)) =
+                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            else {
                 panic!("the head of the response");
             };
-            assert!(reader.next_frame().await.unwrap().is_none());
+            assert!(
+                reader
+                    .next_frame::<RequestStreamFrame<_>>()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             answered = Some((reader.id(), head));
         }),
     ]);
@@ -167,7 +183,7 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
         Box::pin(async {
             let stream = server.accept_request().await.unwrap();
             let (mut reader, mut writer) = (stream.receive, stream.send);
-            reader.next_frame().await.unwrap();
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap();
             // The response to a HEAD request announces a length and has no
             // content.
             writer
@@ -185,10 +201,16 @@ fn the_two_ends_of_a_stream_share_the_method_of_the_request() {
                 .unwrap();
             writer.finish().unwrap();
             assert!(matches!(
-                reader.next_frame().await.unwrap(),
+                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
                 Some(RequestStreamFrame::Headers(_))
             ));
-            assert!(reader.next_frame().await.unwrap().is_none());
+            assert!(
+                reader
+                    .next_frame::<RequestStreamFrame<_>>()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }),
     ]);
 }

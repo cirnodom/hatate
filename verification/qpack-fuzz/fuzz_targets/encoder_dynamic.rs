@@ -433,17 +433,18 @@ fuzz_target!(|data: &[u8]| {
                 if exp.s2c.is_empty() {
                     continue;
                 }
-                let drop_reader = match pin!(reader.next_frame()).poll(&mut cx) {
-                    Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
-                        let want = exp.s2c.pop_front().expect("checked non-empty");
-                        assert_eq!(got, want, "client decoded mismatched response headers");
-                        false
-                    }
-                    Poll::Ready(Ok(Some(_))) => {
-                        unreachable!("fuzzer sends no DATA or extension frames");
-                    }
-                    Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
-                };
+                let drop_reader =
+                    match pin!(reader.next_frame::<RequestStreamFrame<_>>()).poll(&mut cx) {
+                        Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
+                            let want = exp.s2c.pop_front().expect("checked non-empty");
+                            assert_eq!(got, want, "client decoded mismatched response headers");
+                            false
+                        }
+                        Poll::Ready(Ok(Some(_))) => {
+                            unreachable!("fuzzer sends no DATA or extension frames");
+                        }
+                        Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
+                    };
                 if drop_reader {
                     cs.reader = None;
                 }
@@ -470,17 +471,18 @@ fuzz_target!(|data: &[u8]| {
                 if exp.c2s.is_empty() {
                     continue;
                 }
-                let drop_reader = match pin!(reader.next_frame()).poll(&mut cx) {
-                    Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
-                        let want = exp.c2s.pop_front().expect("checked non-empty");
-                        assert_eq!(got, want, "server decoded mismatched request headers");
-                        false
-                    }
-                    Poll::Ready(Ok(Some(_))) => {
-                        unreachable!("fuzzer sends no DATA or extension frames");
-                    }
-                    Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
-                };
+                let drop_reader =
+                    match pin!(reader.next_frame::<RequestStreamFrame<_>>()).poll(&mut cx) {
+                        Poll::Ready(Ok(Some(RequestStreamFrame::Headers(got)))) => {
+                            let want = exp.c2s.pop_front().expect("checked non-empty");
+                            assert_eq!(got, want, "server decoded mismatched request headers");
+                            false
+                        }
+                        Poll::Ready(Ok(Some(_))) => {
+                            unreachable!("fuzzer sends no DATA or extension frames");
+                        }
+                        Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => true,
+                    };
                 if drop_reader {
                     ss.reader = None;
                 }

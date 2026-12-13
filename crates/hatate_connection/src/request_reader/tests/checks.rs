@@ -253,8 +253,16 @@ fn the_lengths_of_the_data_frames_are_counted_against_the_content_length() {
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
         // Not read: the payload is dropped.
-        let _ = reader.next_frame().await.unwrap().unwrap();
-        let _ = reader.next_frame().await.unwrap().unwrap();
+        let _ = reader
+            .next_frame::<crate::RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = reader
+            .next_frame::<crate::RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+            .unwrap();
     });
     assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
 }

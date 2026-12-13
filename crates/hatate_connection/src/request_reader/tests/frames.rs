@@ -104,7 +104,8 @@ fn what_is_left_of_a_payload_is_skipped_by_the_next_frame() {
     peer.end();
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
-        let Some(RequestStreamFrame::Data(Data(mut payload))) = reader.next_frame().await.unwrap()
+        let Some(RequestStreamFrame::Data(Data(mut payload))) =
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
         else {
             panic!("a DATA frame");
         };
@@ -140,7 +141,7 @@ fn a_stream_that_ends_inside_a_frame_fails_the_connection() {
         rig.run(read_frame(&mut reader)).unwrap();
         let error = rig.run(async {
             loop {
-                if let Err(error) = reader.next_frame().await {
+                if let Err(error) = reader.next_frame::<RequestStreamFrame<_>>().await {
                     break error;
                 }
             }
@@ -164,7 +165,8 @@ fn a_stream_that_ends_inside_a_frame_fails_the_connection() {
 /// inside it to the failure, which the payload reports to it.
 fn read_to_truncation(rig: &mut Rig, reader: &mut Reader) {
     rig.run(async {
-        let Some(RequestStreamFrame::Data(Data(mut payload))) = reader.next_frame().await.unwrap()
+        let Some(RequestStreamFrame::Data(Data(mut payload))) =
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
         else {
             panic!("a DATA frame");
         };
@@ -197,7 +199,7 @@ fn a_payload_the_application_read_to_its_truncation_fails_the_connection_at_the_
     // The frame was cut short, as the reader finds it when it skips the
     // payload: the application need not fail the connection.
     let error = rig
-        .run(reader.next_frame())
+        .run(reader.next_frame::<RequestStreamFrame<_>>())
         .expect_err("the connection failed");
     assert!(
         matches!(error, ReadRequestStreamError::Truncated),
@@ -311,7 +313,8 @@ fn a_stream_the_peer_reset_inside_a_payload_gives_the_code_of_the_peer_through_t
     );
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
-        let Some(RequestStreamFrame::Data(Data(mut payload))) = reader.next_frame().await.unwrap()
+        let Some(RequestStreamFrame::Data(Data(mut payload))) =
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
         else {
             panic!("a DATA frame");
         };

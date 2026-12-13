@@ -257,7 +257,7 @@ pub(crate) enum Seen {
 
 /// Reads the next frame, a DATA frame to its end.
 pub(crate) async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadError> {
-    match reader.next_frame().await? {
+    match reader.next_frame::<RequestStreamFrame<_>>().await? {
         Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(Data(mut payload))) => {
             let mut data = Vec::new();
@@ -367,6 +367,7 @@ pub(crate) fn authority_and_path() -> Vec<u8> {
 pub(crate) const DYNAMIC_GET: [u8; 6] = [0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80];
 
 mod checks;
+mod custom;
 mod frames;
 mod sections;
 mod table;
