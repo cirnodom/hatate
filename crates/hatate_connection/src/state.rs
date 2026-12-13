@@ -36,6 +36,22 @@ impl<Y> Quic<Y> {
     pub(crate) const fn new(layer: Y, role: Role) -> Self {
         Self { layer, role }
     }
+
+    /// The layer of QUIC the connection runs on. For the driver parts of
+    /// extensions; not stable.
+    ///
+    /// A layer is cloned to be used after the borrow of the component ends.
+    #[doc(hidden)]
+    pub const fn layer(&self) -> &Y {
+        &self.layer
+    }
+
+    /// The role of this endpoint. For the driver parts of extensions; not
+    /// stable.
+    #[doc(hidden)]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
 }
 
 /// Why the connection is closed: the failure that ended it, or the
@@ -61,8 +77,10 @@ pub struct Closing {
 
 impl Closing {
     /// Records the failure that ends the connection, unless an earlier
-    /// reason does, and wakes the call that closes the layer.
-    pub(crate) fn fail(&mut self, error: ConnectionError) {
+    /// reason does, and wakes the call that closes the layer. For the driver
+    /// parts of extensions; not stable.
+    #[doc(hidden)]
+    pub fn fail(&mut self, error: ConnectionError) {
         self.record(CloseReason::Failure(error));
     }
 
@@ -110,6 +128,13 @@ impl<T: crate::ConnectionComposition> Numbered for PeerSide<T> {
 }
 
 impl<T: crate::ConnectionComposition> PeerSide<T> {
+    /// The settings in the peer's SETTINGS frame, or `None` until the frame
+    /// has arrived. For the driver parts of extensions; not stable.
+    #[doc(hidden)]
+    pub const fn settings(&self) -> Option<&Settings<SettingList<T>>> {
+        self.settings.as_ref()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             control: false,

@@ -33,7 +33,7 @@ use crate::{
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartListSettings, PartLocals, PartStarts, Selected, Selection, SettingList,
+        PartDriverArgs, PartListStart, PartLocals, PartStarts, Selected, Selection, SettingList,
         part_starts,
     },
     qpack_table::{
@@ -312,23 +312,23 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             layer,
             role,
             config,
-            <T::Protocol as PartListSettings>::default_locals(),
+            <T::Protocol as PartListStart>::default_locals(),
         )
     }
 
     /// Start a connection with the parameters of its protocol parts.
     ///
-    /// `local` holds the [`PartSettings::Local`] of every part, in the order
+    /// `local` holds the [`PartStart::Local`] of every part, in the order
     /// of the composition's parts, and `HTTP/3` itself takes `()`. Each part
     /// fills its settings from its parameters and the `role` of this
     /// endpoint; the SETTINGS frame holds the settings of HTTP/3 followed by
     /// those of the parts, in the order of the parts. A part that fills no
     /// slot, such as extended CONNECT on a client, adds no setting. A part
     /// that brings a driver part builds it from its share of its parameters
-    /// ([`PartSettings::DriverArgs`]).
+    /// ([`PartStart::DriverArgs`]).
     ///
-    /// [`PartSettings::Local`]: crate::protocol::PartSettings::Local
-    /// [`PartSettings::DriverArgs`]: crate::protocol::PartSettings::DriverArgs
+    /// [`PartStart::Local`]: crate::protocol::PartStart::Local
+    /// [`PartStart::DriverArgs`]: crate::protocol::PartStart::DriverArgs
     pub fn with_settings(
         layer: LayerOf<T::Choices>,
         role: Role,
@@ -351,6 +351,14 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             end: None,
             opening: Vec::new(),
         }
+    }
+
+    /// The settings the protocol parts put in this endpoint's SETTINGS, as
+    /// the parts filled them when the connection started. For the driver
+    /// parts of extensions and their handles; not stable.
+    #[doc(hidden)]
+    pub const fn local_settings(&self) -> &hatate_wire::settings::set::Settings<SettingList<T>> {
+        &self.local_settings
     }
 
     /// The role of this endpoint.
@@ -424,8 +432,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     pub(crate) fn connect_advertised(&mut self) -> bool {
-        self.enter(|core| core.local.settings_sent())
-            && Selected::<T>::advertises_extended_connect(&self.local_settings)
+        // The table is read first: a client, and a server that does not
+        // advertise, do not enter the driver.
+        Selected::<T>::advertises_extended_connect(&self.local_settings)
+            && self.enter(|core| core.local.settings_sent())
     }
 
     pub(crate) fn with_settings_received<R>(
@@ -455,6 +465,13 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub(crate) fn peer_settings_received(&mut self) -> bool {
         self.peer(|peer| peer.settings.is_some())
     }
+
+    // The next three settings are found by their identifiers, because the
+    // list of the settings depends on the host's parts. The composition
+    // always starts with `Http` (`composition!` and the blanket
+    // implementation both ensure it), so the list holds `hatate_wire::Part`,
+    // which claims these types: a setting is `None` only when the peer did
+    // not send it.
 
     /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
     /// arrived and had one.

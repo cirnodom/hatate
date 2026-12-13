@@ -46,7 +46,7 @@
 /// The driver of the connection is composed of the driver parts of HTTP/3
 /// and those the listed parts bring, in the order of the parts. A protocol
 /// part brings one or none, and builds it from its share of its parameters
-/// ([`PartSettings::DriverArgs`](crate::protocol::PartSettings::DriverArgs)),
+/// ([`PartStart::DriverArgs`](crate::protocol::PartStart::DriverArgs)),
 /// which [`with_settings`](crate::ConnectionDriver::with_settings) divides
 /// ([`DivideLocal`](crate::protocol::DivideLocal)).
 ///
@@ -54,7 +54,7 @@
 ///
 /// Besides the type of the part, which implements
 /// [`protocol::Part`](crate::protocol::Part),
-/// [`PartSettings`](crate::protocol::PartSettings) and
+/// [`PartStart`](crate::protocol::PartStart) and
 /// [`Selection`](crate::protocol::Selection), a hidden macro of the same name
 /// at the same path (`pub use __my_part_entry as Part;`): it is called with
 /// `[next] [state]` and calls `next! { state [ext { decls } [driver]] }`,
@@ -66,9 +66,20 @@
 /// and export their needs (`#[export_needs(export)]`); the composition finds
 /// the declarations of all of them by name, so `decls` brings them in scope
 /// (`#[reexport_declarations]`), as `hatate_connection::driver_declarations`
-/// does those of HTTP/3. A handle reaches the components of its driver part
-/// by borrowing them from the connection node
-/// (`ConnectionDriver::lend`).
+/// does those of HTTP/3. A part of another package writes its `decls` as
+/// `use $crate::declarations::*;` of a module that holds only those
+/// re-exports, not of the root module of its package. A handle reaches the components of its driver part
+/// by borrowing them from the connection node: a handle does it with
+/// `ConnectionHandle::with_driver`, which gives it the driver, and
+/// `ConnectionDriver::lend` on that.
+///
+/// # Mistakes the compiler reports
+///
+/// A part listed without a hidden macro of the same name at the same path
+/// fails with "cannot find macro" at the path as the host wrote it. A part
+/// is written as the path of its type without generic arguments: the macro
+/// refuses anything else with "write each part as the path of its type".
+/// The host's type `Mine` is not generic either.
 #[macro_export]
 macro_rules! composition {
     (impl for $c:ty: $t:ty, [$($parts:tt)*]) => {

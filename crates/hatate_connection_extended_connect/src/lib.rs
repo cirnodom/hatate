@@ -71,7 +71,7 @@ pub use control::*;
 use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
     ConnectionHandle, Http, SharedConnection,
-    protocol::{PartSettings, Selection},
+    protocol::{PartStart, Selection},
 };
 use hatate_wire::{
     Role,
@@ -89,7 +89,7 @@ impl<C: hatate_connection::ConnectionChoices> hatate_connection::protocol::Part<
 /// effect ([RFC 8441 §3]).
 ///
 /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
-impl PartSettings for Part {
+impl PartStart for Part {
     type Wire = hatate_wire_extended_connect::Part;
     type Local = Settings;
     fn local_slots(

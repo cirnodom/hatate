@@ -287,10 +287,17 @@ impl<L: SettingList> Settings<L> {
     ///
     /// Use it where the list is not known, such as a generic connection
     /// whose parts the host chose; [`get`](Self::get) needs the position.
+    ///
+    /// A value that `T` does not accept is also `None`, and the caller
+    /// cannot tell it from an absent setting. That happens only when the
+    /// type of the list claiming the identifier is not `T` but another type
+    /// whose rule for the value is wider than `T`'s: the slot then holds a
+    /// value that type accepted. Call it with the type the list holds.
     pub fn find<T: KeyedSetting>(&self) -> Option<T> {
         // The type that claims the identifier checked the value when it was
         // read, and `T` is the type of that setting by the caller's choice,
-        // so the value is one `T` accepts.
+        // so the value is one `T` accepts, except in the case above, where
+        // `None` is the answer.
         L::value_of(&self.slots, T::IDENTIFIER).and_then(|value| T::from_value(value).ok())
     }
 

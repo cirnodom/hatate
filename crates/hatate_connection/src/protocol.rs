@@ -3,7 +3,7 @@
 //! The driver and all its handles use the same composition. A list folds
 //! from left to right, starting with [`Http`]. A part implements [`Part`]
 //! only for preceding selections it supports. The fold decides the request
-//! forms; each part also implements [`PartSettings`], which gives the settings
+//! forms; each part also implements [`PartStart`], which gives the settings
 //! it puts in SETTINGS and takes the parameters the host gives it.
 
 use crate::{ConnectionChoices, Http};
@@ -33,7 +33,7 @@ pub trait ConnectionComposition: Sized + 'static {
     type Choices: ConnectionChoices;
     /// The ordered protocol contributions.
     type Protocol: Fold<Self::Choices, (), Output: Selection>
-        + PartListSettings<
+        + PartListStart<
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
                        + 'static,
         > + 'static;
@@ -107,7 +107,7 @@ pub type Selected<C> = <<C as ConnectionComposition>::Protocol as Fold<
 /// and the arguments of the driver part ([`DriverArgs`](Self::DriverArgs)),
 /// as its [`DivideLocal`] says. By default, for a part without a driver part,
 /// all of it is for the settings and the driver arguments are `()`.
-pub trait PartSettings {
+pub trait PartStart {
     /// The part of `hatate_wire` that claims the setting types of this part,
     /// such as `hatate_wire_extended_connect::Part`.
     type Wire: SettingsPart;
@@ -129,7 +129,7 @@ pub trait PartSettings {
 
 /// How the parameters the host gives a protocol part divide into what its
 /// settings are filled from (`S`) and the arguments of its driver part (`D`):
-/// see [`PartSettings`]. Every type divides into all of itself for the
+/// see [`PartStart`]. Every type divides into all of itself for the
 /// settings and `()` for the driver part.
 pub trait DivideLocal<S, D> {
     /// The two shares of `self`.
@@ -149,16 +149,16 @@ impl<A> DivideLocal<A, ()> for A {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DividedLocal<S, D> {
     /// What the slots of its settings are filled from
-    /// ([`PartSettings::SettingsLocal`]).
+    /// ([`PartStart::SettingsLocal`]).
     pub settings: S,
-    /// The arguments of its driver part ([`PartSettings::DriverArgs`]).
+    /// The arguments of its driver part ([`PartStart::DriverArgs`]).
     pub driver_args: D,
 }
 
 /// HTTP/3 itself: `hatate_wire::Part` claims the settings of RFC 9114 and
 /// RFC 9204. The connection fills its slots from its configuration when it
 /// opens the control stream, so this part fills none.
-impl PartSettings for Http {
+impl PartStart for Http {
     type Wire = hatate_wire::Part;
     type Local = ();
     fn local_slots(
@@ -169,20 +169,20 @@ impl PartSettings for Http {
     }
 }
 
-/// The [`PartSettings`] of every part of a list, gathered. It is implemented
-/// for every list of parts that all implement [`PartSettings`].
-pub trait PartListSettings: List {
-    /// The [`PartSettings::Local`] of every part, in the order of the parts:
+/// The [`PartStart`] of every part of a list, gathered. It is implemented
+/// for every list of parts that all implement [`PartStart`].
+pub trait PartListStart: List {
+    /// The [`PartStart::Local`] of every part, in the order of the parts:
     /// the list the host gives to
     /// [`ConnectionDriver::with_settings`](crate::ConnectionDriver::with_settings).
     type Locals: List;
-    /// The [`PartSettings::Wire`] of every part, in the order of the parts.
+    /// The [`PartStart::Wire`] of every part, in the order of the parts.
     type Wires: HList;
-    /// The [`PartSettings::DriverArgs`] of every part, in the order of the
+    /// The [`PartStart::DriverArgs`] of every part, in the order of the
     /// parts.
     #[doc(hidden)]
     type DriverArgs: List;
-    /// The default [`PartSettings::Local`] of every part.
+    /// The default [`PartStart::Local`] of every part.
     fn default_locals() -> Self::Locals;
     /// Divides the parameters of every part, adds the filled slots of every
     /// part to `out`, in the order of the parts, and gives the arguments of
@@ -197,12 +197,12 @@ pub trait PartListSettings: List {
 
 /// The settings of one part as parameters, and the arguments of its driver
 /// part.
-fn push_parameters<P: PartSettings>(
+fn push_parameters<P: PartStart>(
     local: P::Local,
     role: Role,
     out: &mut Vec<SettingParameter>,
 ) -> P::DriverArgs {
-    type Of<P> = <<P as PartSettings>::Wire as SettingsPart>::Settings;
+    type Of<P> = <<P as PartStart>::Wire as SettingsPart>::Settings;
     let DividedLocal {
         settings,
         driver_args,
@@ -230,7 +230,7 @@ fn push_parameters<P: PartSettings>(
 
 macro_rules! part_list_settings {
     (empty $empty:path) => {
-        impl PartListSettings for $empty {
+        impl PartListStart for $empty {
             type Locals = $empty;
             type Wires = HNil;
             type DriverArgs = $empty;
@@ -244,8 +244,8 @@ macro_rules! part_list_settings {
     };
     (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
      ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
-        impl<$head: PartSettings, $($ty: PartSettings,)* $r: FullList + PartListSettings>
-            PartListSettings for $krate::list::$shape<$head, $($ty,)* $r>
+        impl<$head: PartStart, $($ty: PartStart,)* $r: FullList + PartListStart>
+            PartListStart for $krate::list::$shape<$head, $($ty,)* $r>
         where
             HList![$head::Wire $(, $ty::Wire)*]: Add<$r::Wires, Output: HList>,
             $r::Locals: FullList,
@@ -282,7 +282,7 @@ for_list_shapes!(part_list_settings);
 /// The parameters of the parts of the composition `T`, in the order of the
 /// parts: the type of the list the host gives to
 /// [`ConnectionDriver::with_settings`](crate::ConnectionDriver::with_settings).
-pub type PartLocals<T> = <<T as ConnectionComposition>::Protocol as PartListSettings>::Locals;
+pub type PartLocals<T> = <<T as ConnectionComposition>::Protocol as PartListStart>::Locals;
 
 /// A setting of the composition `T` as the SETTINGS frame holds it.
 pub(crate) type FrameSetting<T> =
@@ -290,10 +290,9 @@ pub(crate) type FrameSetting<T> =
 
 /// The arguments of the driver parts the protocol parts of the composition
 /// `T` bring, one for every protocol part, in the order of the parts
-/// ([`PartSettings::DriverArgs`]).
+/// ([`PartStart::DriverArgs`]).
 #[doc(hidden)]
-pub type PartDriverArgs<T> =
-    <<T as ConnectionComposition>::Protocol as PartListSettings>::DriverArgs;
+pub type PartDriverArgs<T> = <<T as ConnectionComposition>::Protocol as PartListStart>::DriverArgs;
 
 /// The settings the protocol parts put in this endpoint's SETTINGS: as the
 /// frame holds them, and as slots to read them back.
@@ -323,9 +322,14 @@ pub(crate) fn part_starts<T: ConnectionComposition>(
         .map(|parameter| {
             table
                 .insert(parameter)
-                // invariant: a slot holds a setting of its type, whose value
-                // the type accepts, and the identifiers of the parts' types
-                // are distinct, which the list checks when it is used.
+                // invariant: `insert` fails only for an identifier that
+                // occurs twice or a value the claiming type rejects. The
+                // identifiers of the parts' types are distinct: the
+                // `CLAIMS_VALID` check in `Settings::new` above is
+                // evaluated when this function is instantiated. A slot's
+                // value was built by its type, and `KeyedSetting` requires
+                // that construction and reading apply the same rules, so
+                // the type accepts it.
                 .unwrap_or_else(|_| unreachable!("the slots hold valid settings of distinct types"))
         })
         .collect();
@@ -359,7 +363,7 @@ pub(crate) type WireParts = HList![hatate_wire::Part];
 /// The setting types of the composition `T`: those of every part, joined in
 /// the order of the parts, starting with HTTP/3's own.
 pub type SettingList<T> =
-    <<<T as ConnectionComposition>::Protocol as PartListSettings>::Wires as SettingsOf>::Settings;
+    <<<T as ConnectionComposition>::Protocol as PartListStart>::Wires as SettingsOf>::Settings;
 
 mod request;
 pub(crate) use request::retain;

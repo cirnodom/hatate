@@ -69,6 +69,10 @@ where
     }
     host.with(|mut view| {
         let list_pat![peer, _, tables, _, _] = view.needs();
+        // Found by its identifier, as the list depends on the host's parts;
+        // the composition starts with `Http`, whose `hatate_wire::Part`
+        // claims this type, so `None` is only a setting the peer did not
+        // send.
         let peer_max = settings
             .find::<QpackMaxTableCapacity>()
             .map_or(VarInt::ZERO, |setting| setting.value().get());
