@@ -8,17 +8,21 @@
 //! sink, not through this interface.
 //!
 //! The capabilities here are the ones the control and QPACK streams and the
-//! request streams need. Urgency, 0-RTT marks, the application protocol and
-//! datagrams come with the parts of the connection that use them.
+//! request streams need. Urgency, 0-RTT marks and the application protocol
+//! come with the parts of the connection that use them, and so do datagrams:
+//! a layer that sends and receives them implements [`DatagramLayer`] besides
+//! [`QuicLayer`], and only the parts that use datagrams ask for it.
 //!
 //! [RFC 9114 §3.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3.2
 //! [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
 use core::{fmt, future::Future};
 
+use bytes::{Buf, Bytes};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
 use nitori_call::Receiver;
 use nitori_io::{Combine, Read, ReadChunk, Skip, Write};
 use sakuya_var_int::VarInt;
+use snafu::Snafu;
 
 /// The identifier of a QUIC stream ([RFC 9000 §2.1]).
 ///
@@ -330,4 +334,125 @@ pub trait SendStream:
     ///
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     fn reset(&mut self, code: ErrorCode);
+}
+
+/// A QUIC layer that sends and receives DATAGRAM frames ([RFC 9221]).
+///
+/// Only the parts of a connection that use datagrams ask for it: a layer for
+/// a connection without them implements [`QuicLayer`] alone. A layer that
+/// implements it promises that this endpoint advertised a non-zero
+/// `max_datagram_frame_size` ([RFC 9221 §3]), so the peer may send
+/// datagrams.
+///
+/// Sending does not wait: DATAGRAM frames are not subject to flow control
+/// ([RFC 9221 §5.3]), and when the connection is congested the sender
+/// either delays or drops them ([RFC 9221 §5.4]), where waiting would only
+/// add delay. Receiving is a future that gives the next datagram. The layer
+/// gives no acknowledgement of a datagram and no notice of its loss
+/// ([RFC 9221 §5.2] makes both optional).
+///
+/// # Cancellation
+///
+/// A future of [`receive_datagram`](Self::receive_datagram) that is dropped
+/// before it gave a datagram loses nothing: the datagram is left for the
+/// next receive, in the order the datagrams arrived. Any number of futures
+/// may wait at once, each is given a datagram of its own, and a future that
+/// was woken and is dropped before it was polled does not leave another
+/// waiting future unwoken.
+///
+/// # Queues
+///
+/// The layer bounds the datagrams that wait to be received, and drops one
+/// that arrives when the bound is reached ([RFC 9221 §5.3]); the bound is
+/// its own. A datagram that was given to
+/// [`send_datagram`](Self::send_datagram) and taken may still be dropped
+/// before it is sent ([RFC 9221 §5.4]).
+///
+/// [RFC 9221]: https://www.rfc-editor.org/rfc/rfc9221.html
+/// [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
+/// [RFC 9221 §5.2]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.2
+/// [RFC 9221 §5.3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.3
+/// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
+pub trait DatagramLayer: QuicLayer {
+    /// A datagram the peer sent, whole: its payload, without the frame's
+    /// type and length.
+    type ReceivedDatagram: Buf;
+
+    /// The future of [`receive_datagram`](Self::receive_datagram).
+    type ReceiveDatagram<'a>: Future<Output = Result<Self::ReceivedDatagram, Self::Error>>
+    where
+        Self: 'a;
+
+    /// How large the payload of a datagram may be.
+    ///
+    /// The two values do not change while the layer lives.
+    fn datagram_frame_limits(&self) -> DatagramFrameLimits;
+
+    /// Hands a datagram over to be sent, without waiting.
+    ///
+    /// `Ok` says only that the layer took the datagram: it may still drop it
+    /// when the connection is congested ([RFC 9221 §5.4]).
+    ///
+    /// # Errors
+    ///
+    /// The layer did not take the datagram, see [`SendDatagramError`].
+    ///
+    /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
+    fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>>;
+
+    /// Receives the next datagram the peer sent, in the order they arrived.
+    ///
+    /// The future is cancel safe, see the [trait](DatagramLayer#cancellation).
+    ///
+    /// # Errors
+    ///
+    /// `Self::Error` once the layer has ended.
+    fn receive_datagram(&self) -> Self::ReceiveDatagram<'_>;
+}
+
+/// What the payload of a datagram may hold ([`DatagramLayer::datagram_frame_limits`]),
+/// in bytes: two values that stay as they are while the layer lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DatagramFrameLimits {
+    /// What fits every path in use: a datagram up to this size is not too
+    /// large for the path whichever one carries it. Never above
+    /// [`peer`](Self::peer). A layer that knows only the size of the current
+    /// path gives that size.
+    pub guaranteed: usize,
+    /// What the peer's `max_datagram_frame_size` allows ([RFC 9221 §3]): a
+    /// larger datagram is not taken. 0 when the peer does not take
+    /// datagrams.
+    ///
+    /// [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
+    pub peer: usize,
+}
+
+/// Why a [`DatagramLayer`] did not take a datagram to send; `E` is the
+/// layer's [`Error`](QuicLayer::Error).
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+pub enum SendDatagramError<E> {
+    /// The peer did not advertise a `max_datagram_frame_size` other than 0,
+    /// so no datagram may be sent to it ([RFC 9221 §3]).
+    ///
+    /// [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
+    #[snafu(display("the peer does not take datagrams"))]
+    NotSupportedByPeer,
+    /// The payload is larger than the peer's `max_datagram_frame_size`
+    /// allows ([RFC 9221 §3]).
+    ///
+    /// [RFC 9221 §3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-3
+    #[snafu(display("a datagram larger than the {limit} bytes the peer takes"))]
+    TooLarge {
+        /// The largest payload the peer takes, in bytes.
+        limit: usize,
+    },
+    /// The layer's queue of datagrams to send is full, and it takes no more.
+    #[snafu(display("the queue of datagrams to send is full"))]
+    QueueFull,
+    /// The layer has ended.
+    #[snafu(display("the layer has ended"))]
+    LayerEnded {
+        /// Why the layer ended, as its other operations report it.
+        error: E,
+    },
 }

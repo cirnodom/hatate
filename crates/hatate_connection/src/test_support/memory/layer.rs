@@ -7,17 +7,26 @@ use core::{
 };
 use std::sync::Mutex;
 
+use bytes::Bytes;
 use hatate_wire::error_code::ErrorCode;
 use sakuya_var_int::VarInt;
 
 use super::pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe, lock};
-use crate::quic::{BidirectionalStream, LayerEnd, QuicLayer, StreamId};
+use crate::quic::{
+    BidirectionalStream, DatagramFrameLimits, DatagramLayer, LayerEnd, QuicLayer,
+    SendDatagramError, StreamId,
+};
 
 /// The ends of a pair, 0 the client and 1 the server.
 const ENDS: usize = 2;
 
+/// What an end may send in a datagram until a test says otherwise.
+const DATAGRAM_FRAME_LIMITS: DatagramFrameLimits = DatagramFrameLimits {
+    guaranteed: 1000,
+    peer: 1200,
+};
+
 /// What the two ends share.
-#[derive(Default)]
 struct World {
     /// The streams each end opened and the other has not accepted yet.
     opened: [VecDeque<MemoryReceiveStream>; ENDS],
@@ -49,6 +58,46 @@ struct World {
     bidirectional_limit: [Option<u64>; ENDS],
     /// The pipes of the streams opened, which fail when the layer closes.
     pipes: Vec<alloc::sync::Weak<Mutex<Pipe>>>,
+    /// What each end may send in a datagram: for `guaranteed` the size of
+    /// the paths, for `peer` what the peer takes.
+    datagram_limits: [DatagramFrameLimits; ENDS],
+    /// The datagrams that arrived at each end and it has not received yet.
+    received_datagrams: [VecDeque<Bytes>; ENDS],
+    /// How many datagrams each end keeps waiting, if there is a bound: one
+    /// that arrives over it is dropped.
+    datagram_queue_bound: [Option<usize>; ENDS],
+    /// How many datagrams were dropped at each end for that.
+    dropped_datagrams: [u64; ENDS],
+    /// Whether each end's queue of datagrams to send takes no more.
+    datagram_send_queue_full: [bool; ENDS],
+    /// The wakers of the futures receiving datagrams at each end.
+    receiving_datagrams: [Vec<Waker>; ENDS],
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            opened: Default::default(),
+            accepting: Default::default(),
+            opened_count: Default::default(),
+            closed: None,
+            rejected: Default::default(),
+            ending: Default::default(),
+            stopping: Default::default(),
+            opened_bidirectional: Default::default(),
+            accepting_bidirectional: Default::default(),
+            opening_bidirectional: Default::default(),
+            opened_bidirectional_count: Default::default(),
+            bidirectional_limit: Default::default(),
+            pipes: Vec::new(),
+            datagram_limits: [DATAGRAM_FRAME_LIMITS; ENDS],
+            received_datagrams: Default::default(),
+            datagram_queue_bound: Default::default(),
+            dropped_datagrams: Default::default(),
+            datagram_send_queue_full: Default::default(),
+            receiving_datagrams: Default::default(),
+        }
+    }
 }
 
 /// A bidirectional stream of the in-memory layer.
@@ -86,6 +135,7 @@ impl World {
             .chain(&mut self.ending)
             .chain(&mut self.accepting_bidirectional)
             .chain(&mut self.opening_bidirectional)
+            .chain(&mut self.receiving_datagrams)
         {
             wake(wakers);
         }
@@ -173,6 +223,36 @@ impl MemoryLayer {
         let mut world = lock(&self.world);
         world.bidirectional_limit[self.end] = Some(total);
         wake(&mut world.opening_bidirectional[self.end]);
+    }
+
+    /// Sets what this end may send in a datagram, as the peer's
+    /// `max_datagram_frame_size` and the paths decide: `guaranteed` is what
+    /// fits every path, `peer` what the peer takes, 0 when it takes no
+    /// datagrams. Without a call, 1000 and 1200. A layer's limits do not
+    /// change while it lives: a test sets them before it sends.
+    pub fn set_datagram_frame_limits(&self, limits: DatagramFrameLimits) {
+        lock(&self.world).datagram_limits[self.end] = limits;
+    }
+
+    /// Bounds the datagrams this end keeps waiting to be received to `count`:
+    /// a datagram that arrives over the bound is dropped, as a layer does
+    /// ([RFC 9221 §5.3]). Without a call, there is no bound.
+    ///
+    /// [RFC 9221 §5.3]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.3
+    pub fn limit_datagram_receive_queue(&self, count: usize) {
+        lock(&self.world).datagram_queue_bound[self.end] = Some(count);
+    }
+
+    /// Makes this end's queue of datagrams to send full, or not: while it is
+    /// full, sending a datagram fails with `QueueFull`.
+    pub fn set_datagram_send_queue_full(&self, full: bool) {
+        lock(&self.world).datagram_send_queue_full[self.end] = full;
+    }
+
+    /// How many datagrams this end dropped because its receive queue was at
+    /// its bound ([`limit_datagram_receive_queue`](Self::limit_datagram_receive_queue)).
+    pub fn dropped_datagrams(&self) -> u64 {
+        lock(&self.world).dropped_datagrams[self.end]
     }
 }
 
@@ -378,6 +458,61 @@ impl QuicLayer for MemoryLayer {
                 Poll::Pending
             },
             |world, end| &mut world.ending[end],
+        )
+    }
+}
+
+impl DatagramLayer for MemoryLayer {
+    type ReceivedDatagram = Bytes;
+
+    type ReceiveDatagram<'a> = MemoryLayerFuture<'a, Result<Bytes, MemoryLayerError>>;
+
+    fn datagram_frame_limits(&self) -> DatagramFrameLimits {
+        lock(&self.world).datagram_limits[self.end]
+    }
+
+    fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<MemoryLayerError>> {
+        let mut world = lock(&self.world);
+        let end = self.end;
+        if Self::over(&world, end) {
+            return Err(SendDatagramError::LayerEnded {
+                error: MemoryLayerError,
+            });
+        }
+        let limit = world.datagram_limits[end].peer;
+        if limit == 0 {
+            return Err(SendDatagramError::NotSupportedByPeer);
+        }
+        if payload.len() > limit {
+            return Err(SendDatagramError::TooLarge { limit });
+        }
+        if world.datagram_send_queue_full[end] {
+            return Err(SendDatagramError::QueueFull);
+        }
+        let peer = 1 - end;
+        if world.datagram_queue_bound[peer]
+            .is_some_and(|bound| world.received_datagrams[peer].len() >= bound)
+        {
+            world.dropped_datagrams[peer] += 1;
+        } else {
+            world.received_datagrams[peer].push_back(payload);
+            wake(&mut world.receiving_datagrams[peer]);
+        }
+        Ok(())
+    }
+
+    fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
+        self.future(
+            |world, end| {
+                if let Some(datagram) = world.received_datagrams[end].pop_front() {
+                    return Poll::Ready(Ok(datagram));
+                }
+                if Self::over(world, end) {
+                    return Poll::Ready(Err(MemoryLayerError));
+                }
+                Poll::Pending
+            },
+            |world, end| &mut world.receiving_datagrams[end],
         )
     }
 }

@@ -13,7 +13,10 @@ use nitori_io::{PollReadExt as _, PollWriteExt as _};
 use sakuya_var_int::VarInt;
 
 use super::{layer::*, pipe::*};
-use crate::quic::{QuicLayer, ReceiveStream, SendStream, StreamId};
+use crate::quic::{
+    DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream, SendDatagramError, SendStream,
+    StreamId,
+};
 
 /// A waker that counts how often it is woken.
 #[derive(Default)]
@@ -242,4 +245,170 @@ fn accepting_waits_for_a_stream_and_ends_with_the_layer() {
         poll(pin!(QuicLayer::open_bidirectional(&client)), &waker),
         Poll::Ready(Err(MemoryLayerError))
     ));
+}
+
+/// Receives a datagram that is there, without waiting.
+fn received(layer: &MemoryLayer) -> Option<Bytes> {
+    match poll(pin!(layer.receive_datagram()), Waker::noop()) {
+        Poll::Ready(Ok(datagram)) => Some(datagram),
+        Poll::Ready(Err(MemoryLayerError)) => panic!("the layer has not ended"),
+        Poll::Pending => None,
+    }
+}
+
+#[test]
+fn a_datagram_is_refused_for_each_of_the_four_reasons() {
+    let (client, server) = memory_layers();
+    assert_eq!(
+        client.datagram_frame_limits(),
+        DatagramFrameLimits {
+            guaranteed: 1000,
+            peer: 1200
+        }
+    );
+    client.set_datagram_frame_limits(DatagramFrameLimits {
+        guaranteed: 10,
+        peer: 20,
+    });
+    assert_eq!(
+        client.datagram_frame_limits(),
+        DatagramFrameLimits {
+            guaranteed: 10,
+            peer: 20
+        }
+    );
+    // The limits are the sending end's: the server's stay.
+    assert_eq!(server.datagram_frame_limits().peer, 1200);
+    client.send_datagram(Bytes::from_static(&[0; 20])).unwrap();
+    assert_eq!(
+        client.send_datagram(Bytes::from_static(&[0; 21])),
+        Err(SendDatagramError::TooLarge { limit: 20 })
+    );
+
+    client.set_datagram_send_queue_full(true);
+    assert_eq!(
+        client.send_datagram(Bytes::from_static(b"x")),
+        Err(SendDatagramError::QueueFull)
+    );
+    client.set_datagram_send_queue_full(false);
+    client.send_datagram(Bytes::from_static(b"x")).unwrap();
+
+    client.set_datagram_frame_limits(DatagramFrameLimits {
+        guaranteed: 0,
+        peer: 0,
+    });
+    assert_eq!(
+        client.send_datagram(Bytes::new()),
+        Err(SendDatagramError::NotSupportedByPeer)
+    );
+
+    QuicLayer::close(&server, ErrorCode::H3_NO_ERROR);
+    assert_eq!(
+        client.send_datagram(Bytes::from_static(b"x")),
+        Err(SendDatagramError::LayerEnded {
+            error: MemoryLayerError
+        })
+    );
+    assert_eq!(
+        server.send_datagram(Bytes::from_static(b"x")),
+        Err(SendDatagramError::LayerEnded {
+            error: MemoryLayerError
+        })
+    );
+}
+
+#[test]
+fn datagrams_are_received_whole_and_in_the_order_they_were_sent() {
+    let (client, server) = memory_layers();
+    assert_eq!(received(&server), None);
+    client.send_datagram(Bytes::from_static(b"one")).unwrap();
+    client.send_datagram(Bytes::new()).unwrap();
+    client.send_datagram(Bytes::from_static(b"three")).unwrap();
+    server.send_datagram(Bytes::from_static(b"back")).unwrap();
+    assert_eq!(received(&server).as_deref(), Some(&b"one"[..]));
+    assert_eq!(received(&server).as_deref(), Some(&b""[..]));
+    assert_eq!(received(&server).as_deref(), Some(&b"three"[..]));
+    assert_eq!(received(&server), None);
+    assert_eq!(received(&client).as_deref(), Some(&b"back"[..]));
+    assert_eq!(received(&client), None);
+}
+
+#[test]
+fn a_receive_future_that_is_dropped_loses_no_datagram() {
+    let (client, server) = memory_layers();
+    let (counter, waker) = counting();
+    let mut receive = Box::pin(server.receive_datagram());
+    assert!(poll(receive.as_mut(), &waker).is_pending());
+    client.send_datagram(Bytes::from_static(b"one")).unwrap();
+    client.send_datagram(Bytes::from_static(b"two")).unwrap();
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    // The future was woken, and is dropped before it was polled.
+    drop(receive);
+    assert_eq!(received(&server).as_deref(), Some(&b"one"[..]));
+    assert_eq!(received(&server).as_deref(), Some(&b"two"[..]));
+    assert_eq!(received(&server), None);
+}
+
+#[test]
+fn two_receive_futures_that_wait_together_are_given_a_datagram_each() {
+    let (client, server) = memory_layers();
+    let (first_counter, first_waker) = counting();
+    let (second_counter, second_waker) = counting();
+    let mut first = pin!(server.receive_datagram());
+    let mut second = pin!(server.receive_datagram());
+    assert!(poll(first.as_mut(), &first_waker).is_pending());
+    assert!(poll(second.as_mut(), &second_waker).is_pending());
+    client.send_datagram(Bytes::from_static(b"one")).unwrap();
+    assert_eq!(first_counter.0.load(Ordering::SeqCst), 1);
+    assert_eq!(second_counter.0.load(Ordering::SeqCst), 1);
+    let Poll::Ready(Ok(datagram)) = poll(second.as_mut(), &second_waker) else {
+        panic!("the datagram is there");
+    };
+    assert_eq!(datagram, &b"one"[..]);
+    // The other waits on, and is woken for the next.
+    assert!(poll(first.as_mut(), &first_waker).is_pending());
+    client.send_datagram(Bytes::from_static(b"two")).unwrap();
+    assert_eq!(first_counter.0.load(Ordering::SeqCst), 2);
+    let Poll::Ready(Ok(datagram)) = poll(first.as_mut(), &first_waker) else {
+        panic!("the datagram is there");
+    };
+    assert_eq!(datagram, &b"two"[..]);
+}
+
+#[test]
+fn receiving_ends_with_the_layer() {
+    let (client, server) = memory_layers();
+    let (counter, waker) = counting();
+    let mut receive = pin!(server.receive_datagram());
+    assert!(poll(receive.as_mut(), &waker).is_pending());
+    QuicLayer::close(&client, ErrorCode::H3_NO_ERROR);
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        poll(receive.as_mut(), &waker),
+        Poll::Ready(Err(MemoryLayerError))
+    ));
+    assert!(matches!(
+        poll(pin!(client.receive_datagram()), &waker),
+        Poll::Ready(Err(MemoryLayerError))
+    ));
+}
+
+#[test]
+fn a_datagram_over_the_receive_queue_bound_is_dropped_and_counted() {
+    let (client, server) = memory_layers();
+    server.limit_datagram_receive_queue(2);
+    for datagram in [&b"one"[..], b"two", b"three"] {
+        client
+            .send_datagram(Bytes::copy_from_slice(datagram))
+            .unwrap();
+    }
+    assert_eq!(server.dropped_datagrams(), 1);
+    assert_eq!(client.dropped_datagrams(), 0);
+    assert_eq!(received(&server).as_deref(), Some(&b"one"[..]));
+    // There is room again.
+    client.send_datagram(Bytes::from_static(b"four")).unwrap();
+    assert_eq!(received(&server).as_deref(), Some(&b"two"[..]));
+    assert_eq!(received(&server).as_deref(), Some(&b"four"[..]));
+    assert_eq!(received(&server), None);
+    assert_eq!(server.dropped_datagrams(), 1);
 }
