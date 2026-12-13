@@ -162,7 +162,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "iku_pseudo_headers"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=bb72ed9e1f8033b7dbe217af0e83d2664de95f3a#bb72ed9e1f8033b7dbe217af0e83d2664de95f3a"
+source = "git+https://github.com/opengensokyonet/iku?rev=d6003278a544e39e921c8e9e4551f9faeaced54d#d6003278a544e39e921c8e9e4551f9faeaced54d"
 dependencies = [
  "bytes",
  "iku_semantics",
@@ -178,7 +178,7 @@ dependencies = [
 [[package]]
 name = "iku_pseudo_headers_extended_connect"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=bb72ed9e1f8033b7dbe217af0e83d2664de95f3a#bb72ed9e1f8033b7dbe217af0e83d2664de95f3a"
+source = "git+https://github.com/opengensokyonet/iku?rev=d6003278a544e39e921c8e9e4551f9faeaced54d#d6003278a544e39e921c8e9e4551f9faeaced54d"
 dependencies = [
  "bytes",
  "iku_pseudo_headers",
@@ -193,7 +193,7 @@ dependencies = [
 [[package]]
 name = "iku_semantics"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=bb72ed9e1f8033b7dbe217af0e83d2664de95f3a#bb72ed9e1f8033b7dbe217af0e83d2664de95f3a"
+source = "git+https://github.com/opengensokyonet/iku?rev=d6003278a544e39e921c8e9e4551f9faeaced54d#d6003278a544e39e921c8e9e4551f9faeaced54d"
 dependencies = [
  "bytes",
  "iku_uri",
@@ -209,7 +209,7 @@ dependencies = [
 [[package]]
 name = "iku_semantics_extended_connect"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=bb72ed9e1f8033b7dbe217af0e83d2664de95f3a#bb72ed9e1f8033b7dbe217af0e83d2664de95f3a"
+source = "git+https://github.com/opengensokyonet/iku?rev=d6003278a544e39e921c8e9e4551f9faeaced54d#d6003278a544e39e921c8e9e4551f9faeaced54d"
 dependencies = [
  "bytes",
  "iku_semantics",
@@ -220,7 +220,7 @@ dependencies = [
 [[package]]
 name = "iku_uri"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/iku?rev=bb72ed9e1f8033b7dbe217af0e83d2664de95f3a#bb72ed9e1f8033b7dbe217af0e83d2664de95f3a"
+source = "git+https://github.com/opengensokyonet/iku?rev=d6003278a544e39e921c8e9e4551f9faeaced54d#d6003278a544e39e921c8e9e4551f9faeaced54d"
 dependencies = [
  "bytes",
  "nitori_bytes",
@@ -233,18 +233,20 @@ dependencies = [
 [[package]]
 name = "nitori_buffer"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=ffed1e4cc8389c1057c99971920f6bf1cd39cd4c#ffed1e4cc8389c1057c99971920f6bf1cd39cd4c"
+source = "git+https://github.com/opengensokyonet/nitori?rev=2050ff321baf02b9db71d90d17887f451cd983c2#2050ff321baf02b9db71d90d17887f451cd983c2"
 dependencies = [
  "bytes",
+ "nitori_bytes",
  "snafu",
 ]
 
 [[package]]
 name = "nitori_bytes"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=c6c9960ad1ecf693be4b3030b82e290b12fd7821#c6c9960ad1ecf693be4b3030b82e290b12fd7821"
+source = "git+https://github.com/opengensokyonet/nitori?rev=2050ff321baf02b9db71d90d17887f451cd983c2#2050ff321baf02b9db71d90d17887f451cd983c2"
 dependencies = [
  "bytes",
+ "snafu",
 ]
 
 [[package]]
@@ -328,7 +330,7 @@ dependencies = [
 [[package]]
 name = "nitori_iter"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/nitori?rev=279e8819f440295fe3cc92688e5439deabaca8a4#279e8819f440295fe3cc92688e5439deabaca8a4"
+source = "git+https://github.com/opengensokyonet/nitori?rev=2050ff321baf02b9db71d90d17887f451cd983c2#2050ff321baf02b9db71d90d17887f451cd983c2"
 
 [[package]]
 name = "nitori_sync"

@@ -12,7 +12,7 @@ cargo-fuzz = true
 resolver = "3"
 
 [dependencies]
-nitori_bytes = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "c6c9960ad1ecf693be4b3030b82e290b12fd7821", default-features = false }
+nitori_bytes = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "2050ff321baf02b9db71d90d17887f451cd983c2", default-features = false }
 nitori_io = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b3d00053010c2e2b9dee22720393d89e7cdf2a7d", default-features = false }
 nitori_call = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b3d00053010c2e2b9dee22720393d89e7cdf2a7d", default-features = false }
 nitori_codec = { version = "0.0.0", git = "https://github.com/opengensokyonet/nitori", rev = "b3d00053010c2e2b9dee22720393d89e7cdf2a7d", default-features = false }
@@ -21,8 +21,8 @@ hatate_wire = { path = "../../crates/hatate_wire", features = ["test-support"] }
 hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
-iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "bb72ed9e1f8033b7dbe217af0e83d2664de95f3a", default-features = false }
-iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "bb72ed9e1f8033b7dbe217af0e83d2664de95f3a", default-features = false }
+iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d6003278a544e39e921c8e9e4551f9faeaced54d", default-features = false }
+iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d6003278a544e39e921c8e9e4551f9faeaced54d", default-features = false }
 frunk_core = { version = "=0.5.0", default-features = false }
 sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "426450eec86f5f9a171f9e2ce03b68763e8a59ae" }
 libfuzzer-sys = "0.4.13"
