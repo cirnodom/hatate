@@ -51,7 +51,7 @@ use crate::{
     ConnectionDriver, Headers, LayerOf, PseudoHeaders, SharedConnection,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
-    message::{CloseSendSideOnDrop, SendEnd, SendFailure},
+    message::{SendEnd, SendFailure},
     method_slot::MethodSlot,
     protocol::{Selected, SendRequest, StreamSide},
     qpack_table::SectionToken,
@@ -202,7 +202,9 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// Dropped before [`finish`](Self::finish), the writer resets the stream
 /// with H3_REQUEST_CANCELLED: the message is not complete ([RFC 9114
 /// §4.1.1]). [`reset`](Self::reset) does it with the code the application
-/// chooses.
+/// chooses. A stream that a protocol part aborted for an HTTP datagram, and
+/// whose writer has not carried the abort out, is reset with
+/// H3_DATAGRAM_ERROR instead, by both ([RFC 9297 §2]).
 ///
 /// # Cancellation
 ///
@@ -224,16 +226,13 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 pub struct RequestStreamWriter<S: SharedConnection> {
     shared: S,
     id: StreamId,
     role: Role,
     /// The sending end of the stream, until the stream is given up.
-    send: SendEnd<LayerOf<S::Choices>>,
-    /// Tells the protocol parts that the sending side closed when the writer
-    /// is done with: it is only dropped.
-    #[expect(dead_code, reason = "it does its work when it is dropped")]
-    send_side: CloseSendSideOnDrop<S>,
+    send: SendEnd<S>,
     checks: Checks,
     stage: Stage,
     /// Where the method of the request is noted: a client notes it for the
@@ -257,11 +256,10 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     ) -> Self {
         let id = send.stream_id();
         Self {
-            send_side: CloseSendSideOnDrop::new(&shared, id),
+            send: SendEnd::new(send, &shared),
             shared,
             id,
             role,
-            send: SendEnd::new(send),
             checks: Checks::new(role),
             stage: Stage::Head,
             method,
@@ -273,6 +271,13 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
     pub const fn id(&self) -> StreamId {
         self.id
+    }
+
+    /// The connection of the stream, for a protocol part to reach its
+    /// driver part from the writer. Not stable.
+    #[doc(hidden)]
+    pub const fn shared_connection(&self) -> &S {
+        &self.shared
     }
 
     /// Whether the stream was aborted because an HTTP datagram came for a
@@ -555,10 +560,15 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         send.finish().map_err(|failure| failure.into_error(&shared))
     }
 
-    /// Abandons the sending end of the stream with `code` ([RFC 9000 §3.5]).
+    /// Abandons the sending end of the stream with `code` ([RFC 9000 §3.5]),
+    /// or with H3_DATAGRAM_ERROR when a protocol part aborted the stream for
+    /// an HTTP datagram ([RFC 9297 §2]).
     ///
     /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-    pub fn reset(self, code: ErrorCode) {
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    pub fn reset(mut self, code: ErrorCode) {
+        // An aborted end is reset already, and is not reset again.
+        self.aborted();
         self.send.reset(code);
     }
 
@@ -567,8 +577,13 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// finished or reset by whoever holds it. The stream is not reset when
     /// it is dropped.
     ///
-    /// A writer that was abandoned gives the stream up inside a frame.
-    pub fn into_send_stream(self) -> <LayerOf<S::Choices> as QuicLayer>::SendStream {
+    /// A writer that was abandoned gives the stream up inside a frame. A
+    /// stream that a protocol part aborted for an HTTP datagram is given up
+    /// reset with H3_DATAGRAM_ERROR ([RFC 9297 §2]).
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    pub fn into_send_stream(mut self) -> <LayerOf<S::Choices> as QuicLayer>::SendStream {
+        self.aborted();
         self.send
             .into_stream()
             // invariant: the stream is taken by the methods that consume the

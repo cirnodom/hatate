@@ -417,3 +417,83 @@ fn a_client_judges_the_request_at_the_final_response_it_reads() {
     ));
     assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
+
+/// A server whose request stream 0 was accepted and answered without
+/// datagram semantics, and then had a datagram: an abort waits for the
+/// reader and the writer to carry it out.
+fn aborted_after_the_response() -> (
+    MemoryLayer,
+    Shared,
+    hatate_connection::test_support::MemoryBidirectionalStream,
+    hatate_connection::RequestStreamReader<Shared>,
+    hatate_connection::RequestStreamWriter<Shared>,
+) {
+    let (client, shared) = server(Config::default());
+    let opened = open_request(&client);
+    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    let handle = ConnectionHandle::new(shared.clone());
+    let Poll::Ready(Ok(BidirectionalStream {
+        receive: reader,
+        send: mut writer,
+    })) = poll(pin!(handle.accept_request()))
+    else {
+        panic!("the request is accepted");
+    };
+    let written = poll(pin!(writer.write_headers(final_response())));
+    assert!(matches!(written, Poll::Ready(Ok(()))));
+    client.send_datagram(datagram(0, b"late")).unwrap();
+    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    assert_eq!(opened.receive.reset_code(), None);
+    assert_eq!(opened.send.stopped(), None);
+    (client, shared, opened, reader, writer)
+}
+
+#[test]
+fn a_reader_and_a_writer_dropped_with_an_abort_to_carry_out_use_h3_datagram_error() {
+    let (_client, shared, opened, reader, writer) = aborted_after_the_response();
+    drop(writer);
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    drop(reader);
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(kept(&shared, stream(0)), (None, vec![]));
+}
+
+#[test]
+fn reset_and_stop_sending_carry_an_abort_out_with_h3_datagram_error() {
+    let (_client, shared, opened, mut reader, writer) = aborted_after_the_response();
+    writer.reset(hatate_wire::error_code::ErrorCode::H3_REQUEST_REJECTED);
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    reader.stop_sending(hatate_wire::error_code::ErrorCode::H3_NO_ERROR);
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
+    drop(reader);
+    assert_eq!(kept(&shared, stream(0)), (None, vec![]));
+}
+
+#[test]
+fn giving_the_streams_up_carries_an_abort_out_with_h3_datagram_error() {
+    let (_client, _shared, opened, reader, writer) = aborted_after_the_response();
+    let _send = writer.into_send_stream();
+    assert_eq!(opened.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+    assert!(reader.into_stream().is_none());
+    assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
+}
+
+#[test]
+fn without_an_abort_a_dropped_writer_resets_with_h3_request_cancelled() {
+    let (client, shared) = server(Config::default());
+    let opened = open_request(&client);
+    assert_eq!(settle(&mut shared.borrow_mut()), None);
+    let handle = ConnectionHandle::new(shared.clone());
+    let Poll::Ready(Ok(BidirectionalStream {
+        receive: _reader,
+        send: writer,
+    })) = poll(pin!(handle.accept_request()))
+    else {
+        panic!("the request is accepted");
+    };
+    drop(writer);
+    assert_eq!(
+        opened.receive.reset_code(),
+        Some(hatate_wire::error_code::ErrorCode::H3_REQUEST_CANCELLED)
+    );
+}

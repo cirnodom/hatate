@@ -75,9 +75,11 @@ dependencies = [
  "hatate_wire_datagram",
  "hatate_wire_extended_connect",
  "iku_semantics",
+ "iku_uri",
  "nitori_call",
  "nitori_driver",
  "sakuya_var_int",
+ "snafu",
 ]
 
 [[package]]

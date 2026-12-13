@@ -1,0 +1,221 @@
+//! Sending the HTTP datagrams of a request stream ([`DatagramSender`]), and
+//! why one could not be sent ([`SendHttpDatagramError`]).
+use bytes::{Bytes, BytesMut};
+use hatate_connection::{
+    LayerOf, RequestStreamWriter,
+    error::ConnectionEndedError,
+    quic::{DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError, StreamId},
+};
+use hatate_wire_datagram::{Datagram, QuarterStreamId, write_datagram};
+use sakuya_var_int::VarIntField;
+use snafu::{ResultExt as _, Snafu};
+
+use crate::connection::{DatagramConnection, NoDatagramSemanticsError, declare, with_datagrams};
+
+/// Takes the sender of HTTP datagrams of a request stream from its writer.
+pub trait DatagramSendExt<S: DatagramConnection> {
+    /// The sender of HTTP datagrams of this request stream, which declares
+    /// that the request has semantics for them ([RFC 9297 §2]): it is not
+    /// aborted for the datagrams that come for it.
+    ///
+    /// # Errors
+    ///
+    /// [`NoDatagramSemanticsError`]: the request reached its final response
+    /// without them.
+    ///
+    /// # Panics
+    ///
+    /// When an earlier entry of the driver of the connection panicked, as
+    /// every operation of its handles does.
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError>;
+}
+
+impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
+    fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError> {
+        let shared = self.shared_connection();
+        let stream = self.id();
+        let layer = declare(shared, stream, |loan| loan.quic.layer().clone())?;
+        Ok(DatagramSender {
+            shared: shared.clone(),
+            stream,
+            quarter_stream_id: VarIntField::shortest(
+                QuarterStreamId::of_stream_id(stream.get())
+                    // invariant: a request stream is a client-initiated
+                    // bidirectional stream, whose ID is four times a
+                    // Quarter Stream ID.
+                    .expect("a request stream has a Quarter Stream ID"),
+            ),
+            layer,
+        })
+    }
+}
+
+/// The sender of the HTTP datagrams of a request stream ([RFC 9297 §2.1]):
+/// each is handed to the layer whole, without waiting.
+///
+/// It is cloned to send from more than one task; a clone sends for the same
+/// stream. It sends while the writer of the stream does: once the writer is
+/// finished, reset, given up or dropped, the sending side of the stream is
+/// closed, and so is the sender's
+/// ([`SendHttpDatagramError::SendSideClosed`]).
+///
+/// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+pub struct DatagramSender<S: DatagramConnection> {
+    shared: S,
+    stream: StreamId,
+    /// The Quarter Stream ID of the stream, in its shortest encoding, which
+    /// begins each datagram.
+    quarter_stream_id: VarIntField<QuarterStreamId>,
+    layer: LayerOf<S::Choices>,
+}
+
+impl<S: DatagramConnection> Clone for DatagramSender<S> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            stream: self.stream,
+            quarter_stream_id: self.quarter_stream_id,
+            layer: self.layer.clone(),
+        }
+    }
+}
+
+impl<S: DatagramConnection> DatagramSender<S> {
+    /// Hands an HTTP datagram carrying `payload` to the layer, without
+    /// waiting: the Quarter Stream ID of the stream, then the payload
+    /// ([RFC 9297 §2.1]).
+    ///
+    /// `Ok` says only that the layer took it: a datagram may be dropped on
+    /// the way ([RFC 9221 §5.4]).
+    ///
+    /// # Errors
+    ///
+    /// [`SendHttpDatagramError`], checked in the order of its variants: the
+    /// connection ended, the peer's SETTINGS have not arrived, the two
+    /// endpoints did not both enable HTTP datagrams, the sending side of the
+    /// stream is closed, the payload is larger than the peer takes
+    /// ([`limits`](Self::limits)), or the layer did not take it.
+    ///
+    /// # Panics
+    ///
+    /// When an earlier entry of the driver of the connection panicked, as
+    /// every operation of its handles does.
+    ///
+    /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
+    /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+    pub fn send(
+        &self,
+        payload: Bytes,
+    ) -> Result<(), SendHttpDatagramError<<LayerOf<S::Choices> as QuicLayer>::Error>> {
+        let stream = self.stream;
+        with_datagrams(&self.shared, |state, loan| {
+            if let Some(end) = state.end {
+                return Err(ConnectionEndedError { end }.into());
+            }
+            let Some(peer) = loan.peer.settings() else {
+                return Err(SendHttpDatagramError::SettingsPending);
+            };
+            // [RFC 9297 §2.1.1]: an endpoint sends HTTP datagrams only once
+            // both sent the setting with the value 1.
+            //
+            // [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+            let peer_sent = peer
+                .find::<hatate_wire_datagram::H3Datagram>()
+                .is_some_and(|setting| setting.enabled());
+            if !(state.sent_h3_datagram && peer_sent) {
+                return Err(SendHttpDatagramError::NotNegotiated);
+            }
+            if !loan.datagrams.send_side_open(stream) {
+                return Err(SendHttpDatagramError::SendSideClosed);
+            }
+            Ok(())
+        })?;
+        let limit = self.limits().peer;
+        if payload.len() > limit {
+            return Err(SendHttpDatagramError::TooLarge { limit });
+        }
+        let mut datagram =
+            BytesMut::with_capacity(self.quarter_stream_id.encoded_len() + payload.len());
+        write_datagram(
+            &mut datagram,
+            Datagram::new(self.quarter_stream_id, payload),
+        );
+        self.layer
+            .send_datagram(datagram.freeze())
+            .context(send_http_datagram_error::LayerSnafu)
+    }
+
+    /// How large the payload of an HTTP datagram of this stream may be: the
+    /// limits of the layer ([`DatagramFrameLimits`]), less the Quarter Stream
+    /// ID that begins each datagram.
+    pub fn limits(&self) -> DatagramLimits {
+        let DatagramFrameLimits { guaranteed, peer } = self.layer.datagram_frame_limits();
+        let prefix = self.quarter_stream_id.encoded_len();
+        DatagramLimits {
+            guaranteed: guaranteed.saturating_sub(prefix),
+            peer: peer.saturating_sub(prefix),
+        }
+    }
+}
+
+/// How large the payload of an HTTP datagram of a request stream may be, in
+/// bytes ([`DatagramSender::limits`]): two values that stay as they are
+/// while the layer lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DatagramLimits {
+    /// What fits every path in use, as
+    /// [`DatagramFrameLimits::guaranteed`] says. Never above
+    /// [`peer`](Self::peer).
+    pub guaranteed: usize,
+    /// What the peer takes: a larger payload is not sent
+    /// ([`SendHttpDatagramError::TooLarge`]). 0 when the peer takes no
+    /// datagram, or none with this Quarter Stream ID.
+    pub peer: usize,
+}
+
+/// Why [`DatagramSender::send`] did not send an HTTP datagram. `E` is the
+/// layer's [`Error`](QuicLayer::Error).
+#[derive(Clone, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum SendHttpDatagramError<E> {
+    /// The connection has ended.
+    #[snafu(transparent)]
+    ConnectionEnded {
+        /// That it ended, and how.
+        source: ConnectionEndedError,
+    },
+    /// The peer's SETTINGS have not arrived: whether it enabled HTTP
+    /// datagrams is not known yet ([RFC 9297 §2.1.1]).
+    ///
+    /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+    #[snafu(display("the peer's settings have not arrived"))]
+    SettingsPending,
+    /// This endpoint or the peer did not send SETTINGS_H3_DATAGRAM with the
+    /// value 1, so neither may send HTTP datagrams ([RFC 9297 §2.1.1]).
+    ///
+    /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+    #[snafu(display("the endpoints did not both enable HTTP datagrams"))]
+    NotNegotiated,
+    /// The sending side of the request stream is closed: its writer was
+    /// finished, reset, given up or dropped, or the stream was aborted. An
+    /// HTTP datagram is sent only while it is open ([RFC 9297 §2.1]).
+    ///
+    /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+    #[snafu(display("the sending side of the request stream is closed"))]
+    SendSideClosed,
+    /// The payload is larger than the peer takes
+    /// ([`DatagramLimits::peer`]).
+    #[snafu(display("an HTTP datagram payload larger than the {limit} bytes the peer takes"))]
+    TooLarge {
+        /// The largest payload the peer takes, in bytes.
+        limit: usize,
+    },
+    /// The layer did not take the datagram.
+    #[snafu(display("the layer did not take the HTTP datagram"))]
+    Layer {
+        /// Why.
+        source: SendDatagramError<E>,
+    },
+}

@@ -6,7 +6,7 @@ use hatate_connection::{protocol::StreamSide, quic::StreamId, test_support::Memo
 use sakuya_var_int::VarInt;
 
 use super::StreamDatagrams;
-use crate::{DatagramDriverArgs, QueueBounds};
+use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds};
 
 type Datagrams = StreamDatagrams<MemoryLayer>;
 
@@ -222,7 +222,7 @@ fn a_declared_request_is_not_aborted() {
     let mut datagrams = default_kept();
     datagrams.delivered(stream(0));
     receive(&mut datagrams, 0, b"a");
-    assert!(datagrams.declare(stream(0)));
+    assert_eq!(datagrams.declare(stream(0)), Ok(()));
     assert!(!datagrams.final_response(stream(0), StreamSide::Send));
     receive(&mut datagrams, 0, b"b");
     assert_eq!(payloads(&datagrams, 0), [b"a".to_vec(), b"b".to_vec()]);
@@ -231,11 +231,11 @@ fn a_declared_request_is_not_aborted() {
     // Once judged without semantics, a request is not declared.
     datagrams.delivered(stream(1));
     assert!(!datagrams.final_response(stream(1), StreamSide::Send));
-    assert!(!datagrams.declare(stream(1)));
+    assert_eq!(datagrams.declare(stream(1)), Err(NoDatagramSemanticsError));
 }
 
 #[test]
-fn a_stream_closed_on_both_sides_is_forgotten_once_its_queue_is_empty() {
+fn a_stream_closed_on_both_sides_is_forgotten_once_no_receiver_has_its_queue_to_take() {
     let mut datagrams = default_kept();
     datagrams.delivered(stream(0));
     datagrams.side_closed(stream(0), StreamSide::Send);
@@ -245,9 +245,21 @@ fn a_stream_closed_on_both_sides_is_forgotten_once_its_queue_is_empty() {
     receive(&mut datagrams, 0, b"a");
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
 
+    // A receiver takes what is queued after the sides closed.
     datagrams.delivered(stream(1));
     receive(&mut datagrams, 1, b"b");
+    datagrams.receiver_held(stream(1));
     datagrams.side_closed(stream(1), StreamSide::Send);
     datagrams.side_closed(stream(1), StreamSide::Receive);
     assert_eq!(datagrams.queued(stream(1)), Some((1, 1)));
+    datagrams.receiver_dropped(stream(1));
+    assert_eq!(datagrams.queued(stream(1)), None);
+
+    // Without one, the queue goes with the sides.
+    datagrams.delivered(stream(2));
+    receive(&mut datagrams, 2, b"c");
+    datagrams.side_closed(stream(2), StreamSide::Send);
+    assert_eq!(datagrams.queued(stream(2)), Some((1, 1)));
+    datagrams.side_closed(stream(2), StreamSide::Receive);
+    assert_eq!(datagrams.queued(stream(2)), None);
 }

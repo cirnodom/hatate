@@ -401,8 +401,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.role
     }
 
-    /// How the connection ended, if it did.
-    pub(crate) const fn end(&self) -> Option<&ConnectionEnd> {
+    /// How the connection ended, if it did. For the handles of extensions;
+    /// not stable.
+    #[doc(hidden)]
+    pub const fn end(&self) -> Option<&ConnectionEnd> {
         self.end.as_ref()
     }
 

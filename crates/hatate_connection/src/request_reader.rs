@@ -172,7 +172,9 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// H3_REQUEST_CANCELLED for a client ([RFC 9114 §4.1.1]), and tells the
 /// peer's QPACK encoder that the stream is no longer read ([RFC 9204
 /// §4.4.2]). [`stop_sending`](Self::stop_sending) does it with the code the
-/// application chooses.
+/// application chooses. A stream that a protocol part aborted for an HTTP
+/// datagram, and whose reader has not carried the abort out, is stopped with
+/// H3_DATAGRAM_ERROR instead, by both ([RFC 9297 §2]).
 ///
 /// # Cancellation
 ///
@@ -203,6 +205,7 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 pub struct RequestStreamReader<S: SharedConnection> {
     shared: S,
     id: StreamId,
@@ -230,13 +233,18 @@ pub struct RequestStreamReader<S: SharedConnection> {
 }
 
 /// A reader dropped after the application read a DATA payload to the end of a
-/// stream that ended inside it fails the connection ([RFC 9114 §7.1]).
+/// stream that ended inside it fails the connection ([RFC 9114 §7.1]). One
+/// dropped with an abort for an HTTP datagram to carry out stops the peer
+/// with H3_DATAGRAM_ERROR ([RFC 9297 §2]).
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 impl<S: SharedConnection> Drop for RequestStreamReader<S> {
     fn drop(&mut self) {
         if self.payload_truncated() {
             drop(self.fail_connection(Breach::Truncated));
+        } else {
+            self.aborted();
         }
     }
 }
@@ -300,6 +308,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         self.id
     }
 
+    /// The connection of the stream, for a protocol part to reach its
+    /// driver part from the reader. Not stable.
+    #[doc(hidden)]
+    pub const fn shared_connection(&self) -> &S {
+        &self.shared
+    }
+
     /// The next frame of the message, or `None` when the stream ended at a
     /// frame boundary after the head, which it does for good ([RFC 9114
     /// §4.1]). A stream that ended before the head is complete is an error
@@ -358,10 +373,21 @@ impl<S: SharedConnection> RequestStreamReader<S> {
 
     /// Stops the peer from sending on the stream with `code` ([RFC 9000
     /// §3.5]), and tells the peer's QPACK encoder that the stream is no
-    /// longer read. The reader reads no more.
+    /// longer read. The reader reads no more. A stream that a protocol part
+    /// aborted for an HTTP datagram is stopped with H3_DATAGRAM_ERROR
+    /// instead ([RFC 9297 §2]).
     ///
     /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn stop_sending(&mut self, code: ErrorCode) {
+        if !self.aborted() {
+            self.stop(code);
+        }
+    }
+
+    /// Stops the peer from sending on the stream with `code`, as
+    /// [`stop_sending`](Self::stop_sending) does.
+    fn stop(&mut self, code: ErrorCode) {
         self.stage = Stage::Failed;
         if let Some(io) = self.input.take_io() {
             io.stop(code);
@@ -384,7 +410,11 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// the middle of its head: the stream is inside a frame head, and is
     /// given up as when the reader is dropped, which stops the peer.
     ///
+    /// A stream that a protocol part aborted for an HTTP datagram is stopped
+    /// with H3_DATAGRAM_ERROR ([RFC 9297 §2]), and `None`.
+    ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn into_stream(
         mut self,
     ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
@@ -392,6 +422,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             // The frame was cut short: the connection fails, and the stream
             // is not given.
             drop(self.fail_connection(Breach::Truncated));
+            return None;
+        }
+        if self.aborted() {
             return None;
         }
         self.cancellation.cancel_now();
@@ -502,7 +535,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                 .shared
                 .with(|driver| driver.take_stream_abort(id, StreamSide::Receive))
         {
-            self.stop_sending(hatate_wire_datagram::H3_DATAGRAM_ERROR);
+            self.stop(hatate_wire_datagram::H3_DATAGRAM_ERROR);
             return true;
         }
         false

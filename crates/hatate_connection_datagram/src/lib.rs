@@ -29,20 +29,80 @@
 //! ```
 //!
 //! Both endpoints send SETTINGS_H3_DATAGRAM with the value 1 by default
-//! ([RFC 9297 §2.1.1]). The connection receives the datagrams of the peer and
-//! keeps each for the request stream its Quarter Stream ID names
-//! ([RFC 9297 §2.1]), within the bounds of [`Config`]: in the queue of a
-//! stream the application took over, or, for a stream that has not reached
-//! the application yet, in a buffer the connection shares among such
-//! streams, from which they move to the stream when it does. A datagram for
-//! a stream the application is done with, or no longer reads, is dropped,
-//! and so is every datagram while this endpoint has not sent
-//! SETTINGS_H3_DATAGRAM with the value 1. A datagram that is too short for
-//! its Quarter Stream ID, or whose Quarter Stream ID exceeds 2^60 − 1, fails
-//! the connection with H3_DATAGRAM_ERROR
+//! ([RFC 9297 §2.1.1]); HTTP datagrams are sent once both did.
+//!
+//! # Sending and receiving
+//!
+//! The application sends and receives the HTTP datagrams of a request on its
+//! request stream: [`DatagramSendExt::datagram_sender`] takes a
+//! [`DatagramSender`] from the writer of the stream, and
+//! [`DatagramReceiveExt::datagram_receiver`] a [`DatagramReceiver`] from its
+//! reader. A sender hands each datagram to the layer with the Quarter Stream
+//! ID of the stream, without waiting, while the writer has not closed the
+//! sending side of the stream; a receiver gives the payloads that came for
+//! the stream, in order, until its reader closed the receiving side and the
+//! queue is empty.
+//!
+//! ```
+//! # use std::{cell::RefCell, rc::Rc};
+//! # use hatate_connection::{
+//! #     ConnectionDriver, ConnectionHandle, Http, LayerChoices, quic::BidirectionalStream,
+//! #     test_support::MemoryLayer,
+//! # };
+//! use hatate_connection_datagram::{DatagramReceiveExt as _, DatagramSendExt as _, Part};
+//! # struct Mine;
+//! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+//!
+//! /// Sends back each HTTP datagram of the next request.
+//! async fn echo(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
+//!     let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await else {
+//!         return;
+//!     };
+//!     let (Ok(receiver), Ok(sender)) = (receive.datagram_receiver(), send.datagram_sender())
+//!     else {
+//!         return;
+//!     };
+//!     while let Some(payload) = receiver.receive().await {
+//!         if sender.send(payload).is_err() {
+//!             return;
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! The connection receives the datagrams of the peer and keeps each for the
+//! request stream its Quarter Stream ID names ([RFC 9297 §2.1]), within the
+//! bounds of [`Config`]: in the queue of a stream the application took over,
+//! or, for a stream that has not reached the application yet, in a buffer
+//! the connection shares among such streams, from which they move to the
+//! stream when it does. A datagram for a stream the application is done
+//! with, or no longer reads, is dropped, and so is every datagram while this
+//! endpoint has not sent SETTINGS_H3_DATAGRAM with the value 1. A datagram
+//! that is too short for its Quarter Stream ID, or whose Quarter Stream ID
+//! exceeds 2^60 − 1, fails the connection with H3_DATAGRAM_ERROR
 //! ([`ConnectionError::Datagram`](hatate_connection::error::ConnectionError::Datagram)).
 //!
+//! # Requests without datagram semantics
+//!
+//! Taking a sender or a receiver declares that the request has semantics
+//! for HTTP datagrams. A request whose final response is reached without
+//! that has none ([RFC 9297 §2]): for a server, when its writer writes the
+//! final response; for a client, when its reader reads it. Informational
+//! responses do not count. Such a request that has datagrams, or receives
+//! one later, is aborted with H3_DATAGRAM_ERROR: the sending part of the
+//! stream is reset, and the receiving part stopped. A server whose writer
+//! finds datagrams at the final response does not write it, and the write
+//! fails; otherwise the reader and the writer carry the abort out at their
+//! next operation, which fails
+//! ([`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics),
+//! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)),
+//! or when they are reset, stopped, given up or dropped. No sender or
+//! receiver is taken for such a request ([`NoDatagramSemanticsError`]). An
+//! application that serves only requests without datagram semantics does
+//! nothing.
+//!
 //! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html
+//! [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 //! [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 //! [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
 #![feature(impl_trait_in_assoc_type)]
@@ -59,7 +119,10 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod connection;
 mod driver;
+mod receiver;
+mod sender;
 mod streams;
 
 use core::num::NonZeroUsize;
@@ -79,8 +142,13 @@ use hatate_wire::{
 };
 use hatate_wire_datagram::H3Datagram;
 
+pub use connection::NoDatagramSemanticsError;
+#[doc(hidden)]
+pub use connection::{DatagramConnection, DatagramLoan};
 #[doc(hidden)]
 pub use driver::DatagramDriverArgs;
+pub use receiver::{DatagramReceiveExt, DatagramReceiver};
+pub use sender::{DatagramLimits, DatagramSendExt, DatagramSender, SendHttpDatagramError};
 
 /// The connection part of HTTP Datagrams: SETTINGS_H3_DATAGRAM, and the
 /// datagrams of the request streams. It brings a driver part, which receives

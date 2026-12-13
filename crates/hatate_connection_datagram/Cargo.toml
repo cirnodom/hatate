@@ -14,10 +14,12 @@ bytes.workspace = true
 frunk_core.workspace = true
 nitori_call.workspace = true
 nitori_driver.workspace = true
+sakuya_var_int.workspace = true
+snafu.workspace = true
 
 [dev-dependencies]
 hatate_connection = { workspace = true, features = ["test-support"] }
 hatate_connection_extended_connect.workspace = true
-sakuya_var_int.workspace = true
 iku_semantics.workspace = true
+iku_uri.workspace = true
 hatate_wire_extended_connect.workspace = true

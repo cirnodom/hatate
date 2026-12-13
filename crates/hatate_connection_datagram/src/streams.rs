@@ -6,7 +6,7 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
-use core::task::Waker;
+use core::task::{Poll, Waker};
 
 use bytes::Buf;
 use hatate_connection::{
@@ -16,7 +16,7 @@ use hatate_connection::{
 use hatate_wire_datagram::{ReadDatagramError, read_datagram};
 use nitori_driver::id::Numbered;
 
-use crate::{DatagramDriverArgs, QueueBounds};
+use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds};
 
 #[derive(Numbered)]
 pub struct StreamDatagramsTag;
@@ -61,8 +61,12 @@ struct TrackedStream<D> {
     send: Side,
     /// The datagrams that came for the stream, in the order they came.
     queue: Queue<D>,
+    /// How many receivers of the application hold the stream
+    /// ([`DatagramReceiver`](crate::DatagramReceiver)): once its sides are
+    /// closed, the queue is kept only for them.
+    receivers: usize,
     /// The tasks of the application waiting for a datagram of the stream.
-    receivers: Vec<Waker>,
+    waiting: Vec<Waker>,
 }
 
 /// Whether the request has semantics for HTTP datagrams ([RFC 9297 §2]).
@@ -175,7 +179,8 @@ impl<D> TrackedStream<D> {
             receive: Side::Open,
             send: Side::Open,
             queue: Queue::new(),
-            receivers: Vec::new(),
+            receivers: 0,
+            waiting: Vec::new(),
         }
     }
 
@@ -200,15 +205,17 @@ impl<D> TrackedStream<D> {
     }
 
     fn wake_receivers(&mut self) {
-        for waker in self.receivers.drain(..) {
+        for waker in self.waiting.drain(..) {
             waker.wake();
         }
     }
 
     /// Whether the connection keeps nothing more of the stream: both sides
-    /// are closed, and no datagram waits to be received.
+    /// are closed, and no datagram waits for a receiver to take it.
     fn done(&self) -> bool {
-        self.receive == Side::Closed && self.send == Side::Closed && self.queue.is_empty()
+        self.receive == Side::Closed
+            && self.send == Side::Closed
+            && (self.queue.is_empty() || self.receivers == 0)
     }
 }
 
@@ -321,27 +328,85 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     }
 
     /// The application declared that the request on `stream` has semantics
-    /// for HTTP datagrams: it is not aborted for the datagrams that come.
-    /// `false` when the final response was reached without them, or the
-    /// stream is not kept.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the senders and receivers of the application declare"
-        )
-    )]
-    pub(crate) fn declare(&mut self, stream: StreamId) -> bool {
+    /// for HTTP datagrams, by taking a sender or a receiver: it is not
+    /// aborted for the datagrams that come ([RFC 9297 §2]). A stream that is
+    /// not kept any more is done with, and has nothing to declare.
+    ///
+    /// # Errors
+    ///
+    /// [`NoDatagramSemanticsError`]: the final response was reached without
+    /// them.
+    ///
+    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
-            return false;
+            return Ok(());
         };
         match tracked.semantics {
             Semantics::Undecided | Semantics::Declared => {
                 tracked.semantics = Semantics::Declared;
-                true
+                Ok(())
             }
-            Semantics::Without => false,
+            Semantics::Without => Err(NoDatagramSemanticsError),
         }
+    }
+
+    /// A receiver of the application holds the request stream `stream`
+    /// ([`DatagramReceiver`](crate::DatagramReceiver)).
+    pub(crate) fn receiver_held(&mut self, stream: StreamId) {
+        if let Some(tracked) = self.streams.get_mut(&stream) {
+            tracked.receivers += 1;
+        }
+    }
+
+    /// A receiver of the request stream `stream` was dropped: once no
+    /// receiver holds a stream whose sides are closed, its queue is dropped
+    /// with it.
+    pub(crate) fn receiver_dropped(&mut self, stream: StreamId) {
+        if let Some(tracked) = self.streams.get_mut(&stream) {
+            tracked.receivers = tracked.receivers.saturating_sub(1);
+            self.forget_if_done(stream);
+        }
+    }
+
+    /// The next datagram of the request stream `stream` for a receiver of
+    /// the application, in the order they came: `None` once the receiving
+    /// side is closed and the queue empty, or the connection `ended`; or
+    /// `Pending`, and `waker` is woken when that changes.
+    pub(crate) fn poll_receive(
+        &mut self,
+        stream: StreamId,
+        ended: bool,
+        waker: &Waker,
+    ) -> Poll<Option<Y::ReceivedDatagram>> {
+        let Some(tracked) = self.streams.get_mut(&stream) else {
+            return Poll::Ready(None);
+        };
+        if let Some(payload) = tracked.queue.pop_front() {
+            self.forget_if_done(stream);
+            return Poll::Ready(Some(payload));
+        }
+        if ended || tracked.receive != Side::Open {
+            return Poll::Ready(None);
+        }
+        if !tracked
+            .waiting
+            .iter()
+            .any(|waiting| waiting.will_wake(waker))
+        {
+            tracked.waiting.push(waker.clone());
+        }
+        Poll::Pending
+    }
+
+    /// Whether the sending side of the request stream `stream` is open: the
+    /// application may send datagrams for it ([RFC 9297 §2.1]).
+    ///
+    /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
+    pub(crate) fn send_side_open(&self, stream: StreamId) -> bool {
+        self.streams
+            .get(&stream)
+            .is_some_and(|tracked| tracked.send == Side::Open)
     }
 
     /// `side` of the request stream `stream` reached the final response:

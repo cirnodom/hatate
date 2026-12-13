@@ -12,7 +12,7 @@ use nitori_io::{
 };
 
 use crate::{
-    ConnectionDriver, SharedConnection,
+    ConnectionDriver, LayerOf, SharedConnection,
     error::{ConnectionEnd, ConnectionEndedError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
     protocol::StreamSide,
@@ -38,12 +38,19 @@ pub(crate) enum SendFailure<W> {
 /// A write that is dropped before it completes may have written part of a
 /// frame, so the end is abandoned: later writes fail with
 /// [`SendFailure::Abandoned`]. An end dropped neither finished nor reset is
-/// reset with H3_REQUEST_CANCELLED ([RFC 9114 §4.1.1]).
+/// reset with H3_REQUEST_CANCELLED ([RFC 9114 §4.1.1]), or with
+/// H3_DATAGRAM_ERROR when a protocol part aborted the stream for an HTTP
+/// datagram and the abort was not carried out yet ([RFC 9297 §2]). Dropped,
+/// it tells the protocol parts that the sending side closed, whatever became
+/// of the stream ([`CloseSendSideOnDrop`]).
 ///
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
-pub(crate) struct SendEnd<Y: QuicLayer> {
-    stream: Option<Y::SendStream>,
+/// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+pub(crate) struct SendEnd<S: SharedConnection> {
+    stream: Option<<LayerOf<S::Choices> as QuicLayer>::SendStream>,
     state: SendEndState,
+    /// Dropped after the stream, which the end resets first if it has it.
+    side: CloseSendSideOnDrop<S>,
 }
 
 /// Where the writes of a [`SendEnd`] are.
@@ -92,11 +99,21 @@ impl<W> SendFailure<W> {
     }
 }
 
-impl<Y: QuicLayer> SendEnd<Y> {
-    pub(crate) const fn new(stream: Y::SendStream) -> Self {
+/// The sending end of the layer of the connection `S`.
+type SendStreamOf<S> = <LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream;
+
+/// The failure of writing to the sending end of the layer of the connection
+/// `S`.
+type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
+
+impl<S: SharedConnection> SendEnd<S> {
+    /// The end of `stream`, a request stream of the connection `shared`.
+    pub(crate) fn new(stream: SendStreamOf<S>, shared: &S) -> Self {
+        let side = CloseSendSideOnDrop::new(shared, stream.stream_id());
         Self {
             stream: Some(stream),
             state: SendEndState::Ready,
+            side,
         }
     }
 
@@ -107,7 +124,7 @@ impl<Y: QuicLayer> SendEnd<Y> {
     /// The writer asks whether the end was [`aborted`](Self::aborted) before
     /// it begins: an aborted end fails as one that is abandoned, which writes
     /// no more either.
-    pub(crate) fn begin(&mut self) -> Result<&mut Y::SendStream, SendFailure<SendError<Y>>> {
+    pub(crate) fn begin(&mut self) -> Result<&mut SendStreamOf<S>, SendFailure<SendErrorOf<S>>> {
         if self.state != SendEndState::Ready {
             return Err(SendFailure::Abandoned);
         }
@@ -157,12 +174,12 @@ impl<Y: QuicLayer> SendEnd<Y> {
 
     /// Gives the stream up as it is, which is no longer the end's to reset
     /// when it is dropped: `None` if it was finished or reset.
-    pub(crate) fn into_stream(mut self) -> Option<Y::SendStream> {
+    pub(crate) fn into_stream(mut self) -> Option<SendStreamOf<S>> {
         self.stream.take()
     }
 
     /// Ends what is written: the message is complete.
-    pub(crate) fn finish(mut self) -> Result<(), SendFailure<SendError<Y>>> {
+    pub(crate) fn finish(mut self) -> Result<(), SendFailure<SendErrorOf<S>>> {
         if self.state != SendEndState::Ready {
             return Err(SendFailure::Abandoned);
         }
@@ -193,12 +210,21 @@ impl<Y: QuicLayer> SendEnd<Y> {
     }
 }
 
-impl<Y: QuicLayer> Drop for SendEnd<Y> {
+impl<S: SharedConnection> Drop for SendEnd<S> {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.as_mut()
             && self.state != SendEndState::Aborted
         {
-            stream.reset(ErrorCode::H3_REQUEST_CANCELLED);
+            // An abort for an HTTP datagram that was not carried out is
+            // carried out with its own code ([RFC 9297 §2]).
+            //
+            // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+            let code = if self.side.take_abort() {
+                hatate_wire_datagram::H3_DATAGRAM_ERROR
+            } else {
+                ErrorCode::H3_REQUEST_CANCELLED
+            };
+            stream.reset(code);
         }
     }
 }
@@ -206,9 +232,10 @@ impl<Y: QuicLayer> Drop for SendEnd<Y> {
 /// Tells the protocol parts that track request streams that the sending
 /// side of a stream closed, when it is dropped
 /// ([`TrackRequestStreams::side_closed`](crate::protocol::TrackRequestStreams::side_closed)):
-/// the writer of the stream holds one, and drops it with itself, or when a
-/// method that consumes the writer is done with it, whatever the method did
-/// to the stream. It holds the connection only when a part tracks.
+/// the sending end of the stream holds one, and drops it with itself, which
+/// the writer does when it is dropped, or when a method that consumes it is
+/// done with it, whatever the method did to the stream. It holds the
+/// connection only when a part tracks.
 pub(crate) struct CloseSendSideOnDrop<S: SharedConnection> {
     shared: Option<S>,
     stream: StreamId,
@@ -221,6 +248,17 @@ impl<S: SharedConnection> CloseSendSideOnDrop<S> {
             shared: ConnectionDriver::<S::Composition>::TRACKS.then(|| shared.clone()),
             stream,
         }
+    }
+
+    /// Whether a protocol part aborted the sending side for its writer to
+    /// carry out
+    /// ([`TrackRequestStreams::take_abort`](crate::protocol::TrackRequestStreams::take_abort)):
+    /// the side is closed by it.
+    fn take_abort(&self) -> bool {
+        let stream = self.stream;
+        self.shared.as_ref().is_some_and(|shared| {
+            shared.with(|driver| driver.take_stream_abort(stream, StreamSide::Send))
+        })
     }
 }
 
