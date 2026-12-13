@@ -29,12 +29,18 @@ mod control;
 mod request;
 pub use control::*;
 
-use frunk_core::{HList, coproduct::Coproduct};
+use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
     Compose, ConnectionHandle, Http, SharedConnection,
-    protocol::{Offer, Selected, Selection, SettingList},
+    protocol::{PartSettings, Selection},
 };
-use hatate_wire::settings::{Keyed, set::Settings as ReceivedSettings};
+use hatate_wire::{
+    Role,
+    settings::{
+        Keyed,
+        set::{SettingList, Settings as ReceivedSettings, SettingsPart},
+    },
+};
 use nitori_driver::nitori_hetero::List;
 
 /// HTTP/3 with extended CONNECT, using the host's choices `C`.
@@ -44,24 +50,46 @@ impl<C: hatate_connection::ConnectionChoices> hatate_connection::protocol::Part<
     type Output = Self;
 }
 
-impl Selection for Part {
-    type Extensions = HList![hatate_wire_extended_connect::Part];
+/// A server fills the slot of SETTINGS_ENABLE_CONNECT_PROTOCOL from
+/// [`Settings`]; a client leaves it empty, for a client's setting has no
+/// effect ([RFC 8441 §3]).
+///
+/// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
+impl PartSettings for Part {
+    type Wire = hatate_wire_extended_connect::Part;
     type Local = Settings;
-    fn server_setting(local: Settings) -> Option<Offer<Self>> {
-        local
-            .enable_connect_protocol
-            .map(|v| Coproduct::Inl(Keyed::new(v)))
-    }
-    fn enables_connect(setting: &Offer<Self>) -> bool {
-        match setting {
-            Coproduct::Inl(v) => v.setting().enabled(),
-            Coproduct::Inr(rest) => match *rest {},
+    fn local_slots(
+        local: Settings,
+        role: Role,
+    ) -> <<hatate_wire_extended_connect::Part as SettingsPart>::Settings as SettingList>::Slots
+    {
+        let setting = match role {
+            Role::Server => local.enable_connect_protocol,
+            Role::Client => None,
+        };
+        HCons {
+            head: setting.map(Keyed::new),
+            tail: HNil,
         }
     }
-    fn peer_enabled(settings: &ReceivedSettings<SettingList<Self>>) -> bool {
-        settings
-            .get::<EnableConnectProtocol, _>()
-            .is_some_and(EnableConnectProtocol::enabled)
+}
+
+/// Whether the setting is present and 1.
+fn enabled<L: SettingList>(settings: &ReceivedSettings<L>) -> bool {
+    settings
+        .find::<EnableConnectProtocol>()
+        .is_some_and(|setting| setting.enabled())
+}
+
+/// A server accepts extended CONNECT once it has sent
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL 1, and a client sends it when the peer's
+/// setting is 1.
+impl Selection for Part {
+    fn advertises_extended_connect<L: SettingList>(sent: &ReceivedSettings<L>) -> bool {
+        enabled(sent)
+    }
+    fn peer_permits_extended_connect<L: SettingList>(peer: &ReceivedSettings<L>) -> bool {
+        enabled(peer)
     }
 }
 
@@ -79,9 +107,9 @@ where
 {
     fn peer_enable_connect_protocol(&self) -> Option<EnableConnectProtocol> {
         self.with_peer_settings(
-            |settings: &ReceivedSettings<SettingList<Selected<S::Composition>>>| {
-                settings.get::<EnableConnectProtocol, _>().copied()
-            },
+            |settings: &ReceivedSettings<
+                hatate_connection::protocol::SettingList<S::Composition>,
+            >| { settings.find::<EnableConnectProtocol>() },
         )
         .flatten()
     }

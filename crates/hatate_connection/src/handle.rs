@@ -329,9 +329,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     pub fn with_peer_settings<R>(
         &self,
         read: impl FnOnce(
-            &hatate_wire::settings::set::Settings<
-                crate::protocol::SettingList<crate::protocol::Selected<S::Composition>>,
-            >,
+            &hatate_wire::settings::set::Settings<crate::protocol::SettingList<S::Composition>>,
         ) -> R,
     ) -> Option<R> {
         self.shared

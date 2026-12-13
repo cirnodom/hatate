@@ -50,7 +50,7 @@ impl<T> Numbered for Connection<T> {
 pub struct ConnectionStart<T: ConnectionComposition> {
     pub(crate) layer: Option<crate::LayerOf<T::Choices>>,
     pub(crate) role: Role,
-    pub(crate) offer: Option<crate::protocol::Offer<crate::protocol::Selected<T>>>,
+    pub(crate) settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     pub(crate) qpack: Option<QpackConfig<crate::EncoderPolicyOf<T::Choices>>>,
 }
 
@@ -59,13 +59,13 @@ impl<T: ConnectionComposition> ConnectionStart<T> {
         layer: crate::LayerOf<T::Choices>,
         role: Role,
         qpack: QpackConfig<crate::EncoderPolicyOf<T::Choices>>,
-        offer: Option<crate::protocol::Offer<crate::protocol::Selected<T>>>,
+        settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     ) -> Self {
         Self {
             layer: Some(layer),
             role,
             qpack: Some(qpack),
-            offer,
+            settings,
         }
     }
 }

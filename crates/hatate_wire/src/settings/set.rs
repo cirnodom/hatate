@@ -1,6 +1,7 @@
 //! The setting types of a list of parts, and the settings read with them.
 use super::{Keyed, KeyedSetting, RESERVED_SETTING_IDENTIFIERS};
 use crate::registry::is_reserved;
+use alloc::vec::Vec;
 use core::{fmt, ops::Add};
 use frunk_core::{
     coproduct::{CNil, Coproduct},
@@ -120,6 +121,13 @@ pub trait SettingList {
     /// Puts `setting` into the slot of its type.
     fn insert(slots: &mut Self::Slots, setting: &Self::Setting);
 
+    /// The settings the slots hold, in the order of the list.
+    fn present(slots: &Self::Slots) -> Vec<Self::Setting>;
+
+    /// The value of the setting in the slot of the type that claims
+    /// `identifier`; `None` if the slot is empty or no type claims it.
+    fn value_of(slots: &Self::Slots, identifier: VarInt) -> Option<VarIntField<VarInt>>;
+
     /// The identifier and value of `setting` as they are on the wire.
     fn fields(setting: &Self::Setting) -> (VarIntField<VarInt>, VarIntField<VarInt>);
 }
@@ -148,6 +156,14 @@ impl SettingList for HNil {
 
     fn insert(_slots: &mut HNil, setting: &CNil) {
         match *setting {}
+    }
+
+    fn present(_slots: &HNil) -> Vec<CNil> {
+        Vec::new()
+    }
+
+    fn value_of(_slots: &HNil, _identifier: VarInt) -> Option<VarIntField<VarInt>> {
+        None
     }
 
     fn fields(setting: &CNil) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
@@ -203,6 +219,24 @@ impl<H: KeyedSetting, T: SettingList> SettingList for HCons<H, T> {
         }
     }
 
+    fn present(slots: &Self::Slots) -> Vec<Self::Setting> {
+        let rest = T::present(&slots.tail).into_iter().map(Coproduct::Inr);
+        slots
+            .head
+            .map(Coproduct::Inl)
+            .into_iter()
+            .chain(rest)
+            .collect()
+    }
+
+    fn value_of(slots: &Self::Slots, identifier: VarInt) -> Option<VarIntField<VarInt>> {
+        if identifier == H::IDENTIFIER {
+            slots.head.as_ref().map(|setting| setting.setting().value())
+        } else {
+            T::value_of(&slots.tail, identifier)
+        }
+    }
+
     fn fields(setting: &Self::Setting) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
         match setting {
             Coproduct::Inl(setting) => (setting.identifier(), setting.setting().value()),
@@ -244,6 +278,20 @@ impl<L: SettingList> Settings<L> {
         T: KeyedSetting,
     {
         self.slots.get().as_ref().map(Keyed::setting)
+    }
+
+    /// The setting of the type `T`, found by its identifier rather than by
+    /// its position in the list: the setting that the type of the list
+    /// claiming [`KeyedSetting::IDENTIFIER`] holds, read as `T`. It is `None`
+    /// if the slot is empty or no type of the list claims the identifier.
+    ///
+    /// Use it where the list is not known, such as a generic connection
+    /// whose parts the host chose; [`get`](Self::get) needs the position.
+    pub fn find<T: KeyedSetting>(&self) -> Option<T> {
+        // The type that claims the identifier checked the value when it was
+        // read, and `T` is the type of that setting by the caller's choice,
+        // so the value is one `T` accepts.
+        L::value_of(&self.slots, T::IDENTIFIER).and_then(|value| T::from_value(value).ok())
     }
 
     pub(crate) fn slots(&self) -> &L::Slots {

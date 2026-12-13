@@ -221,6 +221,61 @@ fn an_absent_setting_has_an_empty_slot() {
 }
 
 #[test]
+fn a_setting_is_found_by_its_type_without_its_position() {
+    let mut settings = Settings::new();
+    assert_eq!(settings.find::<MaxFieldSectionSize>(), None);
+    read_into(&[0x06, 0x10, 0x07, 0x00], &mut settings).unwrap();
+    assert_eq!(
+        settings.find::<MaxFieldSectionSize>(),
+        settings.get::<MaxFieldSectionSize, _>().copied()
+    );
+    assert_eq!(
+        settings.find::<MaxFieldSectionSize>().unwrap().value(),
+        value_field(0x10, VarIntWidth::One)
+    );
+    assert!(settings.find::<QpackBlockedStreams>().is_some());
+    assert_eq!(settings.find::<QpackMaxTableCapacity>(), None);
+}
+
+#[test]
+fn slots_hold_settings_in_the_order_of_the_list_and_answer_by_identifier() {
+    let mut slots = List::empty();
+    assert!(List::present(&slots).is_empty());
+    assert_eq!(
+        List::value_of(&slots, QpackBlockedStreams::IDENTIFIER),
+        None
+    );
+    let blocked = QpackBlockedStreams::new(value_field(3, VarIntWidth::One));
+    let field_size = MaxFieldSectionSize::new(value_field(9, VarIntWidth::Two));
+    for item in [keyed(blocked), keyed(field_size)] {
+        let Setting::Known(setting) = item else {
+            unreachable!("keyed settings are known")
+        };
+        List::insert(&mut slots, &setting);
+    }
+    // The list is QPACK_MAX_TABLE_CAPACITY, MAX_FIELD_SECTION_SIZE, then
+    // QPACK_BLOCKED_STREAMS, whichever order they were put in.
+    let present: Vec<Item> = List::present(&slots)
+        .into_iter()
+        .map(Setting::Known)
+        .collect();
+    assert_eq!(present, [keyed(field_size), keyed(blocked)]);
+    assert_eq!(
+        List::value_of(&slots, MaxFieldSectionSize::IDENTIFIER),
+        Some(field_size.value())
+    );
+    assert_eq!(
+        List::value_of(&slots, QpackBlockedStreams::IDENTIFIER),
+        Some(blocked.value())
+    );
+    assert_eq!(
+        List::value_of(&slots, QpackMaxTableCapacity::IDENTIFIER),
+        None
+    );
+    assert_eq!(List::value_of(&slots, VarInt::from_u32(0x1234)), None);
+}
+
+#[test]
 fn reserved_zero_and_undefined_identifiers_are_unknown_and_not_kept() {
     // 0x21 and 0x40 (two bytes) are of the form 0x1f * N + 0x21; 0x00 is
     // reserved; 0x0b is undefined.

@@ -31,7 +31,7 @@ use crate::{
     head::{DecodeHeadError, Decoded},
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
-    protocol::{Selected, Selection},
+    protocol::{PartListSettings, PartLocals, Selected, Selection, SettingList, local_settings},
     qpack_table::{
         DecodeFailure, DecoderTable, HeadersFrame, QpackTables, QpackTablesOf, SectionToken,
     },
@@ -219,7 +219,8 @@ composition! {
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
 pub struct ConnectionDriver<T: ConnectionComposition> {
     driver: Driver<Http3<T>>,
-    offers_connect: bool,
+    /// The settings the protocol parts put in this endpoint's SETTINGS.
+    local_settings: hatate_wire::settings::set::Settings<SettingList<T>>,
     role: Role,
     /// How the connection ended, once the future completed.
     end: Option<ConnectionEnd>,
@@ -245,26 +246,36 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         role: Role,
         config: ConnectionConfig<T::Choices>,
     ) -> Self {
-        Self::with_settings(layer, role, config, Default::default())
+        Self::with_settings(
+            layer,
+            role,
+            config,
+            <T::Protocol as PartListSettings>::default_locals(),
+        )
     }
 
-    /// Start a connection with the settings of its selected protocol parts.
+    /// Start a connection with the parameters of its protocol parts.
+    ///
+    /// `local` holds the [`PartSettings::Local`] of every part, in the order
+    /// of the composition's parts, and `HTTP/3` itself takes `()`. Each part
+    /// fills its settings from its parameters and the `role` of this
+    /// endpoint; the SETTINGS frame holds the settings of HTTP/3 followed by
+    /// those of the parts, in the order of the parts. A part that fills no
+    /// slot, such as extended CONNECT on a client, adds no setting.
+    ///
+    /// [`PartSettings::Local`]: crate::protocol::PartSettings::Local
     pub fn with_settings(
         layer: crate::LayerOf<T::Choices>,
         role: Role,
         config: ConnectionConfig<T::Choices>,
-        local: <Selected<T> as Selection>::Local,
+        local: PartLocals<T>,
     ) -> Self {
-        let offer = if role == Role::Server {
-            Selected::<T>::server_setting(local)
-        } else {
-            None
-        };
+        let local = local_settings::<T>(local, role);
         Self {
-            offers_connect: offer.as_ref().is_some_and(Selected::<T>::enables_connect),
+            local_settings: local.table,
             driver: Driver::new(
                 StoppedClock,
-                ConnectionStart::new(layer, role, config.qpack, offer),
+                ConnectionStart::new(layer, role, config.qpack, local.frame),
                 list![(), ()],
                 WakePriority::Ordinary,
             ),
@@ -316,15 +327,13 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     pub(crate) fn connect_advertised(&mut self) -> bool {
-        self.offers_connect
-            && self.enter(|view| ViewField::<LocalSide>::field(&view).settings_sent())
+        self.enter(|view| ViewField::<LocalSide>::field(&view).settings_sent())
+            && Selected::<T>::advertises_extended_connect(&self.local_settings)
     }
 
     pub(crate) fn with_settings_received<R>(
         &mut self,
-        read: impl FnOnce(
-            Option<&hatate_wire::settings::set::Settings<crate::protocol::SettingList<Selected<T>>>>,
-        ) -> R,
+        read: impl FnOnce(Option<&hatate_wire::settings::set::Settings<SettingList<T>>>) -> R,
     ) -> R {
         self.peer(|peer| read(peer.settings.as_ref()))
     }
@@ -358,8 +367,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.peer(|peer| {
             peer.settings
                 .as_ref()?
-                .get::<hatate_wire::settings::MaxFieldSectionSize, _>()
-                .copied()
+                .find::<hatate_wire::settings::MaxFieldSectionSize>()
         })
     }
 
@@ -371,8 +379,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.peer(|peer| {
             peer.settings
                 .as_ref()?
-                .get::<hatate_wire_qpack::QpackMaxTableCapacity, _>()
-                .copied()
+                .find::<hatate_wire_qpack::QpackMaxTableCapacity>()
         })
     }
 
@@ -384,8 +391,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.peer(|peer| {
             peer.settings
                 .as_ref()?
-                .get::<hatate_wire_qpack::QpackBlockedStreams, _>()
-                .copied()
+                .find::<hatate_wire_qpack::QpackBlockedStreams>()
         })
     }
 
@@ -549,7 +555,9 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             &headers.pseudo,
             crate::PseudoHeaders::Request(crate::protocol::WireRequest::ExtendedConnect { .. })
         ) {
-            match self.with_settings_received(|s| s.map(Selected::<T>::peer_enabled)) {
+            match self
+                .with_settings_received(|s| s.map(Selected::<T>::peer_permits_extended_connect))
+            {
                 None => return Err(EncodeHeadersError::SettingsPending),
                 Some(false) => return Err(EncodeHeadersError::ExtendedConnectNotEnabled),
                 Some(true) => {}

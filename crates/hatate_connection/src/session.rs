@@ -8,15 +8,13 @@ use core::{
 };
 
 use bytes::Bytes;
-use frunk_core::coproduct::CoprodInjector;
 use hatate_wire::{
     Role,
     error_code::ErrorCode,
     frame::{Frame, GoawayFrameType, GoawayId, SettingsFrameType},
     settings::{
-        Keyed, KeyedSetting, MaxFieldSectionSize, Setting,
-        codec::{SettingsFrame, SettingsPayload},
-        set::SettingList,
+        Keyed, KeyedSetting, MaxFieldSectionSize,
+        codec::{SettingParameter, SettingsFrame, SettingsPayload},
     },
     stream_type::Http3StreamType,
 };
@@ -38,23 +36,12 @@ use sakuya_var_int::{VarInt, VarIntField};
 use crate::{
     ConnectionComposition,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
-    protocol::{Offer, Selected, Selection, SettingList as Settings},
+    protocol::{FrameSetting, SettingList as Settings},
     qpack_table::QpackTablesOf,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
     state::{CloseReason, Closing, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
-
-type SettingItem<P> = Setting<<Settings<P> as SettingList>::Setting>;
-
-fn setting<P: Selection, T: KeyedSetting, I>(value: T) -> SettingItem<P>
-where
-    <Settings<P> as SettingList>::Setting: CoprodInjector<Keyed<T>, I>,
-{
-    Setting::Known(<Settings<P> as SettingList>::Setting::inject(Keyed::new(
-        value,
-    )))
-}
 
 /// Writes `bytes` to the critical stream of `kind` that this endpoint
 /// opened. A failure to write means the peer stopped the stream or the layer
@@ -89,32 +76,52 @@ fn stream_type_bytes(ty: VarInt) -> Vec<u8> {
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
 /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
-fn control_stream_start<P: Selection>(
+fn control_stream_start<T: ConnectionComposition>(
     maximum_table_capacity: QpackMaxTableCapacity,
     maximum_blocked_streams: QpackBlockedStreams,
-    offer: Option<Offer<P>>,
+    parts: Vec<FrameSetting<T>>,
 ) -> Vec<u8> {
-    let mut settings: Vec<SettingItem<P>> = alloc::vec![
-        setting::<P, _, _>(maximum_table_capacity),
-        setting::<P, _, _>(MaxFieldSectionSize::new(VarIntField::shortest(
-            VarInt::from_u32(crate::MAXIMUM_FIELD_SECTION_SIZE)
+    let mut settings = Vec::with_capacity(3 + parts.len());
+    let mut table = hatate_wire::settings::set::Settings::<Settings<T>>::new();
+    for (identifier, value) in [
+        keyed_parameter(maximum_table_capacity),
+        keyed_parameter(MaxFieldSectionSize::new(VarIntField::shortest(
+            VarInt::from_u32(crate::MAXIMUM_FIELD_SECTION_SIZE),
         ))),
-        setting::<P, _, _>(maximum_blocked_streams),
-    ];
-    if let Some(setting) = offer {
-        use frunk_core::coproduct::Coproduct::Inr;
-        // The three settings of the HTTP part precede all extension slots.
-        settings.push(Setting::Known(Inr(Inr(Inr(setting)))));
+        keyed_parameter(maximum_blocked_streams),
+    ] {
+        // invariant: the list of every composition holds the setting types
+        // of HTTP/3, which accept values they wrote, and each occurs once.
+        let setting = table
+            .insert(SettingParameter {
+                identifier: Value {
+                    value: identifier,
+                    metadata: (),
+                },
+                value: Value {
+                    value,
+                    metadata: (),
+                },
+            })
+            .unwrap_or_else(|_| unreachable!("the setting types of HTTP/3 accept their values"));
+        settings.push(setting);
     }
+    // The settings of HTTP/3 precede those of the parts.
+    settings.extend(parts);
     let payload =
-        SettingsPayload::<Settings<P>>::new(settings).expect("the settings do not repeat");
-    let frame: SettingsFrame<Settings<P>> =
+        SettingsPayload::<Settings<T>>::new(settings).expect("the settings do not repeat");
+    let frame: SettingsFrame<Settings<T>> =
         Frame::new(SettingsFrameType, payload).expect("the settings fit a frame");
     let mut bytes = stream_type_bytes(Http3StreamType::Control.value());
     bytes
         .sync_encode_unpin(frame)
         .unwrap_or_else(|_| unreachable!("a vector takes every byte"));
     bytes
+}
+
+/// A setting of HTTP/3 as its identifier and value are on the wire.
+fn keyed_parameter<S: KeyedSetting>(setting: S) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
+    (Keyed::new(setting).identifier(), setting.value())
 }
 
 fn goaway_frame(id: GoawayId) -> Vec<u8> {
@@ -144,7 +151,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Lo
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(start: &mut ConnectionStart<T>) -> Self {
-        LocalStreams::new(start.offer.take())
+        LocalStreams::new(core::mem::take(&mut start.settings))
     }
 }
 
@@ -164,10 +171,10 @@ pub(crate) async fn local_streams<
     W: CallFamily<C = LocalStreams<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,
-    offer: Option<Offer<Selected<T>>>,
+    settings: Vec<FrameSetting<T>>,
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
-    let Err(error) = run_local_streams(host, offer).await;
+    let Err(error) = run_local_streams(host, settings).await;
     host.with(|mut view| {
         let list_pat![_, _, _, closing] = view.needs();
         closing.fail(error);
@@ -181,7 +188,7 @@ async fn run_local_streams<
     W: CallFamily<C = LocalStreams<T>, K = Connection<T>, Q: Composition<Priority = WakePriority>>,
 >(
     host: &mut impl LentAccess<Family = W>,
-    offer: Option<Offer<Selected<T>>>,
+    settings: Vec<FrameSetting<T>>,
 ) -> Result<!, ConnectionError> {
     let capacity = host.with(|mut view| {
         let list_pat![_, _, table, _] = view.needs();
@@ -195,10 +202,10 @@ async fn run_local_streams<
     write_to(
         &mut control,
         SingleStreamKind::Control,
-        control_stream_start::<Selected<T>>(
+        control_stream_start::<T>(
             QpackMaxTableCapacity::new(VarIntField::shortest(capacity)),
             QpackBlockedStreams::new(VarIntField::shortest(crate::MAXIMUM_BLOCKED_STREAMS)),
-            offer,
+            settings,
         ),
     )
     .await?;

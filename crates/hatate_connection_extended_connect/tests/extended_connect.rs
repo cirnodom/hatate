@@ -38,7 +38,10 @@ use iku_semantics::{
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
-use nitori_driver::nitori_hetero::sum::{Sum2, Sum4};
+use nitori_driver::nitori_hetero::{
+    list::list,
+    sum::{Sum2, Sum4},
+};
 
 type Selected<L = MemoryLayer> = Composition<LayerChoices<L>>;
 type Shared<L> = Rc<RefCell<ConnectionDriver<Selected<L>>>>;
@@ -317,10 +320,39 @@ fn default_server_advertises_and_a_configured_client_does_not() {
         client,
         Role::Client,
         ConnectionConfig::default(),
-        Settings::default(),
+        list![(), Settings::default()],
     ));
     drive(&mut [&mut driver], async {});
     assert_eq!(extended_setting(&peer), None);
+}
+
+#[test]
+fn the_slot_of_the_part_decides_what_each_role_sends() {
+    let sent = |role, setting: Option<bool>| {
+        let (local, peer) = memory_layers();
+        let (mut driver, _handle) = share(ConnectionDriver::<Selected>::with_settings(
+            local,
+            role,
+            ConnectionConfig::default(),
+            list![
+                (),
+                Settings {
+                    enable_connect_protocol: setting.map(EnableConnectProtocol::new),
+                }
+            ],
+        ));
+        drive(&mut [&mut driver], async {});
+        extended_setting(&peer)
+    };
+    // The server writes the slot as it was given, and leaves it out when
+    // it is empty.
+    assert_eq!(sent(Role::Server, Some(true)), Some(1));
+    assert_eq!(sent(Role::Server, Some(false)), Some(0));
+    assert_eq!(sent(Role::Server, None), None);
+    // The client fills no slot whatever it was given.
+    assert_eq!(sent(Role::Client, Some(true)), None);
+    assert_eq!(sent(Role::Client, Some(false)), None);
+    assert_eq!(sent(Role::Client, None), None);
 }
 
 #[test]
@@ -332,9 +364,12 @@ fn a_client_setting_cannot_authorize_extended_connect_on_a_server() {
             server,
             Role::Server,
             ConnectionConfig::default(),
-            Settings {
-                enable_connect_protocol: advertised.map(EnableConnectProtocol::new),
-            },
+            list![
+                (),
+                Settings {
+                    enable_connect_protocol: advertised.map(EnableConnectProtocol::new),
+                }
+            ],
         ));
         let control = peer.open_unidirectional();
         control.write(&[0x00, 0x04, 0x02, 0x08, 0x01]);

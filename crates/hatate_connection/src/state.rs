@@ -100,7 +100,7 @@ pub struct PeerSide<T: crate::ConnectionComposition> {
     pub(crate) control: bool,
     pub(crate) qpack_encoder: bool,
     pub(crate) qpack_decoder: bool,
-    pub(crate) settings: Option<Settings<SettingList<crate::protocol::Selected<T>>>>,
+    pub(crate) settings: Option<Settings<SettingList<T>>>,
     pub(crate) goaway: Option<GoawayId>,
     pub(crate) max_push_id: Option<PushId>,
 }

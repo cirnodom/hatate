@@ -50,7 +50,7 @@ where
             Q: Composition<Priority = WakePriority>,
         >,
 {
-    let mut settings = Settings::<SettingList<crate::protocol::Selected<T>>>::new();
+    let mut settings = Settings::<SettingList<T>>::new();
     {
         let mut payload = stream.frame().into_payload();
         while payload.remaining() > 0 {
@@ -70,7 +70,7 @@ where
     host.with(|mut view| {
         let list_pat![peer, _, tables, _, _] = view.needs();
         let peer_max = settings
-            .get::<QpackMaxTableCapacity, _>()
+            .find::<QpackMaxTableCapacity>()
             .map_or(VarInt::ZERO, |setting| setting.value().get());
         tables.apply_peer_settings(peer_max);
         peer.settings = Some(settings);
