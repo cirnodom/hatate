@@ -3,7 +3,8 @@
 //! ([`RequestStreamWriter`]).
 //!
 //! A writer takes HEADERS and DATA frames one at a time
-//! ([`write_headers`](RequestStreamWriter::write_headers),
+//! ([`write_frame`](RequestStreamWriter::write_frame),
+//! [`write_headers`](RequestStreamWriter::write_headers),
 //! [`write_data`](RequestStreamWriter::write_data)). It writes what the
 //! application cannot: it encodes the field section of a HEADERS frame with
 //! QPACK, and holds what is written to the rules of HTTP/3 that its end of the
@@ -21,6 +22,7 @@
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
 mod checks;
 mod error;
+pub mod frame;
 #[cfg(test)]
 mod tests;
 
@@ -276,6 +278,21 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         self.id
     }
 
+    /// Writes one [`frame::Headers`] or [`frame::Data`] on this stream.
+    ///
+    /// The adapter selects the checks, encoding and error type. The input
+    /// is consumed even on error. Pass a reference to keep the original
+    /// headers available for a retry.
+    ///
+    /// # Errors
+    ///
+    /// See [`write_headers`](Self::write_headers) and
+    /// [`write_data`](Self::write_data). Rejection by the frame checks
+    /// leaves the writer ready to accept a different frame.
+    pub async fn write_frame<F: frame::WriteFrame<S>>(&mut self, frame: F) -> Result<(), F::Error> {
+        frame.write_to(self).await
+    }
+
     /// Writes a HEADERS frame: the head of the message, an informational
     /// response before it, or its trailers. The field section is encoded
     /// with QPACK against the connection's encoder dynamic table, streaming
@@ -287,15 +304,33 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// [`WriteRequestStreamError`]: the frame breaks a rule and is not
     /// written, the connection has ended, the stream cannot be written, or the
     /// writer was abandoned.
-    pub async fn write_headers(
+    pub async fn write_headers<H: frame::IntoHeaders>(
         &mut self,
-        headers: &Headers,
+        headers: H,
+    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>> {
+        self.write_frame(frame::Headers(headers)).await
+    }
+
+    async fn send_headers<H: frame::IntoHeaders>(
+        &mut self,
+        headers: H,
     ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>>> {
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
+        // Finish reading the source before checking the whole section.
+        // A late invalid line must not cause an earlier QPACK insertion.
+        let Headers { pseudo, fields } = headers.into_headers();
+        let headers = Headers {
+            pseudo,
+            fields: fields.into_iter().collect(),
+        };
         let request = self.method.as_ref().and_then(MethodSlot::get);
-        let next = self.checks.headers(self.stage, headers, request)?;
+        let next = self.checks.headers(self.stage, &headers, request)?;
+        let class = match &headers.pseudo {
+            PseudoHeaders::Request(pseudo) => Some(method_class(pseudo)),
+            _ => None,
+        };
         let (frame, token) = self
             .shared
             .with(|driver| driver.encode_headers(self.id, headers))
@@ -310,12 +345,10 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             .send
             .begin()
             .map_err(|failure| failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))?;
-        if let (Role::Client, PseudoHeaders::Request(pseudo), Some(slot)) =
-            (self.role, &headers.pseudo, &self.method)
-        {
+        if let (Role::Client, Some(class), Some(slot)) = (self.role, class, &self.method) {
             // The reader of the response needs it as soon as the response
             // comes, which may be before this write completes.
-            slot.set_class(method_class(pseudo));
+            slot.set_class(class);
         }
         match stream.encode_unpin(frame).await {
             Ok(_) => {
@@ -359,6 +392,17 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     ///
     /// [RFC 9114 §7.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.1
     pub async fn write_data<P, O, E>(
+        &mut self,
+        payload: P,
+    ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>, P::LengthError, E>>
+    where
+        P: EncodedLen<Length: Widen<u64>>,
+        for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+    {
+        self.write_frame(frame::Data(payload)).await
+    }
+
+    async fn send_data<P, O, E>(
         &mut self,
         payload: P,
     ) -> Result<(), WriteRequestStreamError<SendError<LayerOf<S::Choices>>, P::LengthError, E>>

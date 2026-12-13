@@ -490,7 +490,7 @@ impl<T: ConnectionChoices> ConnectionDriver<T> {
     pub(crate) fn encode_headers(
         &mut self,
         stream: StreamId,
-        headers: &Headers,
+        headers: Headers,
     ) -> Result<(HeadersFrame, Option<SectionToken>), EncodeHeadersError> {
         if let Some(end) = &self.end {
             return Err(EncodeHeadersError::ConnectionEnded(end.clone()));

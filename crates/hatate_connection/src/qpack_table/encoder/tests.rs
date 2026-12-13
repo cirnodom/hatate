@@ -1,6 +1,7 @@
 use alloc::{vec, vec::Vec};
-use core::num::NonZeroU64;
+use core::{cell::Cell, num::NonZeroU64};
 
+use bytes::buf::Chain;
 use hatate_qpack::{
     decoder_instruction::{
         Increment, InsertCountIncrement, SectionAcknowledgment, StreamCancellation,
@@ -56,8 +57,76 @@ fn allow_all_table(capacity: u32) -> EncoderTable<AllowAllPolicy> {
 struct AllowAllPolicy;
 
 impl DynamicTablePolicy for AllowAllPolicy {
-    fn should_insert(&mut self, _candidate: InsertCandidate<'_>) -> bool {
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        _candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
         true
+    }
+}
+
+struct CountCopies<'a> {
+    first: &'a [u8],
+    second: &'a [u8],
+    copies: Cell<usize>,
+}
+
+impl AsBuf for CountCopies<'_> {
+    type Buf<'a>
+        = CountedCursor<'a>
+    where
+        Self: 'a;
+
+    fn as_buf(&self) -> Self::Buf<'_> {
+        CountedCursor {
+            bytes: self.first.chain(self.second),
+            copies: &self.copies,
+        }
+    }
+}
+
+struct CountedCursor<'a> {
+    bytes: Chain<&'a [u8], &'a [u8]>,
+    copies: &'a Cell<usize>,
+}
+
+impl Buf for CountedCursor<'_> {
+    fn remaining(&self) -> usize {
+        self.bytes.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.bytes.chunk()
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.bytes.advance(count);
+    }
+
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        self.copies.set(self.copies.get() + 1);
+        self.bytes.copy_to_bytes(len)
+    }
+}
+
+struct InspectCandidate {
+    allow: bool,
+    calls: usize,
+}
+
+impl DynamicTablePolicy for InspectCandidate {
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
+        assert_eq!(candidate.name().as_buf().chunk(), b"x-");
+        assert_eq!(candidate.value().as_buf().chunk(), b"Va");
+        assert!(wire_eq(candidate.name(), b"x-key"));
+        assert!(wire_eq(candidate.value(), b"Value!"));
+        assert_eq!(candidate.entry_size(), candidate.table_capacity());
+        assert_eq!(candidate.table_used(), VarInt::ZERO);
+        self.calls += 1;
+        self.allow
     }
 }
 
@@ -139,9 +208,9 @@ fn try_insert_encodes_static_relative_and_literal_names_and_syncs_with_decoder()
 
     // Replay all instructions into DecoderTable and verify entries match.
     let mut all = Vec::new();
-    all.extend(instr1);
-    all.extend(instr2);
-    all.extend(instr3);
+    all.extend(instr1.instruction);
+    all.extend(instr2.instruction);
+    all.extend(instr3.instruction);
     Bytes::from(all)
         .sync_apply_to_decoder_unpin(&mut decoder, VarInt::from_u32(256))
         .unwrap();
@@ -274,6 +343,65 @@ fn deduplicates_unacknowledged_and_respects_allow_insert_and_policy() {
     // Duplicate in unacknowledged range is rejected.
     assert!(encoder.try_insert(b"x-ok", b"val", true).is_none());
     assert_eq!(encoder.inserted(), InsertCount::new(1));
+}
+
+#[test]
+fn insertion_checks_capacity_and_policy_before_copying_segmented_fields() {
+    let name_data = *b"x-key";
+    let value_data = *b"Value!";
+    let name = CountCopies {
+        first: &name_data[..2],
+        second: &name_data[2..],
+        copies: Cell::new(0),
+    };
+    let value = CountCopies {
+        first: &value_data[..2],
+        second: &value_data[2..],
+        copies: Cell::new(0),
+    };
+    let entry_size = 32 + name_data.len() as u32 + value_data.len() as u32;
+    let capacity = VarInt::from_u32(entry_size);
+    let mut encoder = EncoderTable::new(
+        capacity,
+        InspectCandidate {
+            allow: false,
+            calls: 0,
+        },
+    );
+    assert_eq!(encoder.apply_peer_settings(capacity), Some(capacity));
+
+    assert!(encoder.try_insert(&name, b"Value!!", true).is_none());
+    assert_eq!(encoder.policy.calls, 0);
+    assert!(encoder.try_insert(&name, &value, true).is_none());
+    assert_eq!(encoder.policy.calls, 1);
+    assert_eq!((name.copies.get(), value.copies.get()), (0, 0));
+    assert_eq!(encoder.inserted(), InsertCount::ZERO);
+    assert_eq!(encoder.size(), 0);
+
+    encoder.policy.allow = true;
+    let inserted = encoder.try_insert(&name, &value, true).unwrap();
+    let entry = encoder.entries.front().unwrap();
+    assert_eq!(entry.name.as_ptr(), inserted.name.as_ptr());
+    assert_eq!(entry.value.as_ptr(), inserted.value.as_ptr());
+    assert_eq!(encoder.size(), capacity.get());
+    assert!(encoder.has_exact(&name, &value));
+    assert!(encoder.try_insert(&name, &value, true).is_none());
+    assert_eq!(encoder.policy.calls, 2);
+    assert_eq!((name.copies.get(), value.copies.get()), (1, 1));
+    assert_eq!(encoder.inserted(), InsertCount::new(1));
+}
+
+#[test]
+fn insertion_shares_existing_bytes_with_the_table_entry() {
+    let name = Bytes::from(b"x-custom".to_vec());
+    let value = Bytes::from(b"Value".to_vec());
+    let pointers = (name.as_ptr(), value.as_ptr());
+    let mut encoder = allow_all_table(256);
+
+    assert!(encoder.try_insert(&name, &value, true).is_some());
+    drop((name, value));
+    let entry = encoder.entries.front().unwrap();
+    assert_eq!((entry.name.as_ptr(), entry.value.as_ptr()), pointers);
 }
 
 #[test]
@@ -417,7 +545,7 @@ fn relative_name_reference_to_entry_evicted_by_same_insert_decodes_cleanly() {
     // Entry 2: "x-myhdr" (7) + "ccc" (3) + 32 = 42 (uses entry 0 via relative index 1)
     let i2 = encoder.try_insert(b"x-myhdr", b"ccc", true).unwrap();
 
-    let all = [i0, i1, i2].concat();
+    let all = [i0.instruction, i1.instruction, i2.instruction].concat();
     Bytes::from(all)
         .sync_apply_to_decoder_unpin(&mut decoder, VarInt::from_u32(82))
         .unwrap();

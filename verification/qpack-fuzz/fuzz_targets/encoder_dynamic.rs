@@ -35,6 +35,7 @@ use iku_semantics::{
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use libfuzzer_sys::fuzz_target;
+use nitori_bytes::AsBuf;
 use sakuya_var_int::VarInt;
 
 type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer, FuzzPolicy>>>>;
@@ -52,7 +53,10 @@ impl Default for FuzzPolicy {
 }
 
 impl DynamicTablePolicy for FuzzPolicy {
-    fn should_insert(&mut self, candidate: InsertCandidate<'_>) -> bool {
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
         match self {
             Self::AllowAll { max_divisor } => {
                 let limit = candidate.table_capacity().get() / *max_divisor;

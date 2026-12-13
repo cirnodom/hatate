@@ -55,7 +55,7 @@ pub use request_reader::{
 };
 pub use request_writer::{
     ConnectionSpecificFieldName, DataPayloadSink, FinishRequestStreamError, RequestStreamWriter,
-    WriteRequestStreamError,
+    WriteRequestStreamError, frame,
 };
 pub use shared::{SharedConnection, SharedConnectionDriver};
 

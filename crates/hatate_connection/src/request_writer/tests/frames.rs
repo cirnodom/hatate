@@ -2,6 +2,88 @@
 use super::*;
 
 #[test]
+fn a_late_invalid_line_consumes_a_one_pass_source_but_keeps_the_writer_usable() {
+    use core::cell::Cell;
+
+    struct Request<'a> {
+        lines: &'a Cell<usize>,
+    }
+
+    impl<'a> frame::IntoHeaders for Request<'a> {
+        type Fields = impl Iterator<Item = iku_semantics::field::FieldLine> + 'a;
+
+        fn into_headers(self) -> Headers<Self::Fields> {
+            let fields = fields(&[("user-agent", "example"), ("connection", "close")]);
+            Headers {
+                pseudo: get(&[]).pseudo,
+                fields: fields
+                    .into_iter()
+                    .inspect(move |_| self.lines.set(self.lines.get() + 1)),
+            }
+        }
+    }
+
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Client);
+    let lines = Cell::new(0);
+    let result = rig.run(open.writer.write_headers(Request { lines: &lines }));
+    assert!(matches!(
+        result,
+        Err(WriteRequestStreamError::ConnectionSpecificField { .. })
+    ));
+    assert_eq!(lines.get(), 2);
+    assert!(open.written().is_empty());
+
+    let head = get(&[]);
+    rig.run(open.writer.write_headers(&head)).unwrap();
+    assert_eq!(
+        read_back(&mut rig, Role::Server, &open.written()),
+        [Seen::Headers(head)]
+    );
+}
+
+#[test]
+fn adapters_consume_owned_input_or_a_reference_and_share_the_writer_checks() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Client);
+    let head = get(&[("x-test", "borrowed")]);
+    let tail = trailers(&[("x-test", "owned")]);
+    let expected_tail = tail.clone();
+    let refused = rig.run(open.writer.write_frame(frame::Data(data(b"early"))));
+    assert!(matches!(
+        refused,
+        Err(WriteRequestStreamError::DataBeforeHead)
+    ));
+    let refused = rig.run(open.writer.write_frame(frame::Headers(response(200, &[]))));
+    assert!(matches!(
+        refused,
+        Err(WriteRequestStreamError::MisplacedPseudoHeaders { .. })
+    ));
+    assert!(open.written().is_empty());
+
+    rig.run(async {
+        open.writer
+            .write_frame(frame::Headers(&head))
+            .await
+            .unwrap();
+        open.writer
+            .write_frame(frame::Data(data(b"body")))
+            .await
+            .unwrap();
+        open.writer.write_frame(frame::Headers(tail)).await.unwrap();
+    });
+    let bytes = open.written();
+    assert_eq!(
+        read_back(&mut rig, Role::Server, &bytes),
+        [
+            Seen::Headers(head),
+            Seen::Data(b"body".to_vec()),
+            Seen::Headers(expected_tail),
+        ]
+    );
+}
+
+#[test]
 fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
     let mut rig = Rig::new();
     let mut open = rig.writer(Role::Client);

@@ -2,7 +2,7 @@ use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
 use core::task::{Context, Poll, Waker};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut, buf::IntoIter};
 use hatate_qpack::{
     decoder_instruction::{
         DecoderInstruction, Increment, InsertCountIncrement, SectionAcknowledgment,
@@ -22,6 +22,7 @@ use iku_semantics::{
     status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_bytes::AsBuf;
 use nitori_call::ReceiverAccess;
 use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
 use nitori_io::{Read, ReadChunk, Value};
@@ -61,10 +62,14 @@ impl RecordingPolicy {
 }
 
 impl DynamicTablePolicy for RecordingPolicy {
-    fn should_insert(&mut self, candidate: InsertCandidate<'_>) -> bool {
-        self.seen
-            .borrow_mut()
-            .push((candidate.name().to_vec(), candidate.value().to_vec()));
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
+        self.seen.borrow_mut().push((
+            IntoIter::new(candidate.name().as_buf()).collect(),
+            IntoIter::new(candidate.value().as_buf()).collect(),
+        ));
         self.allow
     }
 }
@@ -129,7 +134,11 @@ fn encode_payload<P: DynamicTablePolicy>(
     id: StreamId,
     headers: &Headers,
 ) -> FieldSectionPayload<Bytes, Bytes> {
-    tables.encode_headers(id, headers).unwrap().0.into_payload()
+    tables
+        .encode_headers(id, headers.clone())
+        .unwrap()
+        .0
+        .into_payload()
 }
 
 fn encode_to_bytes(payload: FieldSectionPayload<Bytes, Bytes>) -> Bytes {
@@ -191,6 +200,41 @@ fn trailers_with(extra: &[(&'static str, &'static str, FieldIndexing)]) -> Heade
         pseudo: PseudoHeaders::Trailers,
         fields,
     }
+}
+
+#[test]
+fn segmented_candidates_reach_the_policy_and_pending_literal_in_wire_order() {
+    let (mut tables, _, seen) = setup_tables(256);
+    let mut batch = Vec::new();
+    let mut references = Vec::new();
+    let pending = {
+        let name = *b"x-example";
+        let value = *b"Value";
+        tables.encode_field(
+            FlattenedField {
+                name: (&name[..3]).chain(&name[3..]),
+                value: (&value[..2]).chain(&value[2..]),
+                indexing: FieldIndexing::Allow,
+            },
+            true,
+            &mut batch,
+            &mut references,
+        )
+    };
+    let PendingLine::LiteralWithLiteralName {
+        never_index,
+        name,
+        value,
+    } = pending
+    else {
+        panic!("an unacknowledged insertion must still be sent literally");
+    };
+    assert!(!never_index);
+    assert_eq!(&name[..], b"x-example");
+    assert_eq!(&value[..], b"Value");
+    assert_eq!(&*seen.borrow(), &[(name.to_vec(), value.to_vec())]);
+    assert!(!batch.is_empty());
+    assert!(references.is_empty());
 }
 
 #[test]
@@ -337,7 +381,7 @@ fn no_insert_and_never_respect_policy_and_indexing_rules() {
         ("x-known", "one", FieldIndexing::Allow),
         ("x-name-only", "a", FieldIndexing::Allow),
     ]);
-    let _ = tables.encode_headers(stream(0), &seed);
+    let _ = tables.encode_headers(stream(0), seed);
     flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
     tables
         .encoder
@@ -487,7 +531,7 @@ fn repeated_reference_in_same_section_retains_once_and_blocks_eviction_in_same_s
         ("x-a", "1", FieldIndexing::Allow),
         ("x-b", "2", FieldIndexing::Allow),
     ]);
-    let _ = tables.encode_headers(stream(0), &seed);
+    let _ = tables.encode_headers(stream(0), seed);
     flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
     tables
         .encoder
@@ -603,7 +647,7 @@ fn reference_to_oldest_entry_only_requires_one_more_than_its_index() {
         ("x-0", "v0", FieldIndexing::Allow),
         ("x-1", "v1", FieldIndexing::Allow),
     ]);
-    let _ = tables.encode_headers(stream(0), &seed);
+    let _ = tables.encode_headers(stream(0), seed);
     flush_encoder_instructions(&mut tables, &mut decoder, peer_max);
     tables
         .encoder

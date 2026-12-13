@@ -7,7 +7,7 @@
 
 use alloc::vec::Vec;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use hatate_qpack::{
     field_line::{FieldLine, TableIndex},
     integer::{PrefixedField, PrefixedInt},
@@ -105,7 +105,7 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
     pub(crate) fn encode_headers(
         &mut self,
         stream: StreamId,
-        headers: &Headers,
+        headers: Headers,
     ) -> Result<(HeadersFrame, Option<SectionToken>), u64> {
         let allow_insert = self.encoder_instructions.can_insert();
         let mut insert_batch = Vec::new();
@@ -176,9 +176,9 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
         Ok((frame, token))
     }
 
-    fn encode_field(
+    fn encode_field<N: AsBuf, V: AsBuf>(
         &mut self,
-        field: FlattenedField,
+        field: FlattenedField<N, V>,
         allow_insert: bool,
         insert_batch: &mut Vec<u8>,
         referenced: &mut Vec<AbsoluteIndex>,
@@ -190,7 +190,13 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
         } = field;
         let (static_exact, static_name) = lookup_static(&name, &value);
         if indexing == FieldIndexing::Never {
-            return self.encode_literal_name(true, static_name, name, value, referenced);
+            return self.encode_literal_name(
+                true,
+                static_name,
+                &name,
+                retain_bytes(&value),
+                referenced,
+            );
         }
         if let Some(pos) = static_exact {
             return PendingLine::StaticIndexed(pos);
@@ -201,18 +207,25 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
         }
         if indexing == FieldIndexing::Allow
             && allow_insert
-            && let Some(octets) = self.encoder.try_insert(&name, &value, true)
+            && let Some(inserted) = self.encoder.try_insert(&name, &value, true)
         {
-            insert_batch.extend_from_slice(&octets);
+            insert_batch.extend_from_slice(&inserted.instruction);
+            return self.encode_literal_name(
+                false,
+                static_name,
+                &inserted.name,
+                inserted.value,
+                referenced,
+            );
         }
-        self.encode_literal_name(false, static_name, name, value, referenced)
+        self.encode_literal_name(false, static_name, &name, retain_bytes(&value), referenced)
     }
 
     fn encode_literal_name(
         &mut self,
         never_index: bool,
         static_name: Option<usize>,
-        name: Bytes,
+        name: &(impl AsBuf + ?Sized),
         value: Bytes,
         referenced: &mut Vec<AbsoluteIndex>,
     ) -> PendingLine {
@@ -223,7 +236,7 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
                 value,
             };
         }
-        if let Some(abs_idx) = self.encoder.find_known_name(&name) {
+        if let Some(abs_idx) = self.encoder.find_known_name(name) {
             retain_once(&mut self.encoder, referenced, abs_idx);
             return PendingLine::LiteralWithDynamicName {
                 never_index,
@@ -233,10 +246,16 @@ impl<P: DynamicTablePolicy> QpackTables<P> {
         }
         PendingLine::LiteralWithLiteralName {
             never_index,
-            name,
+            name: retain_bytes(name),
             value,
         }
     }
+}
+
+// A pending literal can outlive both this iteration step and the source.
+fn retain_bytes(data: &(impl AsBuf + ?Sized)) -> Bytes {
+    let mut cursor = data.as_buf();
+    cursor.copy_to_bytes(cursor.remaining())
 }
 
 fn retain_once<P>(

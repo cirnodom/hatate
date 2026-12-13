@@ -375,20 +375,28 @@ impl<P> EncoderTable<P> {
     }
 }
 
+/// The instruction and the bytes shared with the pending literal. The
+/// newly inserted entry cannot be referenced by this field section yet.
+pub(super) struct Insertion {
+    pub(super) instruction: Vec<u8>,
+    pub(super) name: Bytes,
+    pub(super) value: Bytes,
+}
+
 impl<P: DynamicTablePolicy> EncoderTable<P> {
     /// Attempts to insert `(name, value)` into the dynamic table if
     /// `allow_insert` is `true`, space is available without evicting any
     /// referenced entry, the policy approves, and the resulting encoder
     /// instruction fits the peer's `EncoderStreamLimits`.
     ///
-    /// Returns the encoded instruction octets on success; returns `None` and
+    /// Returns the instruction and shared field bytes on success. Returns `None` and
     /// leaves the table completely unmodified otherwise.
-    pub(crate) fn try_insert(
+    pub(super) fn try_insert(
         &mut self,
-        name: &[u8],
-        value: &[u8],
+        name: &(impl AsBuf + ?Sized),
+        value: &(impl AsBuf + ?Sized),
         allow_insert: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Insertion> {
         if !allow_insert || self.capacity.get() < MIN_USEFUL_CAPACITY {
             return None;
         }
@@ -396,8 +404,12 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
         if self.has_exact(name, value) {
             return None;
         }
-        let entry_size_u64 = (name.len() as u64)
-            .checked_add(value.len() as u64)?
+        let mut name_bytes = name.as_buf();
+        let mut value_bytes = value.as_buf();
+        let name_len = name_bytes.remaining();
+        let value_len = value_bytes.remaining();
+        let entry_size_u64 = (name_len as u64)
+            .checked_add(value_len as u64)?
             .checked_add(ENTRY_OVERHEAD)?;
         let entry_size = VarInt::try_from(entry_size_u64).ok()?;
         if entry_size_u64 > self.capacity.get() {
@@ -429,7 +441,9 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
         }
 
         let peer_max = self.peer_max_capacity?;
-        let instruction = self.build_insert_instruction(name, value)?;
+        let name = name_bytes.copy_to_bytes(name_len);
+        let value = value_bytes.copy_to_bytes(value_len);
+        let instruction = self.build_insert_instruction(&name, &value)?;
         let mut encoded = Vec::new();
         encoded
             .sync_write_encoder_instruction_unpin(
@@ -449,14 +463,18 @@ impl<P: DynamicTablePolicy> EncoderTable<P> {
         let absolute_index = AbsoluteIndex::new(self.inserted.get());
         self.entries.push_back(EncoderEntry {
             absolute_index,
-            name: Bytes::copy_from_slice(name),
-            value: Bytes::copy_from_slice(value),
+            name: name.clone(),
+            value: value.clone(),
             size: entry_size_u64,
             ref_count: 0,
         });
         self.size += entry_size_u64;
         self.inserted = next_inserted;
-        Some(encoded)
+        Some(Insertion {
+            instruction: encoded,
+            name,
+            value,
+        })
     }
 
     fn build_insert_instruction<'a>(

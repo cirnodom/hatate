@@ -59,7 +59,7 @@ use crate::{
 // Compare exactly the bytes that will be written. Domain equality may
 // ignore case or normalize a spelling that QPACK must distinguish.
 // Each candidate borrows a fresh cursor, without joining its chunks.
-fn wire_eq(data: &(impl AsBuf + ?Sized), mut entry: &[u8]) -> bool {
+pub(crate) fn wire_eq(data: &(impl AsBuf + ?Sized), mut entry: &[u8]) -> bool {
     let mut cursor = data.as_buf();
     if cursor.remaining() != entry.len() {
         return false;

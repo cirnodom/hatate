@@ -23,6 +23,7 @@ use hatate_connection::{
 };
 use hatate_wire::Role;
 use iku_semantics::method::Method;
+use nitori_bytes::AsBuf;
 use nitori_io::ReadChunkHostExt as _;
 use sakuya_var_int::VarInt;
 
@@ -38,7 +39,10 @@ struct CustomSendPolicy {
 }
 
 impl DynamicTablePolicy for CustomSendPolicy {
-    fn should_insert(&mut self, _candidate: InsertCandidate<'_>) -> bool {
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        _candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
         self.seen += 1;
         self.seen >= 2
     }

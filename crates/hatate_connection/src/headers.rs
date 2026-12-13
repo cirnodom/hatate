@@ -38,6 +38,9 @@ use crate::{
 /// The content of one HEADERS frame: its pseudo-header fields, and the fields
 /// after them ([RFC 9114 §4.1], [RFC 9114 §4.3]).
 ///
+/// A reader provides an ordered [`FieldSection`]. When writing, `F` can also
+/// be a one-pass source of ordinary field lines.
+///
 /// The names of the fields are lowercase ([RFC 9114 §4.2]), and a field that
 /// is connection-specific is not among them, except `te` with the only value
 /// `trailers` in a request.
@@ -46,12 +49,12 @@ use crate::{
 /// [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 /// [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Headers {
+pub struct Headers<F = FieldSection> {
     /// The pseudo-header fields, by the kind of message the frame is the
     /// head or the trailers of.
     pub pseudo: PseudoHeaders,
     /// The fields after the pseudo-header fields.
-    pub fields: FieldSection,
+    pub fields: F,
 }
 
 /// The pseudo-header fields of a HEADERS frame, which the frame has by the
@@ -358,9 +361,9 @@ impl From<&ResponseHead> for Headers {
 /// A field entry flattened from [`Headers`]: pseudo-header fields first (with
 /// [`FieldIndexing::Allow`]), followed by the regular fields with their
 /// configured indexing policy.
-pub(crate) struct FlattenedField {
-    pub(crate) name: Bytes,
-    pub(crate) value: Bytes,
+pub(crate) struct FlattenedField<N = Bytes, V = Bytes> {
+    pub(crate) name: N,
+    pub(crate) value: V,
     pub(crate) indexing: FieldIndexing,
 }
 
@@ -369,7 +372,7 @@ pub(crate) struct FlattenedField {
 /// [`encode_response_headers`](crate::head::encode_response_headers), and
 /// [`encode_trailers`](crate::head::encode_trailers): pseudo-headers first (with
 /// [`FieldIndexing::Allow`]), then `headers.fields`.
-pub(crate) fn flatten_headers(headers: &Headers) -> Vec<FlattenedField> {
+pub(crate) fn flatten_headers(headers: Headers) -> Vec<FlattenedField> {
     let mut out = Vec::with_capacity(5 + headers.fields.len());
     let mut push_pseudo = |name: &'static [u8], value: Bytes| {
         out.push(FlattenedField {
@@ -442,10 +445,10 @@ pub(crate) fn flatten_headers(headers: &Headers) -> Vec<FlattenedField> {
         }
         PseudoHeaders::Trailers => {}
     }
-    for line in headers.fields.iter() {
+    for line in headers.fields {
         out.push(FlattenedField {
-            name: line.name.clone().into_bytes(),
-            value: line.value.clone().into_bytes(),
+            name: line.name.into_bytes(),
+            value: line.value.into_bytes(),
             indexing: line.indexing,
         });
     }

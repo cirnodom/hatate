@@ -400,6 +400,7 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
         QpackConfig,
         test_support::{MemoryLayer, memory_layers},
     };
+    use nitori_bytes::AsBuf;
 
     // Custom ConnectionChoices relying on associated type default NameListPolicy,
     // without implementing Clone/Debug/PartialEq/Eq/Default on itself.
@@ -416,7 +417,10 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
     // Custom choices with a !Clone policy and capped encoder_table_capacity.
     struct NonClonePolicy;
     impl DynamicTablePolicy for NonClonePolicy {
-        fn should_insert(&mut self, _candidate: InsertCandidate<'_>) -> bool {
+        fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+            &mut self,
+            _candidate: InsertCandidate<'_, N, V>,
+        ) -> bool {
             false
         }
     }

@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
+use bytes::buf::IntoIter;
 use common::{
     response_headers,
     spy::{
@@ -25,6 +26,7 @@ use hatate_qpack::{
 };
 use hatate_wire::Role;
 use iku_semantics::field::FieldIndexing;
+use nitori_bytes::AsBuf;
 use sakuya_var_int::VarInt;
 
 #[test]
@@ -253,11 +255,19 @@ struct SecondHitPolicy {
 }
 
 impl DynamicTablePolicy for SecondHitPolicy {
-    fn should_insert(&mut self, candidate: InsertCandidate<'_>) -> bool {
-        if candidate.name() != b"x-twice" {
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
+        const NAME: &[u8] = b"x-twice";
+        let name = IntoIter::new(candidate.name().as_buf());
+        if !name.eq(NAME.iter().copied()) {
             return false;
         }
-        let key = (candidate.name().to_vec(), candidate.value().to_vec());
+        let key = (
+            NAME.to_vec(),
+            IntoIter::new(candidate.value().as_buf()).collect(),
+        );
         let count = self.counts.entry(key).or_insert(0);
         *count += 1;
         *count >= 2
