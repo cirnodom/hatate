@@ -557,6 +557,63 @@ fn a_response_that_waits_is_woken_by_the_insertions() {
 }
 
 #[test]
+fn dropping_one_woken_response_keeps_the_other_readable() {
+    let mut played = played(Role::Client);
+    let peer = Peer::open(&played);
+    let (first_reader, _first_writer, first_raw) = opened_request(&mut played);
+    let (second_reader, _second_writer, second_raw) = opened_request(&mut played);
+    let head = with_trailer_entry(&[0xd9]);
+    first_raw.send.write(&head);
+    second_raw.send.write(&head);
+    let decoder = decoder_stream(&mut played);
+    assert_eq!(decoder.read_available(), [0x03]);
+
+    let (first_counter, first_waker) = counting();
+    let (second_counter, second_waker) = counting();
+    let mut first = reading(first_reader);
+    let mut second = reading(second_reader);
+    let mut first_cx = Context::from_waker(&first_waker);
+    let mut second_cx = Context::from_waker(&second_waker);
+    assert!(first.as_mut().poll(&mut first_cx).is_pending());
+    assert!(second.as_mut().poll(&mut second_cx).is_pending());
+    assert_eq!(woken(&first_counter), 0);
+    assert_eq!(woken(&second_counter), 0);
+
+    peer.send(&trailer_entry());
+    played.settle();
+    assert!(woken(&first_counter) > 0, "the insertion wakes stream 0");
+    assert!(woken(&second_counter) > 0, "the insertion wakes stream 4");
+    // The read owns its reader. Abandon it after the wake and before it can
+    // read or acknowledge the field section.
+    drop(first);
+    assert_eq!(
+        first_raw.send.stopped(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+    assert_eq!(second_raw.send.stopped(), None);
+    let Poll::Ready((Ok(Seen::Headers(head)), _second_reader)) =
+        second.as_mut().poll(&mut second_cx)
+    else {
+        panic!("the response on stream 4 is read");
+    };
+    assert_eq!(field(&head.fields, "x-t"), Some(b"v".to_vec()));
+    assert_eq!(status_of(head), 200);
+
+    played.settle();
+    let written = decoder.read_available();
+    // Cancel stream 0 and acknowledge only stream 4. If the decoder tells
+    // the encoder of the insertion separately, it does so before the ack.
+    assert!(
+        matches!(
+            written.as_slice(),
+            [0x40, 0x84] | [0x01, 0x40, 0x84] | [0x40, 0x01, 0x84]
+        ),
+        "expected cancellation of stream 0 and acknowledgment of stream 4: {written:?}"
+    );
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
 fn a_response_that_waits_is_woken_by_the_end_of_the_connection() {
     let mut played = played(Role::Client);
     let _peer = Peer::open(&played);

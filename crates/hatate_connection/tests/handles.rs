@@ -406,6 +406,35 @@ fn every_task_that_waits_to_accept_is_woken_by_a_request() {
 }
 
 #[test]
+fn cancelling_a_woken_accept_leaves_the_request_for_another_waiter() {
+    let mut played = played(Role::Server);
+    let handle = played.driver.handle();
+    let (first_count, first_waker) = counting();
+    let (second_count, second_waker) = counting();
+    let mut first = Box::pin(handle.accept_request());
+    let mut second = pin!(handle.accept_request());
+    let mut first_cx = Context::from_waker(&first_waker);
+    let mut second_cx = Context::from_waker(&second_waker);
+    assert!(first.as_mut().poll(&mut first_cx).is_pending());
+    assert!(second.as_mut().poll(&mut second_cx).is_pending());
+    assert_eq!(woken(&first_count), 0);
+    assert_eq!(woken(&second_count), 0);
+
+    let raw = played.peer.open_bidirectional();
+    raw.send.write(&get_request_bytes());
+    played.settle();
+    assert!(woken(&first_count) > 0);
+    assert!(woken(&second_count) > 0);
+    drop(first);
+    let Poll::Ready(Ok(request)) = second.as_mut().poll(&mut second_cx) else {
+        panic!("the second waiter gets the pending request");
+    };
+    assert_eq!(request.receive.id(), raw.send.stream_id());
+    assert_eq!(request.send.id(), raw.send.stream_id());
+    assert!(poll_once(&mut pin!(handle.accept_request())).is_pending());
+}
+
+#[test]
 fn every_task_that_waits_to_open_a_stream_is_woken_when_the_peer_allows_more() {
     let mut pair = pair();
     let client = pair.client.handle();

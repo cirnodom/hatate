@@ -1,11 +1,20 @@
-//! The instructions of the peer's QPACK streams that do not fit what this
-//! endpoint's tables are: its encoder uses no dynamic table, and the table of
-//! its decoder starts with the capacity 0 and may be set to 4096 (RFC 9204
-//! §3.2, §4.3, §4.4). The instructions that do fit are in `qpack_dynamic`.
+//! Failures on the peer's QPACK streams and their effect on blocked requests.
+//! This endpoint's encoder uses no dynamic table, and its decoder's table
+//! starts with capacity 0 and may be set to 4096 (RFC 9204 §3.2, §4.3, §4.4).
 mod common;
 
-use common::{CONTROL_WITH_SETTINGS, played};
-use hatate_connection::test_support::MemorySendStream;
+use std::task::{Context, Poll};
+
+use common::{
+    CONTROL_WITH_SETTINGS, counting, played,
+    qpack::{CAPACITY_220, accepted, blocked_request, reading},
+    woken,
+};
+use hatate_connection::{
+    ReadRequestStreamError,
+    error::{ConnectionEnd, ConnectionError},
+    test_support::MemorySendStream,
+};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_qpack::QpackErrorCode;
 
@@ -89,6 +98,76 @@ fn an_insertion_into_a_table_of_no_capacity_is_a_qpack_encoder_stream_error() {
             Some(ENCODER_STREAM_ERROR),
             "{instruction:?}"
         );
+    }
+}
+
+#[test]
+fn an_unreadable_encoder_instruction_ends_all_blocked_requests() {
+    blocked_requests_end_when_the_encoder_stream_fails(ENCODER_STREAM_ERROR, |encoder| {
+        // Eight bits of Huffman padding are invalid.
+        encoder.write(&[0xff]);
+    });
+}
+
+#[test]
+fn the_encoder_stream_ending_inside_an_instruction_is_h3_closed_critical_stream() {
+    blocked_requests_end_when_the_encoder_stream_fails(
+        ErrorCode::H3_CLOSED_CRITICAL_STREAM,
+        MemorySendStream::end,
+    );
+}
+
+fn blocked_requests_end_when_the_encoder_stream_fails(
+    code: ErrorCode,
+    fail: impl FnOnce(&MemorySendStream),
+) {
+    let mut played = played(Role::Server);
+    let _control = played.peer_stream(&CONTROL_WITH_SETTINGS);
+    let encoder = played.peer_stream(&[0x02]);
+    encoder.write(&CAPACITY_220);
+    let requests = [
+        played.peer.open_bidirectional(),
+        played.peer.open_bidirectional(),
+    ];
+    let mut waiting = requests.each_ref().map(|raw| {
+        raw.send.write(&blocked_request());
+        let (reader, writer) = accepted(&mut played).expect("the request stream is given");
+        (reading(reader), counting(), writer)
+    });
+    for (read, (_, waker), _) in &mut waiting {
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
+    }
+
+    // Insert With Name Reference to static :path, with a one-octet Huffman
+    // value that has yet to arrive.
+    encoder.write(&[0xc1, 0x81]);
+    assert!(!played.settle());
+    assert_eq!(played.closed_with(), None);
+    for (_, (counter, _), _) in &waiting {
+        assert_eq!(woken(counter), 0);
+    }
+
+    fail(&encoder);
+    assert!(played.settle());
+    assert_eq!(played.closed_with(), Some(code));
+    let expected = ConnectionEnd::Failed {
+        error: ConnectionError::QpackEncoderStream { code },
+    };
+    assert_eq!(played.end.as_ref(), Some(&expected));
+    for (index, (_, (counter, _), _)) in waiting.iter().enumerate() {
+        assert!(woken(counter) > 0, "request {index} was not woken");
+    }
+    for (index, (read, (_, waker), _)) in waiting.iter_mut().enumerate() {
+        let Poll::Ready((Err(ReadRequestStreamError::ConnectionEnded { source }), _reader)) =
+            read.as_mut().poll(&mut Context::from_waker(waker))
+        else {
+            panic!("request {index} should report the end of the connection");
+        };
+        assert_eq!(source.end, expected, "request {index}");
     }
 }
 

@@ -8,9 +8,11 @@ use std::task::Poll;
 use common::{
     Seen, played,
     qpack::{Peer, accepted, decoder_stream, headers_frame, opened_request, read_step, static_get},
+    read_frame, read_head, request_of, response_headers, run,
 };
-use hatate_connection::ReadRequestStreamError;
+use hatate_connection::{ReadRequestStreamError, quic::SendStream};
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
+use iku_semantics::method::Method;
 use sakuya_var_int::VarInt;
 
 #[test]
@@ -48,6 +50,48 @@ fn a_request_stream_the_peer_resets_before_its_first_frame_is_cancelled() {
     played.settle();
     let decoder = decoder_stream(&mut played);
     assert_eq!(decoder.read_available(), [0x03, 0x40]);
+    assert_eq!(played.closed_with(), None);
+}
+
+#[test]
+fn a_request_reset_before_any_bytes_does_not_block_the_next_request() {
+    let mut played = played(Role::Server);
+    let _peer = Peer::open(&played);
+    let mut first = played.peer.open_bidirectional();
+    first.send.reset(ErrorCode::H3_INTERNAL_ERROR);
+    let second = played.peer.open_bidirectional();
+    second.send.write(&static_get());
+    second.send.end();
+
+    let (mut reader, mut writer) = accepted(&mut played).expect("the second request is given");
+    assert_eq!(reader.id(), second.send.stream_id());
+    assert!(
+        accepted(&mut played).is_none(),
+        "only the second request is given"
+    );
+    assert_eq!(
+        first.receive.reset_code(),
+        Some(ErrorCode::H3_REQUEST_CANCELLED)
+    );
+
+    run(
+        &mut [&mut played.driver],
+        vec![Box::pin(async {
+            let head = request_of(read_head(&mut reader).await);
+            assert_eq!(head.method(), &Method::GET);
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Seen::End);
+            writer
+                .write_headers(&response_headers(200, &[]))
+                .await
+                .unwrap();
+            writer.finish().unwrap();
+        })],
+    );
+    assert!(second.receive.finished());
+
+    let decoder = decoder_stream(&mut played);
+    assert_eq!(decoder.read_available(), [0x03, 0x40]);
+    assert!(played.end.is_none());
     assert_eq!(played.closed_with(), None);
 }
 
