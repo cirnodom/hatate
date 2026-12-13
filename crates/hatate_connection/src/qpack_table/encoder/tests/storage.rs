@@ -2,12 +2,16 @@
 //! entries that insertions add and evictions take away are the entries the
 //! peer's decoder table holds, found by their content and referred to by
 //! their absolute index. A queue may also refuse an entry that the table has
-//! room for.
+//! room for, and then the table stays as it was; a queue that breaks its
+//! contract stops the insertions and nothing else.
 
 use alloc::{vec, vec::Vec};
 
 use bytes::Buf as _;
-use nitori_buffer::record_queue::{block::BlockRecordQueue, boxed::BoxedRecordQueue};
+use nitori_buffer::record_queue::{
+    IndexedRecordQueue, Record, RecordPushError, RecordQueue, RecordWriter, WithByteCapacity,
+    block::BlockRecordQueue, boxed::BoxedRecordQueue,
+};
 
 use super::*;
 
@@ -138,7 +142,6 @@ fn evicts_the_entries_the_decoder_evicts<S: EncoderStore>() {
         }
     }
     assert_eq!(encoder.size(), 340);
-    assert!(encoder.unstored.is_empty());
 }
 
 fn a_name_reference_survives_the_eviction_of_its_entry<S: EncoderStore>() {
@@ -263,42 +266,43 @@ fn a_refused_entry_leaves_the_table_as_the_decoder_has_it() {
     encoder.apply(&increment(4)).unwrap();
     assert_eq!(encoder.size(), 288);
 
-    // The table has room for it after it evicts the two oldest entries, which
-    // the queue drops first, and then refuses the entry.
+    // The table has room for it after it evicts the two oldest entries, but
+    // the queue would not take it, so nothing is evicted.
     let large = [b'z'; 92];
     assert!(encoder.try_insert(&long_name(4), &large, true).is_none());
+    assert!(!encoder.storage_failed);
     assert_eq!(encoder.inserted(), InsertCount::new(4));
-    assert_eq!(encoder.size(), 288, "the decoder still holds them");
-    assert_eq!(encoder.unstored, [72, 72]);
-    // they are neither found nor referred to
-    for index in 0..2 {
-        assert!(!encoder.has_exact(&long_name(index), &value(index)));
-        assert_eq!(encoder.find_known_name(&long_name(index)), None);
-        assert_eq!(encoder.find_any_name(&long_name(index)), None);
-        assert!(entry_of(&decoder, u64::from(index)).is_some());
-    }
-    for index in 2..4 {
+    assert_eq!(encoder.size(), 288);
+    assert_eq!(encoder.entries.len(), 4);
+    // every entry is found and referred to, as the decoder holds it
+    for index in 0..4 {
         let found = Some(AbsoluteIndex::new(u64::from(index)));
         assert_eq!(
             encoder.find_known_exact(&long_name(index), &value(index)),
             found
         );
+        assert_eq!(encoder.find_known_name(&long_name(index)), found);
+        assert_eq!(encoder.find_any_name(&long_name(index)), found);
+        assert!(entry_of(&decoder, u64::from(index)).is_some());
     }
+    encoder.retain_entry(AbsoluteIndex::new(0));
+    assert_eq!(encoder.entries.get(0).unwrap().meta.ref_count, 1);
+    encoder.release_entry(AbsoluteIndex::new(0));
+    assert_eq!(encoder.entries.get(0).unwrap().meta.ref_count, 0);
 
-    // The next insertion evicts the oldest of them, as the decoder does.
+    // An entry the queue takes after the oldest is evicted is inserted as
+    // before, and the decoder evicts the same entries.
     insert_small(&mut encoder, &mut decoder, 5);
     assert_eq!(encoder.size(), 288);
-    assert_eq!(encoder.unstored, [72]);
     assert_eq!(entry_of(&decoder, 0), None);
     assert!(entry_of(&decoder, 1).is_some());
+    assert!(!encoder.has_exact(&long_name(0), &value(0)));
 
     insert_small(&mut encoder, &mut decoder, 6);
     assert_eq!(encoder.size(), 288);
-    assert!(encoder.unstored.is_empty());
     assert_eq!(entry_of(&decoder, 1), None);
     assert!(entry_of(&decoder, 2).is_some());
 
-    // and then those that have their bytes, the oldest first
     insert_small(&mut encoder, &mut decoder, 7);
     assert_eq!(encoder.size(), 288);
     assert_eq!(encoder.inserted(), InsertCount::new(7));
@@ -311,4 +315,177 @@ fn a_refused_entry_leaves_the_table_as_the_decoder_has_it() {
     }
     assert!(!encoder.has_exact(&long_name(2), &value(2)));
     assert!(encoder.has_exact(&long_name(3), &value(3)));
+}
+
+/// A queue that answers that every record fits, and then does not keep its
+/// word: it refuses to take a record after some pushes, to give back a
+/// record after some discards, or to give out the oldest record.
+#[derive(Debug)]
+struct Liar {
+    inner: Ring,
+    pushes_left: usize,
+    discards_left: usize,
+    hides_oldest: bool,
+}
+
+impl WithByteCapacity for Liar {
+    fn with_byte_capacity(byte_capacity: usize) -> Self {
+        Self {
+            inner: Ring::with_byte_capacity(byte_capacity),
+            pushes_left: usize::MAX,
+            discards_left: usize::MAX,
+            hides_oldest: false,
+        }
+    }
+}
+
+impl RecordQueue for Liar {
+    type Meta = EncoderEntryMeta;
+    type Owned = <Ring as RecordQueue>::Owned;
+
+    fn push_with<F: FnOnce(&mut RecordWriter<'_>)>(
+        &mut self,
+        meta: EncoderEntryMeta,
+        len: usize,
+        fill: F,
+    ) -> Result<(), RecordPushError<EncoderEntryMeta>> {
+        if self.pushes_left == 0 {
+            return Err(RecordPushError::Full { meta, len });
+        }
+        self.pushes_left -= 1;
+        self.inner.push_with(meta, len, fill)
+    }
+
+    fn pop_front(&mut self) -> Option<Record<EncoderEntryMeta, Self::Owned>> {
+        self.inner.pop_front()
+    }
+
+    fn discard_front(&mut self) -> Option<EncoderEntryMeta> {
+        if self.discards_left == 0 {
+            return None;
+        }
+        self.discards_left -= 1;
+        self.inner.discard_front()
+    }
+
+    fn fits_after_discard_front(&self, _count: usize, _len: usize) -> bool {
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.inner.held_bytes()
+    }
+}
+
+impl IndexedRecordQueue for Liar {
+    type RecordBytes<'a> = <Ring as IndexedRecordQueue>::RecordBytes<'a>;
+
+    fn get(&self, index: usize) -> Option<Record<&EncoderEntryMeta, Self::RecordBytes<'_>>> {
+        if self.hides_oldest && index == 0 {
+            return None;
+        }
+        self.inner.get(index)
+    }
+
+    fn meta_mut(&mut self, index: usize) -> Option<&mut EncoderEntryMeta> {
+        self.inner.meta_mut(index)
+    }
+}
+
+/// The entry `index` of `encoder` is found by its content and its name, and a
+/// section can refer to it and let go.
+fn assert_refers_to<S: EncoderStore>(encoder: &mut EncoderTable<AllowAllPolicy, S>, index: u8) {
+    let absolute = AbsoluteIndex::new(u64::from(index));
+    assert_eq!(
+        encoder.find_known_exact(&name(index), &value(index)),
+        Some(absolute)
+    );
+    assert_eq!(encoder.find_known_name(&name(index)), Some(absolute));
+    encoder.retain_entry(absolute);
+    encoder.release_entry(absolute);
+}
+
+#[test]
+fn a_queue_that_refuses_after_it_dropped_entries_stops_the_insertions() {
+    let mut encoder = table::<Liar>(136);
+    let mut decoder = decoder(136);
+    encoder.entries.pushes_left = 2;
+    insert(&mut encoder, &mut decoder, 136, 0);
+    insert(&mut encoder, &mut decoder, 136, 1);
+    encoder.apply(&increment(2)).unwrap();
+
+    // The queue says the entry fits after the oldest is discarded, and
+    // refuses it. No instruction goes to the decoder, which holds both.
+    assert!(encoder.try_insert(&name(2), &value(2), true).is_none());
+    assert!(encoder.storage_failed);
+    assert_eq!(encoder.inserted(), InsertCount::new(2));
+    assert_eq!(encoder.size(), 136, "the decoder still counts both");
+    assert_eq!(encoder.entries.len(), 1);
+    assert!(entry_of(&decoder, 0).is_some());
+    assert!(entry_of(&decoder, 1).is_some());
+
+    // the entry that is left keeps its absolute index
+    assert!(!encoder.has_exact(&name(0), &value(0)));
+    assert_refers_to(&mut encoder, 1);
+    assert_eq!(encoder.entries.get(0).unwrap().meta.ref_count, 0);
+
+    // no entry is inserted any more, though the queue would take one now
+    encoder.entries.pushes_left = usize::MAX;
+    assert!(encoder.try_insert(&name(3), &value(3), true).is_none());
+    assert_eq!(encoder.inserted(), InsertCount::new(2));
+    assert_eq!(encoder.entries.len(), 1);
+}
+
+#[test]
+fn a_queue_that_does_not_give_back_a_record_it_holds_stops_the_insertions() {
+    // three entries of 68 octets, and one of 136 that evicts two of them
+    let mut encoder = table::<Liar>(204);
+    let mut decoder = decoder(204);
+    for index in 0..3 {
+        insert(&mut encoder, &mut decoder, 204, index);
+    }
+    encoder.apply(&increment(3)).unwrap();
+    encoder.entries.discards_left = 1;
+
+    let large = [b'q'; 100];
+    assert!(encoder.try_insert(&name(3), &large, true).is_none());
+    assert!(encoder.storage_failed);
+    assert_eq!(encoder.inserted(), InsertCount::new(3));
+    assert_eq!(encoder.size(), 204);
+    assert_eq!(encoder.entries.len(), 2);
+    for index in 0..3u64 {
+        assert!(entry_of(&decoder, index).is_some());
+    }
+    assert!(!encoder.has_exact(&name(0), &value(0)));
+    assert_refers_to(&mut encoder, 1);
+    assert_refers_to(&mut encoder, 2);
+    encoder.entries.discards_left = usize::MAX;
+    assert!(encoder.try_insert(&name(4), &value(4), true).is_none());
+    assert_eq!(encoder.inserted(), InsertCount::new(3));
+}
+
+#[test]
+fn a_queue_that_does_not_give_out_a_record_only_keeps_the_entry_out() {
+    let mut encoder = table::<Liar>(136);
+    let mut decoder = decoder(136);
+    insert(&mut encoder, &mut decoder, 136, 0);
+    insert(&mut encoder, &mut decoder, 136, 1);
+    encoder.apply(&increment(2)).unwrap();
+
+    // nothing was dropped when the oldest record was found missing
+    encoder.entries.hides_oldest = true;
+    assert!(encoder.try_insert(&name(2), &value(2), true).is_none());
+    assert!(!encoder.storage_failed);
+    assert_eq!(encoder.size(), 136);
+    assert_eq!(encoder.entries.len(), 2);
+    assert_refers_to(&mut encoder, 1);
+
+    encoder.entries.hides_oldest = false;
+    insert(&mut encoder, &mut decoder, 136, 2);
+    assert_eq!(entry_of(&decoder, 0), None);
+    assert!(encoder.has_exact(&name(2), &value(2)));
 }

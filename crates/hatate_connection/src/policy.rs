@@ -151,15 +151,19 @@ impl<N: AsBuf + ?Sized, V: AsBuf + ?Sized> fmt::Debug for InsertCandidate<'_, N,
 ///
 /// The encoder consults [`should_insert`](Self::should_insert) only for fields
 /// whose indexing permits dynamic table insertion (`FieldIndexing::Allow`),
-/// and only when the dynamic table and encoder stream
-/// currently have room for an immediate insertion. Fields marked `NoInsert` or
+/// and only when the dynamic table and its storage have room for the entry
+/// once the entries to evict are gone. Approval does not guarantee the
+/// insertion: it does not happen if the instruction does not fit the encoder
+/// stream limits, or if the storage fails to take the entry. Fields marked `NoInsert` or
 /// `Never` never call the policy. The callback runs while the encoder
 /// borrows the shared connection and must not reenter that connection.
 pub trait DynamicTablePolicy {
     /// Returns `true` if `candidate` should be inserted into the dynamic table.
     ///
-    /// Called only when the dynamic table and encoder stream currently have
-    /// capacity for an immediate insertion.
+    /// Called only when the dynamic table and its storage have room for an
+    /// immediate insertion. After the policy agrees, the insertion can still
+    /// not happen: the instruction may not fit the encoder stream limits, or the
+    /// storage may fail to take the entry.
     fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
         &mut self,
         candidate: InsertCandidate<'_, N, V>,

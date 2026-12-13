@@ -30,11 +30,28 @@ pub trait ConnectionChoices: 'static {
     /// this queue, one record per entry, the name followed by the value, so
     /// that an entry holds nothing of the allocation its field arrived in. The
     /// queue is built for the table capacity negotiated with the peer, as its
-    /// byte capacity, when the connection learns the capacity; the encoder
-    /// does not insert an entry the queue refuses, and writes the field as a
-    /// literal. The default [`RingRecordQueue`] keeps the entries in one
-    /// buffer that grows up to the table capacity; it takes every entry the
-    /// table has room for.
+    /// byte capacity, when the connection learns the capacity.
+    ///
+    /// Before an insertion evicts any entry, the encoder asks the queue,
+    /// with [`fits_after_discard_front`](RecordQueue::fits_after_discard_front),
+    /// whether the new entry fits once the entries to evict are discarded. If
+    /// it does not, the encoder neither evicts nor inserts, leaves the table
+    /// as it was, and writes the field as a literal.
+    ///
+    /// The default [`RingRecordQueue`] keeps the entries in one buffer that
+    /// grows up to the table capacity; whenever the table has room for an
+    /// entry, it takes the entry. A [`BlockRecordQueue`] counts each block in
+    /// full, so its block size should not be larger than the table capacity
+    /// (otherwise not even one entry is stored), and it reads a record by
+    /// position in time linear in the number of its records, so that
+    /// looking an entry up in the encoder slows down as the table holds more
+    /// entries.
+    ///
+    /// A queue must answer `fits_after_discard_front` as
+    /// [`push_with`](RecordQueue::push_with) would. One that does not can make
+    /// the encoder stop inserting entries; it does not make it panic.
+    ///
+    /// [`BlockRecordQueue`]: nitori_buffer::record_queue::block::BlockRecordQueue
     type EncoderTableStorage: RecordQueue<Meta = EncoderEntryMeta>
         + IndexedRecordQueue
         + WithByteCapacity

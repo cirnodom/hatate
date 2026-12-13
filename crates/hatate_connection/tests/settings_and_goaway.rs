@@ -473,3 +473,196 @@ fn encoder_table_storage_chosen_by_the_choices_is_built_for_the_negotiated_capac
         expected
     );
 }
+
+#[test]
+fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use common::{
+        Connection, Task, accept, poll_once, read_all, response_headers,
+        spy::{SpyLayer, decode_encoder_instructions, first_headers_prefix_and_lines, make_req},
+        yield_now,
+    };
+    use hatate_connection::{
+        ConnectionConfig, ConnectionDriver, ConnectionHandle, EncoderEntryMeta, LayerChoices,
+        NameListPolicy, QpackConfig, SharedConnectionDriver, quic::BidirectionalStream,
+    };
+    use hatate_qpack::{
+        encoder_instruction::EncoderInstruction,
+        field_line::{FieldLine as WireFieldLine, TableIndex},
+    };
+    use iku_semantics::field::FieldIndexing;
+    use nitori_buffer::record_queue::{
+        IndexedRecordQueue, Record, RecordPushError, RecordQueue, RecordWriter, WithByteCapacity,
+        ring::RingRecordQueue,
+    };
+
+    static PUSHES: AtomicUsize = AtomicUsize::new(0);
+    static READS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A ring that counts the records it takes in and gives out by position,
+    /// to show that the encoder keeps its entries in the queue the choices
+    /// name.
+    struct Watched(RingRecordQueue<EncoderEntryMeta>);
+
+    impl WithByteCapacity for Watched {
+        fn with_byte_capacity(byte_capacity: usize) -> Self {
+            Self(RingRecordQueue::with_byte_capacity(byte_capacity))
+        }
+    }
+
+    impl RecordQueue for Watched {
+        type Meta = EncoderEntryMeta;
+        type Owned = <RingRecordQueue<EncoderEntryMeta> as RecordQueue>::Owned;
+
+        fn push_with<F: FnOnce(&mut RecordWriter<'_>)>(
+            &mut self,
+            meta: EncoderEntryMeta,
+            len: usize,
+            fill: F,
+        ) -> Result<(), RecordPushError<EncoderEntryMeta>> {
+            let pushed = self.0.push_with(meta, len, fill);
+            if pushed.is_ok() {
+                PUSHES.fetch_add(1, Ordering::Relaxed);
+            }
+            pushed
+        }
+
+        fn pop_front(&mut self) -> Option<Record<EncoderEntryMeta, Self::Owned>> {
+            self.0.pop_front()
+        }
+
+        fn discard_front(&mut self) -> Option<EncoderEntryMeta> {
+            self.0.discard_front()
+        }
+
+        fn fits_after_discard_front(&self, count: usize, len: usize) -> bool {
+            self.0.fits_after_discard_front(count, len)
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn held_bytes(&self) -> usize {
+            self.0.held_bytes()
+        }
+    }
+
+    impl IndexedRecordQueue for Watched {
+        type RecordBytes<'a> =
+            <RingRecordQueue<EncoderEntryMeta> as IndexedRecordQueue>::RecordBytes<'a>;
+
+        fn get(&self, index: usize) -> Option<Record<&EncoderEntryMeta, Self::RecordBytes<'_>>> {
+            READS.fetch_add(1, Ordering::Relaxed);
+            self.0.get(index)
+        }
+
+        fn meta_mut(&mut self, index: usize) -> Option<&mut EncoderEntryMeta> {
+            self.0.meta_mut(index)
+        }
+    }
+
+    type WatchedChoices = LayerChoices<SpyLayer, NameListPolicy, Watched>;
+    type ClientShared = Rc<RefCell<ConnectionDriver<WatchedChoices>>>;
+
+    let (client_layer, server_layer) = memory_layers();
+    let client_spy = SpyLayer::new(client_layer);
+    let config: ConnectionConfig<WatchedChoices> = ConnectionConfig {
+        qpack: QpackConfig {
+            encoder_table_capacity: VarInt::from_u32(4096),
+            encoder_policy: NameListPolicy::default(),
+        },
+    };
+    let shared: ClientShared = Rc::new(RefCell::new(ConnectionDriver::with_config(
+        client_spy.clone(),
+        Role::Client,
+        config,
+    )));
+    let client = ConnectionHandle::new(shared.clone());
+    let mut client_driver = SharedConnectionDriver::new(shared);
+    let mut server_connection = Connection::new(server_layer, Role::Server);
+    let server = server_connection.handle();
+
+    let first = make_req(
+        "/1",
+        &[("user-agent", "storage-probe", FieldIndexing::Allow)],
+    );
+    let second = make_req(
+        "/2",
+        &[("user-agent", "storage-probe", FieldIndexing::Allow)],
+    );
+    let mut ids = Vec::new();
+    let mut readers = Vec::new();
+    let mut tasks: Vec<Task<'_>> = vec![
+        Box::pin(async {
+            for _ in 0..2 {
+                let (mut reader, mut writer) = accept(&server).await;
+                let _ = read_all(&mut reader).await;
+                writer
+                    .write_headers(&response_headers(200, &[]))
+                    .await
+                    .unwrap();
+                writer.finish().unwrap();
+            }
+        }),
+        Box::pin(async {
+            // SETTINGS and SetDynamicTableCapacity are exchanged first
+            for _ in 0..8 {
+                yield_now().await;
+            }
+            for request in [&first, &second] {
+                let BidirectionalStream { receive, send } = client.open_request().await.unwrap();
+                let mut send = send;
+                ids.push(send.id());
+                readers.push(receive);
+                send.write_headers(request).await.unwrap();
+                send.finish().unwrap();
+                // the decoder acknowledges what the first request inserted
+                for _ in 0..12 {
+                    yield_now().await;
+                }
+            }
+        }),
+    ];
+    for _ in 0..400 {
+        let _ = poll_once(&mut client_driver);
+        let _ = poll_once(&mut server_connection);
+        tasks.retain_mut(|task| poll_once(task).is_pending());
+        if tasks.is_empty() {
+            break;
+        }
+    }
+    assert!(tasks.is_empty(), "{} tasks are stuck", tasks.len());
+    drop(tasks);
+
+    // the first request inserted its `:authority` and its `user-agent` into the
+    // storage the choices name, and the second inserted nothing
+    let instructions =
+        decode_encoder_instructions(&client_spy.encoder_bytes()[1..], VarInt::from_u32(4096));
+    assert_eq!(instructions.len(), 3, "{instructions:?}");
+    assert!(matches!(
+        instructions[1..],
+        [
+            EncoderInstruction::InsertWithNameReference(_),
+            EncoderInstruction::InsertWithNameReference(_)
+        ]
+    ));
+    assert_eq!(PUSHES.load(Ordering::Relaxed), 2);
+    // and the second refers to that entry, which the encoder found in it
+    assert!(READS.load(Ordering::Relaxed) > 0);
+    let (prefix, _) = first_headers_prefix_and_lines(&client_spy.bidi_bytes(ids[0]));
+    assert_eq!(prefix.encoded_insert_count().value().get(), 0);
+    let (prefix, lines) = first_headers_prefix_and_lines(&client_spy.bidi_bytes(ids[1]));
+    assert!(prefix.encoded_insert_count().value().get() > 0);
+    assert!(matches!(
+        lines.last(),
+        Some(WireFieldLine::Indexed {
+            index: TableIndex::Relative { .. }
+        })
+    ));
+}
