@@ -18,7 +18,7 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use hatate_wire_web_transport::WtEnabled;
-use iku_web_transport::{CloseSession, CloseSessionHeader};
+use iku_web_transport::CloseSessionHeader;
 use snafu::{IntoError as _, Snafu};
 
 use crate::connection::{WebTransportConnection, with_sessions};
@@ -68,8 +68,9 @@ pin_project_lite::pin_project! {
     /// ([`next_event`](Self::next_event)), and writes its own, each in a
     /// DATA frame of its own ([`close`](Self::close),
     /// [`request_drain`](Self::request_drain)). The session interprets
-    /// WT_CLOSE_SESSION and WT_DRAIN_SESSION; it gives every other capsule
-    /// to the application, with its header and its value.
+    /// WT_CLOSE_SESSION and WT_DRAIN_SESSION, skips those of flow control,
+    /// which it does not enable ([draft §5.1]), and gives every other
+    /// capsule to the application, with its header and its value.
     ///
     /// # Termination
     ///
@@ -91,6 +92,7 @@ pin_project_lite::pin_project! {
     ///
     /// [draft-ietf-webtrans-http3-17]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     /// [`SendHttpDatagramError::SendSideClosed`]: hatate_connection_datagram::SendHttpDatagramError::SendSideClosed
     pub struct Session<S: WebTransportConnection> {
@@ -160,9 +162,6 @@ enum Reading {
         header: CloseSessionHeader,
         left: u64,
     },
-    /// After the value of the peer's WT_CLOSE_SESSION capsule, `close`,
-    /// before the end of the stream.
-    AfterClose { close: CloseSession },
     /// A read of an event was dropped in the middle of a capsule header or
     /// of the value of a WT_CLOSE_SESSION capsule, whose bytes are gone:
     /// the session reads no more events.

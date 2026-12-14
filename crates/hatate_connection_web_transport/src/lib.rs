@@ -75,7 +75,8 @@
 //! data stream carries capsules ([draft §3.2]): it reads them and gives
 //! what they say as events ([`Session::next_event`], [`SessionEvent`]),
 //! the peer closing the session, asking for it to drain, or a capsule that
-//! the session does not interpret, with its value. It closes the session
+//! the session does not interpret, with its value. The capsules of flow
+//! control are skipped, as flow control is off. It closes the session
 //! ([`Session::close`]) and asks the peer to drain it
 //! ([`Session::request_drain`]) with capsules of its own. A session that
 //! either endpoint closed is terminated ([draft §6]), and the connection
