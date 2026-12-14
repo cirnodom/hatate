@@ -491,6 +491,39 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.peer(|peer| read(peer.settings.as_ref()))
     }
 
+    /// Runs `read` on the peer's settings, for a task of the application, once
+    /// its SETTINGS frame has arrived; until then the waker of `cx` is woken
+    /// when it arrives or the connection ends. `read` is taken from its
+    /// option when it runs, which is once.
+    ///
+    /// The settings are given after the connection ended too, if they had
+    /// arrived.
+    ///
+    /// # Errors
+    ///
+    /// How the connection ended, if it did before the frame arrived.
+    pub(crate) fn poll_settings_received<R>(
+        &mut self,
+        cx: &Context<'_>,
+        read: &mut Option<impl FnOnce(&hatate_wire::settings::set::Settings<SettingList<T>>) -> R>,
+    ) -> Poll<Result<R, ConnectionEnd>> {
+        let end = self.end.clone();
+        self.enter(|core| {
+            if let Some(settings) = core.peer.settings.as_ref() {
+                // invariant: a task that got `Ready` is not polled again.
+                let read = read
+                    .take()
+                    .expect("the wait is not polled after it completed");
+                return Poll::Ready(Ok(read(settings)));
+            }
+            if let Some(end) = end {
+                return Poll::Ready(Err(end));
+            }
+            core.peer.keep_settings_waker(cx.waker());
+            Poll::Pending
+        })
+    }
+
     /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
     /// §5.2]), or `None` if it sent none.
     ///
@@ -794,11 +827,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// Wakes the tasks of the application that wait for the connection: for
-    /// a request, for the end of the layer, for the table of QPACK, or on a
-    /// protocol part ([`TrackRequestStreams::connection_ended`]).
+    /// a request, for the end of the layer, for the peer's SETTINGS, for the
+    /// table of QPACK, or on a protocol part ([`TrackRequestStreams::connection_ended`]).
     fn wake_applications(&mut self) {
         self.enter(|core| {
             core.incoming.wake_all();
+            core.peer.wake_settings_waiters();
             core.tables.wake_blocked();
         });
         self.wake_enders();

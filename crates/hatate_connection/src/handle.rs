@@ -344,6 +344,45 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             .with(|driver| driver.with_settings_received(|settings| settings.map(read)))
     }
 
+    /// Waits for the peer's SETTINGS frame ([RFC 9114 §7.2.4]), then runs
+    /// `read` on the settings of this connection's protocol parts and gives
+    /// its result: the waiting version of
+    /// [`with_peer_settings`](Self::with_peer_settings). The settings are
+    /// given at once when the frame arrived already, and also after the
+    /// connection ended if it had.
+    ///
+    /// Any number of tasks may wait; each is woken when the frame arrives
+    /// or the connection ends, and a task that dropped its wait leaves its
+    /// waker until then. Like the other operations of the handle, it borrows
+    /// the connection while it runs, not while it waits: `read` runs under
+    /// the shared borrow, once, and must not reenter this connection.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectionEndedError`]: the connection ended before the frame
+    /// arrived.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future loses nothing and leaves nothing to clean up:
+    /// `read` runs only in the poll that completes it.
+    ///
+    /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
+    pub async fn peer_settings<R>(
+        &self,
+        read: impl FnOnce(
+            &hatate_wire::settings::set::Settings<crate::protocol::SettingList<S::Composition>>,
+        ) -> R,
+    ) -> Result<R, ConnectionEndedError> {
+        let mut read = Some(read);
+        poll_fn(|cx| {
+            self.shared
+                .with(|driver| driver.poll_settings_received(cx, &mut read))
+        })
+        .await
+        .map_err(|end| ConnectionEndedError { end })
+    }
+
     /// Whether the peer's SETTINGS frame arrived ([RFC 9114 §7.2.4]).
     ///
     /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4

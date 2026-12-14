@@ -412,3 +412,17 @@ fn a_datagram_over_the_receive_queue_bound_is_dropped_and_counted() {
     assert_eq!(received(&server), None);
     assert_eq!(server.dropped_datagrams(), 1);
 }
+
+#[test]
+fn the_peer_advertises_reset_stream_at_unless_a_test_says_it_does_not() {
+    use crate::quic::ResetStreamAtLayer as _;
+    let (client, server) = memory_layers();
+    assert!(client.peer_advertises_reset_stream_at());
+    assert!(server.peer_advertises_reset_stream_at());
+    client.set_peer_advertises_reset_stream_at(false);
+    assert!(!client.peer_advertises_reset_stream_at());
+    // The answer is the end's own: the server's stays.
+    assert!(server.peer_advertises_reset_stream_at());
+    client.set_peer_advertises_reset_stream_at(true);
+    assert!(client.peer_advertises_reset_stream_at());
+}

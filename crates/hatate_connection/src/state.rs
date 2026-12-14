@@ -121,6 +121,9 @@ pub struct PeerSide<T: crate::ConnectionComposition> {
     pub(crate) settings: Option<Settings<SettingList<T>>>,
     pub(crate) goaway: Option<GoawayId>,
     pub(crate) max_push_id: Option<PushId>,
+    /// The wakers of the tasks waiting for the peer's SETTINGS frame: one for
+    /// each task, and so no more than there are tasks.
+    settings_wakers: Vec<Waker>,
 }
 
 impl<T: crate::ConnectionComposition> Numbered for PeerSide<T> {
@@ -143,6 +146,30 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
             settings: None,
             goaway: None,
             max_push_id: None,
+            settings_wakers: Vec::new(),
+        }
+    }
+
+    /// Notes that the task of `waker` waits for the peer's SETTINGS frame,
+    /// unless it is noted already.
+    pub(crate) fn keep_settings_waker(&mut self, waker: &Waker) {
+        if !self
+            .settings_wakers
+            .iter()
+            .any(|kept| kept.will_wake(waker))
+        {
+            self.settings_wakers.push(waker.clone());
+        }
+    }
+
+    /// Wakes the tasks waiting for the peer's SETTINGS frame, to look again:
+    /// the frame arrived or the connection ended. Each wake costs as much as
+    /// there are tasks waiting, which no more than the tasks of the
+    /// application are; a task that dropped its wait leaves its waker until
+    /// the next wake.
+    pub(crate) fn wake_settings_waiters(&mut self) {
+        for waker in self.settings_wakers.drain(..) {
+            waker.wake();
         }
     }
 }

@@ -14,7 +14,7 @@ use sakuya_var_int::VarInt;
 use super::pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe, lock};
 use crate::quic::{
     BidirectionalStream, DatagramFrameLimits, DatagramLayer, LayerEnd, QuicLayer,
-    SendDatagramError, StreamId,
+    ResetStreamAtLayer, SendDatagramError, StreamId,
 };
 
 /// The ends of a pair, 0 the client and 1 the server.
@@ -72,6 +72,8 @@ struct World {
     datagram_send_queue_full: [bool; ENDS],
     /// The wakers of the futures receiving datagrams at each end.
     receiving_datagrams: [Vec<Waker>; ENDS],
+    /// Whether the peer of each end advertised `reset_stream_at`.
+    peer_reset_stream_at: [bool; ENDS],
 }
 
 impl Default for World {
@@ -96,6 +98,7 @@ impl Default for World {
             dropped_datagrams: Default::default(),
             datagram_send_queue_full: Default::default(),
             receiving_datagrams: Default::default(),
+            peer_reset_stream_at: [true; ENDS],
         }
     }
 }
@@ -232,6 +235,14 @@ impl MemoryLayer {
     /// change while it lives: a test sets them before it sends.
     pub fn set_datagram_frame_limits(&self, limits: DatagramFrameLimits) {
         lock(&self.world).datagram_limits[self.end] = limits;
+    }
+
+    /// Sets whether the peer of this end advertised `reset_stream_at`
+    /// ([`ResetStreamAtLayer::peer_advertises_reset_stream_at`]). Without a
+    /// call, it did. A layer's answer does not change while it lives: a test
+    /// sets it before the layer is used.
+    pub fn set_peer_advertises_reset_stream_at(&self, advertised: bool) {
+        lock(&self.world).peer_reset_stream_at[self.end] = advertised;
     }
 
     /// Bounds the datagrams this end keeps waiting to be received to `count`:
@@ -514,5 +525,11 @@ impl DatagramLayer for MemoryLayer {
             },
             |world, end| &mut world.receiving_datagrams[end],
         )
+    }
+}
+
+impl ResetStreamAtLayer for MemoryLayer {
+    fn peer_advertises_reset_stream_at(&self) -> bool {
+        lock(&self.world).peer_reset_stream_at[self.end]
     }
 }

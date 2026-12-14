@@ -410,6 +410,29 @@ pub trait DatagramLayer: QuicLayer {
     fn receive_datagram(&self) -> Self::ReceiveDatagram<'_>;
 }
 
+/// A QUIC layer whose peer may send RESET_STREAM_AT frames
+/// ([draft-ietf-quic-reliable-stream-reset]).
+///
+/// Only the parts of a connection that need the extension ask for it, such
+/// as WebTransport over HTTP/3, which requires both endpoints to enable it
+/// ([draft-ietf-webtrans-http3-17 §3.1]): a layer for a connection without
+/// them implements [`QuicLayer`] alone. A layer that implements it promises
+/// that this endpoint advertised an empty `reset_stream_at` transport
+/// parameter, so the peer may send the frame.
+///
+/// For now the trait only tells what the peer advertised. The sending of
+/// RESET_STREAM_AT frames is added to it when a part needs to send them.
+///
+/// [draft-ietf-quic-reliable-stream-reset]: https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/
+/// [draft-ietf-webtrans-http3-17 §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
+pub trait ResetStreamAtLayer: QuicLayer {
+    /// Whether the peer advertised the `reset_stream_at` transport parameter,
+    /// which has no value: it takes RESET_STREAM_AT frames.
+    ///
+    /// The answer does not change while the layer lives.
+    fn peer_advertises_reset_stream_at(&self) -> bool;
+}
+
 /// What the payload of a datagram may hold ([`DatagramLayer::datagram_frame_limits`]),
 /// in bytes: two values that stay as they are while the layer lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

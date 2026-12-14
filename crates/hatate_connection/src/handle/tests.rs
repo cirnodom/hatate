@@ -293,3 +293,169 @@ fn a_request_stream_that_starts_with_data_fails_the_connection_and_is_not_accept
         Some((true, ErrorCode::H3_FRAME_UNEXPECTED))
     );
 }
+
+/// A waker that counts its wakes.
+struct CountedWake(core::sync::atomic::AtomicUsize);
+
+impl alloc::task::Wake for CountedWake {
+    fn wake(self: alloc::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn counted() -> (alloc::sync::Arc<CountedWake>, Waker) {
+    let counter = alloc::sync::Arc::new(CountedWake(core::sync::atomic::AtomicUsize::new(0)));
+    (counter.clone(), Waker::from(counter))
+}
+
+fn wakes(counter: &CountedWake) -> usize {
+    counter.0.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Polls both connections until the SETTINGS frames have arrived.
+fn exchange_settings(pair: &mut Pair) {
+    for _ in 0..20 {
+        pair.client.poll();
+        pair.server.poll();
+    }
+    assert!(pair.client.handle.peer_settings_received());
+    assert!(pair.server.handle.peer_settings_received());
+}
+
+#[test]
+fn waiting_for_the_peer_settings_ends_when_the_frame_arrives() {
+    let mut pair = pair();
+    let handle = pair.server.handle.clone();
+    let read = core::cell::Cell::new(0);
+    let mut wait = core::pin::pin!(handle.peer_settings(|_| {
+        read.set(read.get() + 1);
+        7
+    }));
+    let (counter, waker) = counted();
+    let mut cx = Context::from_waker(&waker);
+    // The client has not run: no SETTINGS frame has arrived.
+    pair.server.poll();
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!((wakes(&counter), read.get()), (0, 0));
+    exchange_settings(&mut pair);
+    assert_eq!(wakes(&counter), 1);
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(7)));
+    assert_eq!(read.get(), 1);
+}
+
+#[test]
+fn the_peer_settings_are_given_at_once_when_the_frame_arrived() {
+    let mut pair = pair();
+    exchange_settings(&mut pair);
+    let mut wait = core::pin::pin!(pair.server.handle.peer_settings(|_| "read"));
+    assert_eq!(
+        wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok("read"))
+    );
+}
+
+#[test]
+fn the_wait_for_the_peer_settings_fails_when_the_connection_ends_first() {
+    let mut pair = pair();
+    let handle = pair.server.handle.clone();
+    let mut wait = core::pin::pin!(handle.peer_settings(|_| unreachable!("no settings arrived")));
+    let (counter, waker) = counted();
+    let mut cx = Context::from_waker(&waker);
+    pair.server.poll();
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+    pair.server.poll();
+    assert_eq!(wakes(&counter), 1);
+    let ended = ConnectionEndedError {
+        end: ConnectionEnd::Closed {
+            code: ErrorCode::H3_NO_ERROR,
+        },
+    };
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Err(ended.clone())));
+    // A wait begun after the end fails as well.
+    let mut late = core::pin::pin!(handle.peer_settings(|_| unreachable!("no settings arrived")));
+    assert_eq!(late.as_mut().poll(&mut cx), Poll::Ready(Err(ended)));
+}
+
+#[test]
+fn the_peer_settings_are_given_after_the_connection_ended_if_they_arrived() {
+    let mut pair = pair();
+    exchange_settings(&mut pair);
+    let handle = pair.server.handle.clone();
+    handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+    pair.server.poll();
+    assert!(handle.end().is_some());
+    let mut wait = core::pin::pin!(handle.peer_settings(|_| 3));
+    assert_eq!(
+        wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(3))
+    );
+}
+
+#[test]
+fn every_task_waiting_for_the_peer_settings_is_woken() {
+    let mut pair = pair();
+    let handle = pair.server.handle.clone();
+    let mut first = core::pin::pin!(handle.peer_settings(|_| 1));
+    let mut second = core::pin::pin!(handle.peer_settings(|_| 2));
+    let (first_counter, first_waker) = counted();
+    let (second_counter, second_waker) = counted();
+    pair.server.poll();
+    // The same task polling twice leaves one waker.
+    for _ in 0..2 {
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&first_waker))
+                .is_pending()
+        );
+    }
+    assert!(
+        second
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending()
+    );
+    exchange_settings(&mut pair);
+    assert_eq!((wakes(&first_counter), wakes(&second_counter)), (1, 1));
+    assert_eq!(
+        first.as_mut().poll(&mut Context::from_waker(&first_waker)),
+        Poll::Ready(Ok(1))
+    );
+    assert_eq!(
+        second
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker)),
+        Poll::Ready(Ok(2))
+    );
+}
+
+#[test]
+fn a_dropped_wait_for_the_peer_settings_leaves_nothing_to_clean_up() {
+    let mut pair = pair();
+    let handle = pair.server.handle.clone();
+    let (counter, waker) = counted();
+    {
+        let mut dropped = core::pin::pin!(handle.peer_settings(|_| unreachable!("dropped")));
+        pair.server.poll();
+        assert!(
+            dropped
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+    // The waker stays until the next wake, which is harmless.
+    exchange_settings(&mut pair);
+    assert_eq!(wakes(&counter), 1);
+    let mut wait = core::pin::pin!(handle.peer_settings(|_| 5));
+    assert_eq!(
+        wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(5))
+    );
+}

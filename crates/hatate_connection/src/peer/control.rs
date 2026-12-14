@@ -78,6 +78,7 @@ where
             .map_or(VarInt::ZERO, |setting| setting.value().get());
         tables.apply_peer_settings(peer_max);
         peer.settings = Some(settings);
+        peer.wake_settings_waiters();
     });
     loop {
         let frame = stream

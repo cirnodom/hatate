@@ -8,6 +8,7 @@ members = [
     "crates/hatate_wire_datagram",
     "crates/hatate_wire_extended_connect",
     "crates/hatate_wire_qpack",
+    "crates/hatate_wire_web_transport",
 ]
 resolver = "3"
 
