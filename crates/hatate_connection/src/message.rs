@@ -138,6 +138,15 @@ impl<S: SharedConnection> SendEnd<S> {
         Ok(stream)
     }
 
+    /// The stream, to write on a write begun with [`begin`](Self::begin) that
+    /// has not completed: `None` when no write is under way.
+    pub(crate) fn begun(&mut self) -> Option<&mut SendStreamOf<S>> {
+        if self.state != SendEndState::Busy {
+            return None;
+        }
+        self.stream.as_mut()
+    }
+
     /// Whether a write was dropped before it completed, or failed inside a
     /// frame: the end writes no more.
     pub(crate) fn abandoned(&self) -> bool {

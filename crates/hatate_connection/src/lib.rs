@@ -73,8 +73,8 @@ pub use request_reader::{
     ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,
 };
 pub use request_writer::{
-    ConnectionSpecificFieldName, DataPayloadSink, FinishRequestStreamError, RequestStreamWriter,
-    WriteRequestStreamError, frame,
+    ConnectionSpecificFieldName, DataFrameWriter, DataFramesSink, DataPayloadSink,
+    FinishRequestStreamError, RequestStreamWriter, WriteDataFrame, WriteRequestStreamError, frame,
 };
 pub use shared::{SharedConnection, SharedConnectionDriver};
 

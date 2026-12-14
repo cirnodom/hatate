@@ -145,5 +145,6 @@ pub(crate) fn read_back(rig: &mut Rig, role: Role, bytes: &[u8]) -> Vec<Seen> {
 }
 
 mod checks;
+mod data_frame_writer;
 mod frames;
 mod lifecycle;

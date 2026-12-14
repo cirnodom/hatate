@@ -16,11 +16,14 @@
 //!
 //! - [`error`]: why a frame could not be written.
 //! - `checks`: the rules a writer holds what it writes to.
+//! - `data_frame_writer`: the sink a writer lends to write DATA frames from
+//!   bytes the application buffers ([`DataFrameWriter`]).
 //!
 //! [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
 mod checks;
+mod data_frame_writer;
 mod error;
 pub mod frame;
 #[cfg(test)]
@@ -45,6 +48,7 @@ use sakuya_var_int::stream::WriteVarIntError;
 
 pub(crate) use checks::method_class;
 use checks::{Checks, Stage};
+pub use data_frame_writer::{DataFrameWriter, DataFramesSink, WriteDataFrame};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
@@ -189,6 +193,33 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// what does not fit the Content-Length is malformed to the peer ([RFC 9114
 /// §4.1.2]), and the rest is semantics of HTTP that the application keeps.
 ///
+/// # Buffered DATA frames
+///
+/// [`data_frame_writer`](Self::data_frame_writer) lends a sink
+/// ([`DataFrameWriter`]) that writes each payload lent to it as one DATA
+/// frame, with the checks of [`write_data`](Self::write_data). The
+/// application gives it to
+/// [`UnitWriteBuffer::new`](nitori_io::adapters::UnitWriteBuffer::new) with
+/// storage it owns, such as `[u8; N]`, whose length is the most a DATA frame
+/// holds, and pins the buffer. The buffer copies what is written to it into
+/// the storage, and writes the storage out as one DATA frame when it is full
+/// and a write needs room, or when it is flushed and holds a byte; a flush of
+/// an empty buffer writes no frame. It allocates nothing. Its writes and
+/// flushes fail with [`WriteRequestStreamError`].
+///
+/// The bytes the buffer holds when it is dropped are not written: flush it
+/// before. A buffer keeps its bytes when writing them out fails, and writes
+/// them out again as a new frame on its next write or flush; the writer
+/// refuses that frame with [`WriteRequestStreamError::Interrupted`] when the
+/// failed one put out a part of itself, so that no frame follows the part
+/// ([`WriteDataFrame`]). A buffer dropped while it was writing a frame out,
+/// which a write or a flush that was dropped before it completed leaves,
+/// abandons the writer as a dropped [`write_data`](Self::write_data) does
+/// (see [Cancellation](#cancellation)). While the buffer lives it borrows the
+/// writer; the frames written around it, by
+/// [`write_frame`](Self::write_frame) and the others, follow the frames it
+/// wrote out, in the order they were written.
+///
 /// # Malformed messages
 ///
 /// The writer of a stream does not stop when the reader of the same stream
@@ -210,9 +241,10 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 ///
 /// A [`write_headers`](Self::write_headers) or
 /// [`write_data`](Self::write_data) dropped before it completed may have
-/// written part of a frame: the writer is abandoned, and its later writes
-/// fail with [`WriteRequestStreamError::Interrupted`]. It resets the stream
-/// when it is dropped.
+/// written part of a frame, and so may a [`WriteDataFrame`] dropped before it
+/// completed: the writer is abandoned, and its later writes and flushes fail
+/// with [`WriteRequestStreamError::Interrupted`]. It resets the stream when it
+/// is dropped.
 ///
 /// [RFC 8441 §3]: https://www.rfc-editor.org/rfc/rfc8441.html#section-3
 /// [RFC 9110 §8.6]: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
