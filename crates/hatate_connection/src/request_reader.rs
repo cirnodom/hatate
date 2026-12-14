@@ -14,6 +14,8 @@
 //! - `fault`: what a read of the stream found wrong, before the reader decides.
 //! - [`frame`]: the frames, and the payload of a DATA frame.
 //! - `content`: what the content of a message is, as its head says.
+//! - `data_stream`: the DATA frames of a reader read as one stream
+//!   ([`DataStreamReader`]).
 //! - `input`: what a reader has of its stream, and the heads of its frames.
 //! - `released`: the receiving end a reader gives up.
 //! - `section`: reading the field section of a HEADERS frame, prefix first.
@@ -25,6 +27,7 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 //! [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 mod content;
+mod data_stream;
 mod error;
 mod fault;
 mod frame;
@@ -44,6 +47,7 @@ use hatate_wire::{
 use iku_semantics::method::Method;
 use nitori_codec::staged::MapIo;
 
+pub use data_stream::{DataFrames, DataFramesSource, DataStream, DataStreamReader, NextDataFrame};
 pub use error::ReadRequestStreamError;
 pub use frame::{
     BuildHeaders, Data, DataPayload, ReceiveFrame, ReceivedRequestFrame, RequestStreamFrame,
@@ -417,6 +421,15 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn into_stream(
         mut self,
+    ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
+        self.take_stream()
+    }
+
+    /// Gives the receiving end of the stream up, as
+    /// [`into_stream`](Self::into_stream) does, and keeps the reader, which
+    /// has no stream after it.
+    fn take_stream(
+        &mut self,
     ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
         if self.payload_truncated() {
             // The frame was cut short: the connection fails, and the stream

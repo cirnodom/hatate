@@ -64,7 +64,7 @@ use budget::Budget;
 use bytes::Buf;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
-use nitori_io::SplitTo;
+use nitori_bytes::SplitTo;
 use reference::References;
 use snafu::{ResultExt, Snafu};
 

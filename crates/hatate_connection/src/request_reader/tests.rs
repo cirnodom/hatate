@@ -384,6 +384,7 @@ pub(crate) const DYNAMIC_GET: [u8; 6] = [0x03, 0x00, 0xd1, 0xd7, 0x81, 0x80];
 
 mod checks;
 mod custom;
+mod data_stream;
 mod frames;
 mod sections;
 mod table;

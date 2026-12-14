@@ -8,8 +8,8 @@
 mod containers;
 
 use bytes::{Buf, Bytes};
+use nitori_bytes::{SplitTo, SplitToError};
 use nitori_codec::{EncodedLen, KnownLen, Widen};
-use nitori_io::{SplitTo, SplitToError};
 use snafu::{ResultExt, Snafu};
 
 use crate::huffman;

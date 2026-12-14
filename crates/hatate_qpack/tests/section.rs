@@ -34,7 +34,7 @@ fn section<S, H>(
     max_section_size: usize,
 ) -> Result<Static<'static, S, H>, PrefixError>
 where
-    S: bytes::Buf + nitori_io::SplitTo + DecodeHostExt + Unpin,
+    S: bytes::Buf + nitori_bytes::SplitTo + DecodeHostExt + Unpin,
     S::Receivers: Receivers,
     DecodeOperation<SectionPrefix>: RootOperation<S::Receivers>
         + Operation<S::Receivers, Output = Result<SectionPrefix, DecodeSectionPrefixError<!>>>,

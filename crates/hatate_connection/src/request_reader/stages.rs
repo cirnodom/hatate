@@ -108,7 +108,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// A DATA frame of `length` octets came.
-    fn data<T>(&mut self, length: u64) -> Result<Step<T>, ReaderError<S>> {
+    pub(super) fn data<T>(&mut self, length: u64) -> Result<Step<T>, ReaderError<S>> {
         match self.stage {
             // A server's reader is not at a DATA frame first when the stream
             // came from the dispatch, which fails the connection for one
@@ -151,23 +151,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     where
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
-        let kind = match self.stage {
-            Stage::Trailers => {
-                return Err(
-                    self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameAfterTrailers))
-                );
-            }
-            Stage::Content if self.content == Content::Tunnel => {
-                return Err(
-                    self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameInTunnel))
-                );
-            }
-            Stage::Content => HeadersKind::Trailers,
-            _ => match self.role {
-                Role::Server => HeadersKind::Request,
-                Role::Client => HeadersKind::Response,
-            },
-        };
+        let kind = self.headers_kind()?;
         let section = self
             .read_section(|prefix, lines, table, advertised| {
                 head::read_section_after_prefix::<B, Selected<S::Composition>>(
@@ -220,6 +204,51 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         Ok(Step::Headers(section.result))
     }
 
+    /// What the HEADERS frame that came is, by the stage the reader is in:
+    /// a head, or the trailers, whose coming ends the content; or a frame
+    /// out of order, which fails the connection.
+    pub(super) fn headers_kind(&mut self) -> Result<HeadersKind, ReaderError<S>> {
+        match self.stage {
+            Stage::Trailers => {
+                Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameAfterTrailers)))
+            }
+            Stage::Content if self.content == Content::Tunnel => {
+                Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameInTunnel)))
+            }
+            Stage::Content => {
+                self.content_complete()?;
+                Ok(HeadersKind::Trailers)
+            }
+            _ => Ok(match self.role {
+                Role::Server => HeadersKind::Request,
+                Role::Client => HeadersKind::Response,
+            }),
+        }
+    }
+
+    /// The trailers came: the DATA frames before them are all of the content,
+    /// whose length must be the Content-Length of the head ([RFC 9114
+    /// §4.1.2]). The DATA frames were checked not to exceed it as they came;
+    /// fewer octets make the message malformed, and the peer is stopped with
+    /// H3_MESSAGE_ERROR.
+    ///
+    /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+    fn content_complete(&mut self) -> Result<(), ReaderError<S>> {
+        if let Content::Message {
+            announced: Some(announced),
+        } = self.content
+            && announced != self.received
+        {
+            return Err(
+                self.stop_stream(MalformedMessageError::ContentLengthMismatch {
+                    announced,
+                    received: self.received,
+                }),
+            );
+        }
+        Ok(())
+    }
+
     /// Reads the field section of the frame the stream is at, as `decode`
     /// reads it.
     async fn read_section<T>(
@@ -242,7 +271,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
 
     /// The stream ended at a frame boundary: all was well after the head of
     /// the message, and the message is incomplete before it.
-    fn end<T>(&mut self) -> Result<Step<T>, ReaderError<S>> {
+    pub(super) fn end<T>(&mut self) -> Result<Step<T>, ReaderError<S>> {
         self.cancellation.ended();
         if let Some(io) = self.input.take_io() {
             io.done();

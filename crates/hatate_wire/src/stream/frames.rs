@@ -9,11 +9,11 @@ use crate::{
         payload::{FramePayload, PayloadError, PayloadLimit},
         set::FrameSetOn,
     },
-    poisonable::{Poisonable, PoisonableSource},
+    poisonable::{Poisonable, PoisonableError, PoisonableSource},
 };
 use core::marker::PhantomData;
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
-use nitori_codec::{DecodeFrom, DecodeOn, PoisonError, Whole, staged::MapIo};
+use nitori_codec::{DecodeFrom, DecodeOn, Poison, PoisonError, Whole, staged::MapIo};
 use nitori_io::{Combine, Infinite, Min, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
@@ -192,15 +192,18 @@ where
 ///
 /// A call dropped before the first byte leaves `io` as it was; one dropped or
 /// failing after it leaves the poison state refusing every read.
-async fn read_head<L, K, A, G, M>(
+///
+/// The family of `io` is that of a poisonable IO, or one that reaches such
+/// an IO and its poison state (`lent`): its reads fail as the poisonable's
+/// do ([`PoisonableError`]).
+async fn read_head<L, K, A, E, M>(
     io: &mut A,
     role: Role,
-) -> Result<Option<Head<L, K, M>>, ReadFirstFrameError<<G as Read>::Error>>
+) -> Result<Option<Head<L, K, M>>, ReadFirstFrameError<E>>
 where
     L: FrameSetOn<K>,
     K: StreamKind,
-    A: ReceiverAccess<Family = PoisonableSource<G>>,
-    G: Read<Metadata = M>,
+    A: ReceiverAccess<Family: Read<Error = PoisonableError<E>, Metadata = M> + Poison>,
     M: Combine + Unpin,
 {
     let Whole(NextHeadBytes(bytes)) = match Whole::<NextHeadBytes<M>>::decode_from(&mut *io).await {
@@ -259,7 +262,7 @@ where
     type Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<G::Error>>;
 
     async fn run_on(self, io: &mut A) -> Self::Output {
-        let head = read_head::<L, K, A, G, M>(io, self.role).await?;
+        let head = read_head::<L, K, A, G::Error, M>(io, self.role).await?;
         Ok(head.map(|head| FrameStreamState::at(self.role, head)))
     }
 }
@@ -396,6 +399,13 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     /// The role of this endpoint, which receives the frames.
     pub const fn role(&self) -> Role {
         self.state.role()
+    }
+
+    /// The bytes of the payload of the current frame that are not read or
+    /// skipped yet, as [`frame`](Self::frame) would give them, without
+    /// borrowing the stream.
+    pub const fn payload_remaining(&self) -> u64 {
+        self.state.limit.remaining()
     }
 
     /// The receiver or access, giving up the stream and the poison state,
@@ -579,6 +589,42 @@ impl<L: FrameSetOn<K>, K: StreamKind, M> FrameStreamState<L, K, M> {
     pub(crate) const fn role(&self) -> Role {
         self.role
     }
+
+    /// Whether a head is to be read: `Some` with the answer when the stream
+    /// ended at a frame boundary or is at a head that was rejected.
+    fn before_head<E>(&self) -> Option<Result<bool, NextFrameError<E>>> {
+        match self.next_head {
+            NextHead::Ended => Some(Ok(false)),
+            NextHead::Rejected => Some(Err(NextFrameError::Rejected)),
+            NextHead::Unread => None,
+        }
+    }
+
+    /// Moves to the frame whose head `head` is, or records the end of the
+    /// stream, or the rejection of the head.
+    fn record<E>(
+        &mut self,
+        head: Result<Option<Head<L, K, M>>, ReadFirstFrameError<E>>,
+    ) -> Result<bool, NextFrameError<E>> {
+        match head {
+            Ok(Some(frame)) => {
+                self.limit = PayloadLimit::new(frame.length().get().get());
+                self.head = frame;
+                Ok(true)
+            }
+            Ok(None) => {
+                self.next_head = NextHead::Ended;
+                Ok(false)
+            }
+            Err(ReadFirstFrameError::Refused { source }) => Err(NextFrameError::Refused { source }),
+            Err(ReadFirstFrameError::Head { source }) => {
+                if let ReadFrameHeadError::Unexpected { .. } = source {
+                    self.next_head = NextHead::Rejected;
+                }
+                Err(NextFrameError::Head { source })
+            }
+        }
+    }
 }
 
 impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K, M> {
@@ -608,10 +654,8 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
         u64: Min<G::Count, Output = G::Count>,
         Infinite: Min<G::Count, Output = G::Count>,
     {
-        match self.next_head {
-            NextHead::Ended => return Ok(false),
-            NextHead::Rejected => return Err(NextFrameError::Rejected),
-            NextHead::Unread => {}
+        if let Some(answer) = self.before_head() {
+            return answer;
         }
         if self.limit.remaining() != 0 {
             self.limit
@@ -622,24 +666,8 @@ impl<L: FrameSetOn<K>, K: StreamKind, M: Combine + Unpin> FrameStreamState<L, K,
                     Err(source) => NextFrameError::Refused { source },
                 })?;
         }
-        match read_head::<L, K, A, G, M>(io, self.role).await {
-            Ok(Some(frame)) => {
-                self.limit = PayloadLimit::new(frame.length().get().get());
-                self.head = frame;
-                Ok(true)
-            }
-            Ok(None) => {
-                self.next_head = NextHead::Ended;
-                Ok(false)
-            }
-            Err(ReadFirstFrameError::Refused { source }) => Err(NextFrameError::Refused { source }),
-            Err(ReadFirstFrameError::Head { source }) => {
-                if let ReadFrameHeadError::Unexpected { .. } = source {
-                    self.next_head = NextHead::Rejected;
-                }
-                Err(NextFrameError::Head { source })
-            }
-        }
+        let head = read_head::<L, K, A, G::Error, M>(io, self.role).await;
+        self.record(head)
     }
 }
 
@@ -770,5 +798,6 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for NextFrameError<E> {
     }
 }
 
+pub(super) mod lent;
 #[cfg(test)]
 mod tests;

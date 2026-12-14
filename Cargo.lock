@@ -59,6 +59,7 @@ dependencies = [
  "nitori_driver",
  "nitori_io",
  "nitori_sync",
+ "pin-project-lite",
  "sakuya_var_int",
  "snafu",
 ]
@@ -106,6 +107,7 @@ name = "hatate_qpack"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "nitori_bytes",
  "nitori_call",
  "nitori_codec",
  "nitori_io",

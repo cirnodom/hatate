@@ -8,12 +8,12 @@ use hatate_qpack::{
     },
     string_literal::StringLiteral,
 };
+use nitori_bytes::SplitTo;
 use nitori_call::{Operation, Receivers, RootOperation};
 use nitori_codec::{
     KnownLen, Widen,
     host::{DecodeHostExt, DecodeOperation},
 };
-use nitori_io::SplitTo;
 
 /// A raw literal with the shortest length prefix.
 pub fn raw<S: KnownLen<Length: Widen<u128>>, H>(bytes: S) -> StringLiteral<S, H> {

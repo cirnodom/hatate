@@ -322,18 +322,26 @@ impl PayloadLimit {
         u64: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
         Infinite: Min<<S::Family as Skip>::Count, Output = <S::Family as Skip>::Count>,
     {
-        // The poison state starts over here, which goes beyond the letter of
-        // `PoisonState` (it replaces the state only when `check` succeeds,
-        // that is, when no value is midway). It is sound because this
-        // function is the only reset and it takes the limit by `&mut self`:
-        // the `FramePayload` and every `Whole` future borrowing the limit
-        // are gone, so each value has ended (completed or failed) or has
-        // been dropped, and none can go on with an identity the old poison state
-        // handed out. A value left midway is thus no longer refused, and the
-        // unread bytes it left can be skipped. Callers: `Finish` and
-        // `FrameStream::next_frame`.
-        self.read.poison = PoisonState::new();
+        self.forget_values();
         FramePayload::borrowing(io, self).skip_to_end().await
+    }
+
+    /// Starts the poison state of the payload's values over, before what is
+    /// left of the payload is skipped.
+    ///
+    /// This goes beyond the letter of `PoisonState` (it replaces the state
+    /// only when `check` succeeds, that is, when no value is midway). It is
+    /// sound because the resets take the limit by `&mut self`: the
+    /// `FramePayload` and every `Whole` future borrowing the limit are gone,
+    /// so each value has ended (completed or failed) or has been dropped,
+    /// and none can go on with an identity the old poison state handed out.
+    /// A value left midway is thus no longer refused, and the unread bytes
+    /// it left can be skipped. Callers: [`skip_to_end`](Self::skip_to_end)
+    /// (for `Finish` and `FrameStream::next_frame`) and the skip of
+    /// `next_known_frame_lent`, which reaches the limit through a view only
+    /// while it is polled, so that nothing else borrows it then.
+    pub(crate) fn forget_values(&mut self) {
+        self.read.poison = PoisonState::new();
     }
 }
 

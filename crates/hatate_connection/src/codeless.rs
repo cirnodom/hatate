@@ -128,7 +128,10 @@ impl<F: Skip> Skip for Codeless<F> {
 ///
 /// It is given up with [`stop`](Self::stop) for another code, or
 /// [`done`](Self::done) when nothing is left to stop.
-pub(crate) struct StoppedOnDrop<S: ReceiveStream> {
+///
+/// It is public, in a private module, as the receiver of the frame stream
+/// that a [`DataFramesSource`](crate::DataFramesSource) lends.
+pub struct StoppedOnDrop<S: ReceiveStream> {
     /// The stream, until it is given up with
     /// [`into_stream`](Self::into_stream).
     stream: Option<CodelessReceiveStream<S>>,
@@ -176,7 +179,7 @@ impl<S: ReceiveStream> Drop for StoppedOnDrop<S> {
 }
 
 impl<S: ReceiveStream> Receiver for StoppedOnDrop<S> {
-    type Family = <CodelessReceiveStream<S> as Receiver>::Family;
+    type Family = Codeless<S::Family>;
 
     fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
     where

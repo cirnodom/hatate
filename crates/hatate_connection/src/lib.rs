@@ -68,7 +68,8 @@ pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate,
 pub use protocol::ConnectionComposition;
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
-    BuildHeaders, Data, DataPayload, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
+    BuildHeaders, Data, DataFrames, DataFramesSource, DataPayload, DataStream, DataStreamReader,
+    NextDataFrame, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
     ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,
 };
 pub use request_writer::{

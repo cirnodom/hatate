@@ -142,7 +142,8 @@ pub struct Data<P>(pub P);
 /// frame.
 pub type ReceivedRequestFrame<'a, S> = RequestStreamFrame<DataPayload<'a, S>>;
 
-type Payload<'a, S> = FramePayload<
+/// The payload of a DATA frame, borrowing the reader.
+pub(super) type Payload<'a, S> = FramePayload<
     &'a mut StoppedOnDrop<<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream>,
     &'a mut PayloadLimit,
 >;

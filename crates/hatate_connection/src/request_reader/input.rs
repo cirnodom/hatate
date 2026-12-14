@@ -54,6 +54,15 @@ impl<Y: QuicLayer> Input<Y> {
             other => other,
         };
     }
+
+    /// The frame the reader is at was read up to its head and not given:
+    /// the next read gives it, as one read before the reader was made.
+    pub(super) fn not_given(&mut self) {
+        *self = match core::mem::replace(self, Self::Gone) {
+            Self::Frames(frames) => Self::First(frames),
+            other => other,
+        };
+    }
 }
 
 /// What the next frame of a stream is, of the types this endpoint knows.
@@ -80,30 +89,30 @@ pub(super) async fn next_head<Y: QuicLayer>(
     frames: &mut RequestFrames<Y>,
     current: bool,
 ) -> Result<Head, StreamFault<Y>> {
-    let current = if current {
-        let frame = frames.frame();
-        match frame.frame_type() {
-            FrameType::Known(frame_type) => Some((frame_type, frame.length().get().get())),
-            FrameType::Reserved(_) | FrameType::Unknown(_) => None,
-        }
-    } else {
-        None
+    if current && let Some(head) = known_head::<Y>(frames) {
+        return Ok(head);
+    }
+    match frames.next_known_frame::<OnReceiver, _>().await {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(Head::End),
+        Err(error) => return Err(error.into()),
+    }
+    match known_head::<Y>(frames) {
+        Some(head) => Ok(head),
+        // invariant: the frame is one of a type the parts know.
+        None => unreachable!("a known frame has a known type"),
+    }
+}
+
+/// The head of the frame the stream is at, if it is of a type this endpoint
+/// knows.
+pub(super) fn known_head<Y: QuicLayer>(frames: &mut RequestFrames<Y>) -> Option<Head> {
+    let frame = frames.frame();
+    let (frame_type, length) = match frame.frame_type() {
+        FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
+        FrameType::Reserved(_) | FrameType::Unknown(_) => return None,
     };
-    let (frame_type, length) = match current {
-        Some(current) => current,
-        None => match frames.next_known_frame::<OnReceiver, _>().await {
-            Ok(Some(frame)) => match frame.frame_type() {
-                FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
-                // invariant: the frame is one of a type the parts know.
-                FrameType::Reserved(_) | FrameType::Unknown(_) => {
-                    unreachable!("a known frame has a known type")
-                }
-            },
-            Ok(None) => return Ok(Head::End),
-            Err(error) => return Err(error.into()),
-        },
-    };
-    Ok(match frame_type {
+    Some(match frame_type {
         Coproduct::Inl(RequestFrameType::Data) => Head::Data { length },
         Coproduct::Inl(RequestFrameType::Headers) => Head::Headers,
         Coproduct::Inl(RequestFrameType::PushPromise) => Head::PushPromise,

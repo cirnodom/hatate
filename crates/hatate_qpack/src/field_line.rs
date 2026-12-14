@@ -5,7 +5,7 @@
 //! the octets it was read from.
 
 use bytes::{Buf, Bytes};
-use nitori_io::SplitTo;
+use nitori_bytes::SplitTo;
 use snafu::{ResultExt, Snafu};
 
 use crate::integer::{self, PrefixedField};
