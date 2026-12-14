@@ -2,292 +2,23 @@
 //! WebTransport, on the in-memory layer: their declaration, the
 //! requirements each role checks of the other, and their establishment or
 //! rejection by the final response (draft-ietf-webtrans-http3-17 §3).
-use std::{
-    cell::{Cell, RefCell},
-    future::Future,
-    pin::{Pin, pin},
-    rc::Rc,
-    task::{Context, Poll, Waker},
-};
+mod common;
 
-use bytes::{Buf, Bytes};
-use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
-    LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamReader,
-    RequestStreamWriter,
-    error::StreamReadError,
-    protocol::PartLocals,
-    quic::{BidirectionalStream, DatagramFrameLimits},
-    test_support::{MemoryLayer, MemoryReadError, memory_layers},
+use std::pin::pin;
+
+use bytes::Bytes;
+use common::{
+    CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, default_pair, get,
+    pair, read_response, request_streams, reset_code, response, settle, wire_connect,
 };
+use hatate_connection::{quic::DatagramFrameLimits, test_support::memory_layers};
 use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
-use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
+use hatate_connection_extended_connect::RequestStreamFrame;
 use hatate_connection_web_transport::{
     ClientRequirement, DeclareSessionError, ServerRequirement, Session, SessionState, Settings,
     WebTransportConnection,
 };
-use hatate_qpack::{
-    field_line::FieldLine as WireFieldLine,
-    integer::{PrefixedField, PrefixedInt},
-    section::{FieldSectionPayload, SectionPrefix},
-    string_literal::StringLiteral,
-};
-use hatate_wire::{
-    Role,
-    error_code::ErrorCode,
-    frame::{Frame, HeadersFrameType},
-};
-use iku_pseudo_headers_extended_connect::ExtendedConnect;
-use iku_semantics::{
-    field::{FieldIndexing, FieldSection, WithIndexing},
-    method::Method,
-    protocol::Protocol,
-    status::StatusCode,
-};
-use iku_uri::{Authority, PathAndQuery, Scheme};
-use nitori_codec::host::EncodeHostExt as _;
-use nitori_driver::nitori_hetero::{list::list, sum::Sum2};
-
-/// HTTP/3 with extended CONNECT, HTTP Datagrams and WebTransport.
-struct Wt;
-hatate_connection::composition!(
-    impl for Wt: LayerChoices<MemoryLayer>,
-    [
-        Http,
-        hatate_connection_extended_connect::Part,
-        hatate_connection_datagram::Part,
-        hatate_connection_web_transport::Part,
-    ]
-);
-
-/// HTTP/3 with extended CONNECT and HTTP Datagrams, without WebTransport.
-struct NoWt;
-hatate_connection::composition!(
-    impl for NoWt: LayerChoices<MemoryLayer>,
-    [
-        Http,
-        hatate_connection_extended_connect::Part,
-        hatate_connection_datagram::Part,
-    ]
-);
-
-type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
-
-/// One end of a connection: its driver, a handle on it, and its layer.
-struct End<T: ConnectionComposition> {
-    shared: Shared<T>,
-    handle: ConnectionHandle<Shared<T>>,
-    layer: MemoryLayer,
-    /// Whether the driver completed, after which it is not polled.
-    ended: Cell<bool>,
-}
-
-impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
-    fn new(layer: MemoryLayer, role: Role, locals: PartLocals<T>) -> Self {
-        let shared = Rc::new(RefCell::new(ConnectionDriver::<T>::with_settings(
-            layer.clone(),
-            role,
-            ConnectionConfig::default(),
-            locals,
-        )));
-        Self {
-            handle: ConnectionHandle::new(shared.clone()),
-            shared,
-            layer,
-            ended: Cell::new(false),
-        }
-    }
-
-    fn poll_driver(&self) {
-        if self.ended.get() {
-            return;
-        }
-        let polled =
-            Pin::new(&mut *self.shared.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()));
-        self.ended.set(polled.is_ready());
-    }
-}
-
-/// The parameters of the parts of [`Wt`].
-#[derive(Default)]
-struct Locals {
-    datagram: DatagramConfig,
-    web_transport: Settings,
-}
-
-impl Locals {
-    fn list(self) -> PartLocals<Wt> {
-        list![
-            (),
-            hatate_connection_extended_connect::Settings::default(),
-            self.datagram,
-            self.web_transport,
-        ]
-    }
-}
-
-/// A client and a server of [`Wt`], with the parameters of their parts.
-fn pair(client: Locals, server: Locals) -> (End<Wt>, End<Wt>) {
-    let (client_layer, server_layer) = memory_layers();
-    (
-        End::new(client_layer, Role::Client, client.list()),
-        End::new(server_layer, Role::Server, server.list()),
-    )
-}
-
-fn default_pair() -> (End<Wt>, End<Wt>) {
-    pair(Locals::default(), Locals::default())
-}
-
-/// Polls the drivers of `client` and `server` a few times.
-fn settle<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
-    client: &End<T>,
-    server: &End<T>,
-) {
-    for _ in 0..20 {
-        client.poll_driver();
-        server.poll_driver();
-    }
-}
-
-fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
-    future.poll(&mut Context::from_waker(Waker::noop()))
-}
-
-/// Polls `future` with the drivers of `ends` until it completes.
-fn complete<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>, F: Future>(
-    ends: &[&End<T>],
-    future: F,
-) -> F::Output {
-    let mut future = pin!(future);
-    for _ in 0..50 {
-        if let Poll::Ready(output) = poll(future.as_mut()) {
-            return output;
-        }
-        for end in ends {
-            end.poll_driver();
-        }
-    }
-    panic!("the operation did not complete");
-}
-
-fn allow<T>(value: T) -> WithIndexing<T> {
-    WithIndexing {
-        value,
-        indexing: FieldIndexing::Allow,
-    }
-}
-
-/// An extended CONNECT request for a WebTransport session at `path`.
-fn connect(path: &'static str) -> Headers {
-    Headers {
-        pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
-            method_indexing: FieldIndexing::Allow,
-            protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
-            scheme: allow(Scheme::HTTPS),
-            authority: Some(allow(Authority::new(b"example.com").unwrap())),
-            path: allow(PathAndQuery::from_static(path).unwrap()),
-        })),
-        fields: FieldSection::new(),
-    }
-}
-
-/// `GET https://example.com/`.
-fn get() -> Headers {
-    Headers {
-        pseudo: PseudoHeaders::Request(Sum2::V0(RequestPseudoHeaders::Standard {
-            method: allow(Method::GET),
-            scheme: allow(Scheme::HTTPS),
-            authority: Some(allow(Authority::new(b"example.com").unwrap())),
-            path: allow(PathAndQuery::ROOT),
-        })),
-        fields: FieldSection::new(),
-    }
-}
-
-/// A response with `status`.
-fn response(status: u16) -> Headers {
-    Headers {
-        pseudo: PseudoHeaders::Response(allow(StatusCode::new(status).unwrap())),
-        fields: FieldSection::new(),
-    }
-}
-
-type Request<T> =
-    BidirectionalStream<RequestStreamReader<Shared<T>>, RequestStreamWriter<Shared<T>>>;
-
-/// The two ends of a request stream at a client and a server.
-struct Streams<T: ConnectionComposition> {
-    client: Request<T>,
-    server: Request<T>,
-}
-
-/// The client opens a request stream and writes `request`, and the server
-/// accepts it and reads its head.
-fn request_streams(client: &End<Wt>, server: &End<Wt>, request: Headers) -> Streams<Wt> {
-    settle(client, server);
-    let mut client_request = complete(&[client, server], client.handle.open_request()).unwrap();
-    complete(
-        &[client, server],
-        client_request.send.write_headers(request),
-    )
-    .unwrap();
-    let mut server_request = complete(&[client, server], server.handle.accept_request()).unwrap();
-    let head = complete(
-        &[client, server],
-        server_request.receive.next_frame::<RequestStreamFrame<_>>(),
-    )
-    .unwrap();
-    assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
-    Streams {
-        client: client_request,
-        server: server_request,
-    }
-}
-
-/// The bytes of `payload`.
-fn bytes(mut payload: impl Buf) -> Vec<u8> {
-    payload.copy_to_bytes(payload.remaining()).to_vec()
-}
-
-/// The code of the reset that a read failed with.
-fn reset_code<E: core::fmt::Debug>(
-    read: Result<E, ReadRequestStreamError<MemoryReadError>>,
-) -> ErrorCode {
-    match read {
-        Err(ReadRequestStreamError::Stream {
-            source:
-                StreamReadError {
-                    source: MemoryReadError::Reset { code },
-                },
-        }) => code,
-        other => panic!("expected a reset stream, got {other:?}"),
-    }
-}
-
-/// Reads the final response on the CONNECT stream of the client's
-/// `session`, and gives its status.
-fn read_response(
-    client: &End<Wt>,
-    server: &End<Wt>,
-    session: Pin<&mut Session<Shared<Wt>>>,
-) -> u16 {
-    let frame = complete(
-        &[client, server],
-        session
-            .connect_stream()
-            .reader
-            .next_frame::<RequestStreamFrame<_>>(),
-    )
-    .unwrap();
-    let Some(RequestStreamFrame::Headers(headers)) = frame else {
-        panic!("expected the final response");
-    };
-    let PseudoHeaders::Response(status) = headers.pseudo else {
-        panic!("expected a response");
-    };
-    status.value.get()
-}
+use hatate_wire::{Role, error_code::ErrorCode};
 
 #[test]
 fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
@@ -304,6 +35,7 @@ fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
         server_session
             .as_mut()
             .connect_stream()
+            .unwrap()
             .writer
             .write_headers(response(200)),
     )
@@ -358,6 +90,7 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
         server_session
             .as_mut()
             .connect_stream()
+            .unwrap()
             .writer
             .write_headers(response(404)),
     )
@@ -566,24 +299,6 @@ fn a_server_checks_what_webtransport_requires_of_the_client() {
     );
 }
 
-/// A HEADERS frame with `lines` as literal field lines, in the static mode.
-fn wire_headers(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let zero = PrefixedField::shortest(PrefixedInt::from(0u8));
-    let prefix = SectionPrefix::new(zero, false, zero).unwrap();
-    let lines = lines
-        .iter()
-        .map(|&(name, value)| WireFieldLine::LiteralWithLiteralName {
-            never_index: false,
-            name: StringLiteral::<_, &[u8]>::raw(name).unwrap(),
-            value: StringLiteral::<_, &[u8]>::raw(value).unwrap(),
-        });
-    let payload = FieldSectionPayload::new(prefix, lines).unwrap();
-    let frame = Frame::new(HeadersFrameType, payload).unwrap();
-    let mut wire = Vec::new();
-    wire.sync_encode_unpin(frame).unwrap();
-    wire
-}
-
 #[test]
 fn a_server_declares_a_session_only_once_the_client_settings_arrived() {
     // The client is the bare layer, which sends the request before its
@@ -592,13 +307,7 @@ fn a_server_declares_a_session_only_once_the_client_settings_arrived() {
     let server = End::<Wt>::new(layer, Role::Server, Locals::default().list());
     server.poll_driver();
     let raw = peer.open_bidirectional();
-    raw.send.write(&wire_headers(&[
-        (b":method", b"CONNECT"),
-        (b":protocol", b"webtransport-h3"),
-        (b":scheme", b"https"),
-        (b":path", b"/session"),
-        (b":authority", b"example.com"),
-    ]));
+    raw.send.write(&wire_connect());
     let mut request = complete(&[&server], server.handle.accept_request()).unwrap();
     let head = complete(
         &[&server],
@@ -614,10 +323,8 @@ fn a_server_declares_a_session_only_once_the_client_settings_arrived() {
     assert_eq!(raw.send.stopped(), None);
     assert_eq!(raw.receive.reset_code(), None);
 
-    // The control stream: SETTINGS_H3_DATAGRAM (0x33) = 1 and
-    // SETTINGS_WT_ENABLED (0x20b8933b) = 1.
     let control = peer.open_unidirectional();
-    control.write(&[0x00, 0x04, 0x07, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x01]);
+    control.write(&CLIENT_CONTROL);
     complete(&[&server], server.handle.peer_settings(|_| ())).unwrap();
     let session = Session::declare(request).unwrap();
     assert_eq!(session.state(), SessionState::Declared);

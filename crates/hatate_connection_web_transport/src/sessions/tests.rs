@@ -63,3 +63,18 @@ fn a_withdrawn_declaration_is_forgotten() {
     sessions.withdraw(stream(0));
     sessions.declare(stream(4)).unwrap();
 }
+
+#[test]
+fn a_terminated_session_is_forgotten() {
+    let mut sessions = WebTransportSessions::new();
+    sessions.declare(stream(0)).unwrap();
+    sessions.final_response(stream(0), status(200));
+    sessions.terminated(stream(4));
+    assert_eq!(sessions.declare(stream(4)), Err(AnotherSession));
+    sessions.terminated(stream(0));
+    sessions.declare(stream(4)).unwrap();
+    // The ends of the terminated session's stream are released later.
+    sessions.released(stream(0), StreamSide::Send);
+    sessions.released(stream(0), StreamSide::Receive);
+    assert_eq!(sessions.state(stream(4)), SessionState::Declared);
+}

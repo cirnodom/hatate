@@ -71,10 +71,21 @@
 //! request are dropped, those that came and those that come, and its
 //! sender and receiver no longer send or receive ([`SessionState`]).
 //!
+//! Once established, the session no longer lends the CONNECT stream, whose
+//! data stream carries capsules ([draft §3.2]): it reads them and gives
+//! what they say as events ([`Session::next_event`], [`SessionEvent`]),
+//! the peer closing the session, asking for it to drain, or a capsule that
+//! the session does not interpret, with its value. It closes the session
+//! ([`Session::close`]) and asks the peer to drain it
+//! ([`Session::request_drain`]) with capsules of its own. A session that
+//! either endpoint closed is terminated ([draft §6]), and the connection
+//! may have another.
+//!
 //! [draft-ietf-webtrans-http3-17]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17
 //! [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
 //! [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
 //! [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
+//! [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 //! [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 //! [`DatagramLayer`]: hatate_connection::quic::DatagramLayer
 //! [`ResetStreamAtLayer`]: hatate_connection::quic::ResetStreamAtLayer
@@ -110,7 +121,9 @@ use hatate_wire_web_transport::WtEnabled;
 #[doc(hidden)]
 pub use connection::{SessionLoan, WebTransportConnection};
 pub use session::{
-    ClientRequirement, ConnectStream, DeclareSessionError, ServerRequirement, Session, SessionState,
+    CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, DeclareSessionError,
+    InactiveSessionError, NextEventError, RequestDrainError, ServerRequirement, Session,
+    SessionEvent, SessionState, UninterpretedCapsule, WriteCloseSessionCapsuleError,
 };
 
 /// The connection part of WebTransport over HTTP/3: SETTINGS_WT_ENABLED,

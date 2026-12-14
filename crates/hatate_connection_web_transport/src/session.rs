@@ -3,9 +3,13 @@
 use core::{fmt, pin::Pin};
 
 use hatate_connection::{
-    DataStreamReader, RequestStreamReader, RequestStreamWriter,
+    DataStreamReader, FinishRequestStreamError, LayerOf, RequestStreamReader, RequestStreamWriter,
+    SharedConnection,
     error::ConnectionEndedError,
-    quic::{BidirectionalStream, DatagramLayer as _, ResetStreamAtLayer as _, StreamId},
+    quic::{
+        BidirectionalStream, DatagramLayer as _, ReceiveError, ResetStreamAtLayer as _, SendError,
+        StreamId,
+    },
 };
 use hatate_connection_datagram::{
     DatagramReceiveExt as _, DatagramReceiver, DatagramSendExt as _, DatagramSender,
@@ -14,9 +18,16 @@ use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use hatate_wire_web_transport::WtEnabled;
+use iku_web_transport::{CloseSession, CloseSessionHeader};
 use snafu::{IntoError as _, Snafu};
 
 use crate::connection::{WebTransportConnection, with_sessions};
+
+mod close;
+mod event;
+
+pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
+pub use event::{CapsuleValue, NextEventError, SessionEvent, UninterpretedCapsule};
 
 /// The two ends of a request stream, as the connection hands them out.
 type Request<S> = BidirectionalStream<RequestStreamReader<S>, RequestStreamWriter<S>>;
@@ -26,9 +37,8 @@ pin_project_lite::pin_project! {
     /// CONNECT request that the application declared to be one
     /// ([`declare`](Self::declare)).
     ///
-    /// It holds the two ends of the request stream, the CONNECT stream
-    /// ([`connect_stream`](Self::connect_stream)), and the sender and the
-    /// receiver of its HTTP datagrams
+    /// It holds the two ends of the request stream, the CONNECT stream, and
+    /// the sender and the receiver of its HTTP datagrams
     /// ([`datagram_sender`](Self::datagram_sender),
     /// [`datagram_receiver`](Self::datagram_receiver)). The reader reads the
     /// DATA frames of the stream as one data stream
@@ -40,30 +50,132 @@ pin_project_lite::pin_project! {
     ///
     /// The session is declared before the final response of its request.
     /// The application writes that response (a server) or reads it (a
-    /// client) on the CONNECT stream: a 2xx status establishes the session,
-    /// and any other rejects it ([draft §3.2], [`SessionState`]). The HTTP
-    /// datagrams of a rejected session are dropped, those that came and
-    /// those that come: its receiver gives no more, and its sender sends no
-    /// more ([`SendHttpDatagramError::SendSideClosed`]). The CONNECT stream
-    /// of a rejected session is the application's to finish, as for any
-    /// request.
+    /// client) on the CONNECT stream, which the session lends until then
+    /// ([`connect_stream`](Self::connect_stream)): a 2xx status establishes
+    /// the session, and any other rejects it ([draft §3.2],
+    /// [`SessionState`]). The HTTP datagrams of a rejected session are
+    /// dropped, those that came and those that come: its receiver gives no
+    /// more, and its sender sends no more
+    /// ([`SendHttpDatagramError::SendSideClosed`]). The CONNECT stream of a
+    /// rejected session is the application's to finish, as for any request.
+    ///
+    /// # Capsules
+    ///
+    /// Once the session is established, the data stream of the CONNECT
+    /// stream carries capsules only ([draft §3.2], RFC 9297 §3), and the
+    /// session no longer lends the CONNECT stream: it reads the capsules
+    /// itself and gives what they say as events
+    /// ([`next_event`](Self::next_event)), and writes its own, each in a
+    /// DATA frame of its own ([`close`](Self::close),
+    /// [`request_drain`](Self::request_drain)). The session interprets
+    /// WT_CLOSE_SESSION and WT_DRAIN_SESSION; it gives every other capsule
+    /// to the application, with its header and its value.
+    ///
+    /// # Termination
+    ///
+    /// The session is terminated ([draft §6]) when this endpoint closes it
+    /// ([`close`](Self::close)), when an event says that the peer closed it
+    /// ([`SessionEvent::Closed`]), and when reading the CONNECT stream fails
+    /// or finds it malformed ([`NextEventError`]). Its side of the CONNECT
+    /// stream is then finished or reset, so its HTTP datagrams are no longer
+    /// sent, and the connection no longer keeps it: another session may be
+    /// declared. The terminated session stays [`SessionState::Established`],
+    /// and its events, its closing and its draining fail with
+    /// [`InactiveSessionError::Terminated`].
     ///
     /// # Dropping
     ///
-    /// Dropped, the session drops the two ends of the CONNECT stream, with
-    /// what dropping them does to the stream, and the connection no longer
-    /// keeps it: another session may be declared.
+    /// Dropped, the session drops the two ends of the CONNECT stream that it
+    /// holds, with what dropping them does to the stream, and the connection
+    /// no longer keeps it: another session may be declared.
     ///
     /// [draft-ietf-webtrans-http3-17]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     /// [`SendHttpDatagramError::SendSideClosed`]: hatate_connection_datagram::SendHttpDatagramError::SendSideClosed
     pub struct Session<S: WebTransportConnection> {
         #[pin]
         reader: DataStreamReader<S>,
-        writer: RequestStreamWriter<S>,
+        writer: ConnectWriter<S>,
+        reading: Reading,
         datagram_sender: DatagramSender<S>,
         datagram_receiver: DatagramReceiver<S>,
     }
+}
+
+/// The sending end of the CONNECT stream, as a [`Session`] holds it.
+enum ConnectWriter<S: WebTransportConnection> {
+    /// The application writes the final response with it, and the session
+    /// writes its capsules once established.
+    Open(RequestStreamWriter<S>),
+    /// The session finished the stream: after its WT_CLOSE_SESSION capsule,
+    /// or in response to the end of the session that the peer sent.
+    Finished,
+    /// The stream was reset: the session found the CONNECT stream
+    /// malformed, reading it failed, or the session could not finish it.
+    Reset,
+}
+
+impl<S: WebTransportConnection> ConnectWriter<S> {
+    /// Finishes the stream, if it is open.
+    ///
+    /// # Errors
+    ///
+    /// [`FinishRequestStreamError`]: the stream could not be finished, and
+    /// the writer reset it.
+    fn finish(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
+        match core::mem::replace(self, Self::Finished) {
+            Self::Open(writer) => writer.finish().inspect_err(|_| *self = Self::Reset),
+            done => {
+                *self = done;
+                Ok(())
+            }
+        }
+    }
+
+    /// Resets the stream with `code`, if it is open.
+    fn reset(&mut self, code: ErrorCode) {
+        if let Self::Open(writer) = core::mem::replace(self, Self::Reset) {
+            writer.reset(code);
+        }
+    }
+}
+
+/// Where a [`Session`] is in the capsules of the data stream of its
+/// CONNECT stream ([RFC 9297 §3.2]).
+///
+/// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
+#[derive(Debug)]
+enum Reading {
+    /// Before the header of a capsule: `quota` is [`u64::MAX`] less what a
+    /// read of the header that was dropped took of it, so the header is
+    /// read from its start while `quota` is [`u64::MAX`].
+    Header { quota: u64 },
+    /// In the value of a capsule given to the application, `left` bytes of
+    /// which are skipped before the next header.
+    Value { left: u64 },
+    /// In the value of the peer's WT_CLOSE_SESSION capsule, whose header is
+    /// `header`, `left` bytes of which were not read.
+    CloseValue {
+        header: CloseSessionHeader,
+        left: u64,
+    },
+    /// After the value of the peer's WT_CLOSE_SESSION capsule, `close`,
+    /// before the end of the stream.
+    AfterClose { close: CloseSession },
+    /// A read of an event was dropped in the middle of a capsule header or
+    /// of the value of a WT_CLOSE_SESSION capsule, whose bytes are gone:
+    /// the session reads no more events.
+    Interrupted,
+    /// The session was terminated ([draft §6]).
+    ///
+    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+    Terminated,
+}
+
+impl Reading {
+    /// Before the header of the next capsule, of which nothing was read.
+    const NEXT_HEADER: Self = Self::Header { quota: u64::MAX };
 }
 
 /// The two ends of the CONNECT stream of a [`Session`], borrowed
@@ -74,6 +186,25 @@ pub struct ConnectStream<'a, S: WebTransportConnection> {
     pub reader: Pin<&'a mut DataStreamReader<S>>,
     /// The writer.
     pub writer: &'a mut RequestStreamWriter<S>,
+}
+
+/// Why a [`Session`] does not read or write capsules: it is not established,
+/// or it was terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Snafu)]
+pub enum InactiveSessionError {
+    /// The session is not established: its final response was not reached,
+    /// or rejected it ([`SessionState`]). The capsules of the CONNECT
+    /// stream are read and written once it is established ([draft §3.2]).
+    ///
+    /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    #[snafu(display("the WebTransport session is not established"))]
+    NotEstablished,
+    /// The session was terminated ([draft §6]): this endpoint closed it,
+    /// the peer closed it, or reading its CONNECT stream failed.
+    ///
+    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+    #[snafu(display("the WebTransport session was terminated"))]
+    Terminated,
 }
 
 /// Where a [`Session`] is in its establishment ([draft §3.2]).
@@ -288,7 +419,8 @@ impl<S: WebTransportConnection> Session<S> {
         };
         Ok(Self {
             reader: reader.into_data_stream_reader(),
-            writer,
+            writer: ConnectWriter::Open(writer),
+            reading: Reading::NEXT_HEADER,
             datagram_sender,
             datagram_receiver,
         })
@@ -298,30 +430,71 @@ impl<S: WebTransportConnection> Session<S> {
     ///
     /// [draft §4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4
     pub const fn id(&self) -> StreamId {
-        self.writer.id()
+        self.reader.id()
     }
 
-    /// Where the session is in its establishment.
+    /// Where the session is in its establishment. A session that was
+    /// terminated was established, and stays so.
     ///
     /// # Panics
     ///
     /// When an earlier entry of the driver of the connection panicked, as
     /// every operation of its handles does.
     pub fn state(&self) -> SessionState {
+        if matches!(self.reading, Reading::Terminated) {
+            return SessionState::Established;
+        }
         let stream = self.id();
-        with_sessions(self.writer.shared_connection(), |loan| {
+        with_sessions(self.reader.shared_connection(), |loan| {
             loan.sessions.state(stream)
         })
     }
 
-    /// The two ends of the CONNECT stream: the application writes or reads
-    /// the final response of the request with them.
-    pub fn connect_stream(self: Pin<&mut Self>) -> ConnectStream<'_, S> {
-        let this = self.project();
-        ConnectStream {
-            reader: this.reader,
-            writer: this.writer,
+    /// The two ends of the CONNECT stream, until the session is established:
+    /// the application writes or reads the final response of the request
+    /// with them, and finishes a rejected request with them.
+    ///
+    /// `None` once the session is established ([`SessionState`]): the data
+    /// stream of the CONNECT stream then carries capsules, which the session
+    /// reads and writes itself ([`next_event`](Self::next_event),
+    /// [`close`](Self::close), [`request_drain`](Self::request_drain)), so
+    /// that their boundaries and the rules of their ending
+    /// ([draft §6]) hold.
+    ///
+    /// # Panics
+    ///
+    /// When an earlier entry of the driver of the connection panicked, as
+    /// every operation of its handles does.
+    ///
+    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+    pub fn connect_stream(self: Pin<&mut Self>) -> Option<ConnectStream<'_, S>> {
+        if self.state() == SessionState::Established {
+            return None;
         }
+        let this = self.project();
+        let ConnectWriter::Open(writer) = this.writer else {
+            return None;
+        };
+        Some(ConnectStream {
+            reader: this.reader,
+            writer,
+        })
+    }
+
+    /// Whether the session reads and writes capsules: it is established,
+    /// and was not terminated.
+    ///
+    /// # Errors
+    ///
+    /// [`InactiveSessionError`], checked in the order of its variants.
+    fn check_active(&self) -> Result<(), InactiveSessionError> {
+        if matches!(self.reading, Reading::Terminated) {
+            return Err(InactiveSessionError::Terminated);
+        }
+        if self.state() != SessionState::Established {
+            return Err(InactiveSessionError::NotEstablished);
+        }
+        Ok(())
     }
 
     /// The sender of the HTTP datagrams of the session; a clone sends for
@@ -336,6 +509,24 @@ impl<S: WebTransportConnection> Session<S> {
         &self.datagram_receiver
     }
 }
+
+/// The session that `reading` follows, on the CONNECT stream that `reader`
+/// reads, was terminated ([draft §6]): the connection no longer keeps it.
+///
+/// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+fn terminate<S: WebTransportConnection>(reading: &mut Reading, reader: &DataStreamReader<S>) {
+    *reading = Reading::Terminated;
+    let stream = reader.id();
+    with_sessions(reader.shared_connection(), |loan| {
+        loan.sessions.terminated(stream);
+    });
+}
+
+/// The failure of the sending end of a stream of the connection `S`.
+type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
+
+/// The failure of the receiving end of a stream of the connection `S`.
+type ReceiveErrorOf<S> = ReceiveError<LayerOf<<S as SharedConnection>::Choices>>;
 
 /// Resets the stream of `request` and stops the peer from sending on it,
 /// with `code`.

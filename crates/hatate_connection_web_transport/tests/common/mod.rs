@@ -1,0 +1,489 @@
+//! Helpers for the tests: a client and a server that both list
+//! WebTransport on the in-memory layer, driven by hand, and what a bare peer
+//! writes.
+#![allow(dead_code, reason = "each test file uses some of the helpers")]
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+    pin::{Pin, pin},
+    rc::Rc,
+    task::{Context, Poll, Waker},
+};
+
+use bytes::Buf;
+use hatate_connection::{
+    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
+    LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamReader,
+    RequestStreamWriter,
+    error::StreamReadError,
+    protocol::PartLocals,
+    quic::BidirectionalStream,
+    test_support::{MemoryLayer, MemoryReadError, memory_layers},
+};
+use hatate_connection_datagram::Config as DatagramConfig;
+use hatate_connection_extended_connect::{Headers, RequestStreamFrame};
+use hatate_connection_web_transport::{Session, Settings};
+use hatate_qpack::{
+    field_line::FieldLine as WireFieldLine,
+    integer::{PrefixedField, PrefixedInt},
+    section::{FieldSectionPayload, SectionPrefix},
+    string_literal::StringLiteral,
+};
+use hatate_wire::{
+    Role,
+    error_code::ErrorCode,
+    frame::{Frame, HeadersFrameType},
+};
+use iku_pseudo_headers_extended_connect::ExtendedConnect;
+use iku_semantics::{
+    field::{FieldIndexing, FieldSection, WithIndexing},
+    method::Method,
+    protocol::Protocol,
+    status::StatusCode,
+};
+use iku_uri::{Authority, PathAndQuery, Scheme};
+use nitori_codec::host::EncodeHostExt as _;
+use nitori_driver::nitori_hetero::{list::list, sum::Sum2};
+
+/// HTTP/3 with extended CONNECT, HTTP Datagrams and WebTransport.
+pub struct Wt;
+hatate_connection::composition!(
+    impl for Wt: LayerChoices<MemoryLayer>,
+    [
+        Http,
+        hatate_connection_extended_connect::Part,
+        hatate_connection_datagram::Part,
+        hatate_connection_web_transport::Part,
+    ]
+);
+
+/// HTTP/3 with extended CONNECT and HTTP Datagrams, without WebTransport.
+pub struct NoWt;
+hatate_connection::composition!(
+    impl for NoWt: LayerChoices<MemoryLayer>,
+    [
+        Http,
+        hatate_connection_extended_connect::Part,
+        hatate_connection_datagram::Part,
+    ]
+);
+
+pub type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
+
+/// A session of [`Wt`].
+pub type WtSession = Session<Shared<Wt>>;
+
+/// One end of a connection: its driver, a handle on it, and its layer.
+pub struct End<T: ConnectionComposition> {
+    pub shared: Shared<T>,
+    pub handle: ConnectionHandle<Shared<T>>,
+    pub layer: MemoryLayer,
+    /// Whether the driver completed, after which it is not polled.
+    ended: Cell<bool>,
+}
+
+impl<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>> End<T> {
+    pub fn new(layer: MemoryLayer, role: Role, locals: PartLocals<T>) -> Self {
+        let shared = Rc::new(RefCell::new(ConnectionDriver::<T>::with_settings(
+            layer.clone(),
+            role,
+            ConnectionConfig::default(),
+            locals,
+        )));
+        Self {
+            handle: ConnectionHandle::new(shared.clone()),
+            shared,
+            layer,
+            ended: Cell::new(false),
+        }
+    }
+
+    pub fn poll_driver(&self) {
+        if self.ended.get() {
+            return;
+        }
+        let polled =
+            Pin::new(&mut *self.shared.borrow_mut()).poll(&mut Context::from_waker(Waker::noop()));
+        self.ended.set(polled.is_ready());
+    }
+}
+
+/// The parameters of the parts of [`Wt`].
+#[derive(Default)]
+pub struct Locals {
+    pub datagram: DatagramConfig,
+    pub web_transport: Settings,
+}
+
+impl Locals {
+    pub fn list(self) -> PartLocals<Wt> {
+        list![
+            (),
+            hatate_connection_extended_connect::Settings::default(),
+            self.datagram,
+            self.web_transport,
+        ]
+    }
+}
+
+/// A client and a server of [`Wt`], with the parameters of their parts.
+pub fn pair(client: Locals, server: Locals) -> (End<Wt>, End<Wt>) {
+    let (client_layer, server_layer) = memory_layers();
+    (
+        End::new(client_layer, Role::Client, client.list()),
+        End::new(server_layer, Role::Server, server.list()),
+    )
+}
+
+pub fn default_pair() -> (End<Wt>, End<Wt>) {
+    pair(Locals::default(), Locals::default())
+}
+
+/// Polls the drivers of `client` and `server` a few times.
+pub fn settle<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
+    client: &End<T>,
+    server: &End<T>,
+) {
+    for _ in 0..20 {
+        client.poll_driver();
+        server.poll_driver();
+    }
+}
+
+pub fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Polls `future` with the drivers of `ends` until it completes.
+pub fn complete<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>, F: Future>(
+    ends: &[&End<T>],
+    future: F,
+) -> F::Output {
+    let mut future = pin!(future);
+    for _ in 0..50 {
+        if let Poll::Ready(output) = poll(future.as_mut()) {
+            return output;
+        }
+        for end in ends {
+            end.poll_driver();
+        }
+    }
+    panic!("the operation did not complete");
+}
+
+/// Polls `future` with the drivers of `ends` a few times, and checks that it
+/// does not complete.
+pub fn stays_pending<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>, F: Future>(
+    ends: &[&End<T>],
+    future: Pin<&mut F>,
+) {
+    let mut future = future;
+    for _ in 0..20 {
+        assert!(
+            poll(future.as_mut()).is_pending(),
+            "the operation completed"
+        );
+        for end in ends {
+            end.poll_driver();
+        }
+    }
+}
+
+pub fn allow<T>(value: T) -> WithIndexing<T> {
+    WithIndexing {
+        value,
+        indexing: FieldIndexing::Allow,
+    }
+}
+
+/// An extended CONNECT request for a WebTransport session at `path`.
+pub fn connect(path: &'static str) -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
+            method_indexing: FieldIndexing::Allow,
+            protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
+            scheme: allow(Scheme::HTTPS),
+            authority: Some(allow(Authority::new(b"example.com").unwrap())),
+            path: allow(PathAndQuery::from_static(path).unwrap()),
+        })),
+        fields: FieldSection::new(),
+    }
+}
+
+/// `GET https://example.com/`.
+pub fn get() -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Request(Sum2::V0(RequestPseudoHeaders::Standard {
+            method: allow(Method::GET),
+            scheme: allow(Scheme::HTTPS),
+            authority: Some(allow(Authority::new(b"example.com").unwrap())),
+            path: allow(PathAndQuery::ROOT),
+        })),
+        fields: FieldSection::new(),
+    }
+}
+
+/// A response with `status`.
+pub fn response(status: u16) -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Response(allow(StatusCode::new(status).unwrap())),
+        fields: FieldSection::new(),
+    }
+}
+
+pub type Request<T> =
+    BidirectionalStream<RequestStreamReader<Shared<T>>, RequestStreamWriter<Shared<T>>>;
+
+/// The two ends of a request stream at a client and a server.
+pub struct Streams<T: ConnectionComposition> {
+    pub client: Request<T>,
+    pub server: Request<T>,
+}
+
+/// The client opens a request stream and writes `request`, and the server
+/// accepts it and reads its head.
+pub fn request_streams(client: &End<Wt>, server: &End<Wt>, request: Headers) -> Streams<Wt> {
+    let (streams, head) = request_streams_with_head(client, server, request);
+    assert!(head.is_some());
+    streams
+}
+
+/// The client opens a request stream and writes `request`, and the server
+/// accepts it and reads its head, which it gives.
+pub fn request_streams_with_head(
+    client: &End<Wt>,
+    server: &End<Wt>,
+    request: Headers,
+) -> (Streams<Wt>, Option<Headers>) {
+    settle(client, server);
+    let mut client_request = complete(&[client, server], client.handle.open_request()).unwrap();
+    complete(
+        &[client, server],
+        client_request.send.write_headers(request),
+    )
+    .unwrap();
+    let mut server_request = complete(&[client, server], server.handle.accept_request()).unwrap();
+    let head = complete(
+        &[client, server],
+        server_request.receive.next_frame::<RequestStreamFrame<_>>(),
+    )
+    .unwrap();
+    let head = match head {
+        Some(RequestStreamFrame::Headers(headers)) => Some(headers),
+        _ => None,
+    };
+    (
+        Streams {
+            client: client_request,
+            server: server_request,
+        },
+        head,
+    )
+}
+
+/// The bytes of `payload`.
+pub fn bytes(mut payload: impl Buf) -> Vec<u8> {
+    payload.copy_to_bytes(payload.remaining()).to_vec()
+}
+
+/// The code of the reset that a read failed with.
+pub fn reset_code<E: core::fmt::Debug>(
+    read: Result<E, ReadRequestStreamError<MemoryReadError>>,
+) -> ErrorCode {
+    match read {
+        Err(ReadRequestStreamError::Stream {
+            source:
+                StreamReadError {
+                    source: MemoryReadError::Reset { code },
+                },
+        }) => code,
+        other => panic!("expected a reset stream, got {other:?}"),
+    }
+}
+
+/// Reads the final response on the CONNECT stream of the client's
+/// `session`, and gives it.
+pub fn read_response_head(ends: &[&End<Wt>], session: Pin<&mut WtSession>) -> Headers {
+    let frame = complete(
+        ends,
+        session
+            .connect_stream()
+            .expect("the session is not established")
+            .reader
+            .next_frame::<RequestStreamFrame<_>>(),
+    )
+    .unwrap();
+    let Some(RequestStreamFrame::Headers(headers)) = frame else {
+        panic!("expected the final response");
+    };
+    headers
+}
+
+/// Reads the final response on the CONNECT stream of the client's
+/// `session`, and gives its status.
+pub fn read_response(client: &End<Wt>, server: &End<Wt>, session: Pin<&mut WtSession>) -> u16 {
+    let headers = read_response_head(&[client, server], session);
+    let PseudoHeaders::Response(status) = headers.pseudo else {
+        panic!("expected a response");
+    };
+    status.value.get()
+}
+
+/// The server's `session` writes `head` as the final response.
+pub fn write_response(ends: &[&End<Wt>], session: Pin<&mut WtSession>, head: Headers) {
+    complete(
+        ends,
+        session
+            .connect_stream()
+            .expect("the session is not established")
+            .writer
+            .write_headers(head),
+    )
+    .unwrap();
+}
+
+/// A client and a server whose sessions on a request at `path` were
+/// established by a 200 response.
+pub struct EstablishedPair {
+    pub client: End<Wt>,
+    pub server: End<Wt>,
+    pub client_session: Pin<Box<WtSession>>,
+    pub server_session: Pin<Box<WtSession>>,
+}
+
+impl EstablishedPair {
+    pub fn new() -> Self {
+        let (client, server) = default_pair();
+        let (client_session, server_session) = establish(&client, &server, "/session");
+        Self {
+            client,
+            server,
+            client_session,
+            server_session,
+        }
+    }
+}
+
+/// Declares sessions on a new request at `path` at `client` and `server`,
+/// and establishes them with a 200 response.
+pub fn establish(
+    client: &End<Wt>,
+    server: &End<Wt>,
+    path: &'static str,
+) -> (Pin<Box<WtSession>>, Pin<Box<WtSession>>) {
+    let streams = request_streams(client, server, connect(path));
+    let mut server_session = Box::pin(Session::declare(streams.server).unwrap());
+    let mut client_session = Box::pin(Session::declare(streams.client).unwrap());
+    write_response(&[client, server], server_session.as_mut(), response(200));
+    assert_eq!(read_response(client, server, client_session.as_mut()), 200);
+    (client_session, server_session)
+}
+
+/// A HEADERS frame with `lines` as literal field lines, in the static mode.
+pub fn wire_headers(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let zero = PrefixedField::shortest(PrefixedInt::from(0u8));
+    let prefix = SectionPrefix::new(zero, false, zero).unwrap();
+    let lines = lines
+        .iter()
+        .map(|&(name, value)| WireFieldLine::LiteralWithLiteralName {
+            never_index: false,
+            name: StringLiteral::<_, &[u8]>::raw(name).unwrap(),
+            value: StringLiteral::<_, &[u8]>::raw(value).unwrap(),
+        });
+    let payload = FieldSectionPayload::new(prefix, lines).unwrap();
+    let frame = Frame::new(HeadersFrameType, payload).unwrap();
+    let mut wire = Vec::new();
+    wire.sync_encode_unpin(frame).unwrap();
+    wire
+}
+
+/// The head of an extended CONNECT request for a WebTransport session, as a
+/// bare client writes it.
+pub fn wire_connect() -> Vec<u8> {
+    wire_headers(&[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"webtransport-h3"),
+        (b":scheme", b"https"),
+        (b":path", b"/session"),
+        (b":authority", b"example.com"),
+    ])
+}
+
+/// The control stream of a bare client: SETTINGS_H3_DATAGRAM (0x33) = 1 and
+/// SETTINGS_WT_ENABLED (0x20b8933b) = 1.
+pub const CLIENT_CONTROL: [u8; 10] = [0x00, 0x04, 0x07, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x01];
+
+/// The control stream of a bare server: SETTINGS_ENABLE_CONNECT_PROTOCOL
+/// (0x08) = 1, SETTINGS_H3_DATAGRAM (0x33) = 1 and SETTINGS_WT_ENABLED
+/// (0x20b8933b) = 1.
+pub const SERVER_CONTROL: [u8; 12] = [
+    0x00, 0x04, 0x09, 0x08, 0x01, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x01,
+];
+
+/// `value` as a variable-length integer, in its shortest encoding.
+pub fn var_int(value: u64) -> Vec<u8> {
+    match value {
+        0..0x40 => vec![value as u8],
+        0x40..0x4000 => (0x4000 | value as u16).to_be_bytes().to_vec(),
+        0x4000..0x4000_0000 => (0x8000_0000 | value as u32).to_be_bytes().to_vec(),
+        _ => (0xc000_0000_0000_0000 | value).to_be_bytes().to_vec(),
+    }
+}
+
+/// A capsule of `capsule_type` with `value`.
+pub fn capsule(capsule_type: u64, value: &[u8]) -> Vec<u8> {
+    let mut wire = var_int(capsule_type);
+    wire.extend(var_int(value.len() as u64));
+    wire.extend(value);
+    wire
+}
+
+/// A WT_CLOSE_SESSION capsule with `code` and `message`.
+pub fn close_capsule(code: u32, message: &[u8]) -> Vec<u8> {
+    let mut value = code.to_be_bytes().to_vec();
+    value.extend(message);
+    capsule(0x2843, &value)
+}
+
+/// The WT_DRAIN_SESSION capsule.
+pub fn drain_capsule() -> Vec<u8> {
+    capsule(0x78ae, &[])
+}
+
+/// A DATA frame with `payload`.
+pub fn data_frame(payload: &[u8]) -> Vec<u8> {
+    let mut wire = vec![0x00];
+    wire.extend(var_int(payload.len() as u64));
+    wire.extend(payload);
+    wire
+}
+
+/// Reads a variable-length integer from the front of `bytes`.
+fn take_var_int(bytes: &mut &[u8]) -> u64 {
+    let length = 1 << (bytes[0] >> 6);
+    let mut value = u64::from(bytes[0] & 0x3f);
+    for byte in &bytes[1..length] {
+        value = value << 8 | u64::from(*byte);
+    }
+    *bytes = &bytes[length..];
+    value
+}
+
+/// The frames of `bytes`, whole: their types and payloads.
+pub fn frames(mut bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+        let frame_type = take_var_int(&mut bytes);
+        let length = take_var_int(&mut bytes) as usize;
+        frames.push((frame_type, bytes[..length].to_vec()));
+        bytes = &bytes[length..];
+    }
+    frames
+}
+
+/// The response head is not read; this is what a bare peer reads after it.
+pub fn data_after_head(bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let frames = frames(bytes);
+    assert_eq!(frames[0].0, 0x01, "expected the head first");
+    frames[1..].to_vec()
+}

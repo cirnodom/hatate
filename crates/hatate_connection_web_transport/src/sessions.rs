@@ -11,10 +11,11 @@ use crate::SessionState;
 /// control is off ([draft §5.1]). Not stable.
 ///
 /// A session is kept from when the application declares it until its
-/// final response rejects it, or until the application holds neither end
-/// of its CONNECT stream.
+/// final response rejects it, it is terminated ([draft §6]), or the
+/// application holds neither end of its CONNECT stream.
 ///
 /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
+/// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 #[derive(Debug, Default, Numbered)]
 pub struct WebTransportSessions {
     /// The session of the connection, if there is one.
@@ -80,8 +81,19 @@ impl WebTransportSessions {
         }
     }
 
-    /// The state of the session on `stream`, which the application holds:
-    /// one that is not kept was rejected.
+    /// The session on `stream` was terminated ([draft §6]): it no longer
+    /// counts as the session of the connection, and another may be
+    /// declared.
+    ///
+    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+    pub(crate) fn terminated(&mut self, stream: StreamId) {
+        if self.of(stream).is_some() {
+            self.session = None;
+        }
+    }
+
+    /// The state of the session on `stream`, which the application holds
+    /// and did not see terminated: one that is not kept was rejected.
     pub(crate) fn state(&self, stream: StreamId) -> SessionState {
         match self
             .session
