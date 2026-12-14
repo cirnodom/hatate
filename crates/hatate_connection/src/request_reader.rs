@@ -319,6 +319,15 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         &self.shared
     }
 
+    /// Whether the reader is past the head of its message: a client's
+    /// reader read the final response, and a server's the head of the
+    /// request; or the reader failed or was stopped before. For a protocol
+    /// part that acts only before. Not stable.
+    #[doc(hidden)]
+    pub const fn past_head(&self) -> bool {
+        !matches!(self.stage, Stage::Head)
+    }
+
     /// The next frame of the message, or `None` when the stream ended at a
     /// frame boundary after the head, which it does for good ([RFC 9114
     /// §4.1]). A stream that ended before the head is complete is an error

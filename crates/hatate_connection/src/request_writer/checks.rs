@@ -135,7 +135,9 @@ impl Checks {
             .map_err(|source| WriteRequestStreamError::Malformed { source })?;
         Ok(match status.class() {
             StatusClass::Informational => Stage::Head,
-            StatusClass::Successful if request == Some(MethodClass::Connect) => Stage::Tunnel,
+            StatusClass::Successful if request.is_some_and(MethodClass::starts_tunnel) => {
+                Stage::Tunnel
+            }
             _ => Stage::Content,
         })
     }
@@ -145,7 +147,7 @@ impl Checks {
 /// fields of.
 pub(crate) fn method_class(pseudo: &WireRequest) -> MethodClass {
     let WireRequest::Http(pseudo) = pseudo else {
-        return MethodClass::Connect;
+        return MethodClass::ExtendedConnect;
     };
     match pseudo {
         RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(&method.value),

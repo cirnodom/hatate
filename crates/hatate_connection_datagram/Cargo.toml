@@ -12,6 +12,7 @@ hatate_wire.workspace = true
 hatate_wire_datagram.workspace = true
 bytes.workspace = true
 frunk_core.workspace = true
+iku_semantics.workspace = true
 nitori_call.workspace = true
 nitori_driver.workspace = true
 sakuya_var_int.workspace = true

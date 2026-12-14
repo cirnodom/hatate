@@ -15,6 +15,7 @@ use hatate_connection::{
     protocol::{StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
+use iku_semantics::status::StatusCode;
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _, RootOf},
@@ -172,6 +173,7 @@ where
         driver: &mut ConnectionDriver<T>,
         stream: StreamId,
         side: StreamSide,
+        _status: StatusCode,
     ) -> bool {
         with_datagrams(driver, |datagrams| datagrams.final_response(stream, side)).unwrap_or(false)
     }

@@ -56,7 +56,7 @@ use crate::{
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
     message::{SendEnd, SendFailure},
-    method_slot::MethodSlot,
+    method_slot::{MethodClass, MethodSlot},
     protocol::{Selected, SendRequest, StreamSide},
     qpack_table::SectionToken,
     quic::{QuicLayer, SendError, SendStream, StreamId},
@@ -312,6 +312,26 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         &self.shared
     }
 
+    /// Whether the writer is past the head of its message: a server's
+    /// writer wrote the final response, and a client's the head of the
+    /// request. For a protocol part that acts only before. Not stable.
+    #[doc(hidden)]
+    pub fn past_head(&self) -> bool {
+        self.stage != Stage::Head
+    }
+
+    /// Whether the request of the stream is an extended CONNECT request
+    /// ([RFC 9220 §3]), as far as the two ends of the stream know: `false`
+    /// until a server's reader read the head of the request, or a client's
+    /// writer wrote it. For a protocol part that serves only extended
+    /// CONNECT requests. Not stable.
+    ///
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    #[doc(hidden)]
+    pub fn request_is_extended_connect(&self) -> bool {
+        self.method.as_ref().and_then(MethodSlot::get) == Some(MethodClass::ExtendedConnect)
+    }
+
     /// Whether the stream was aborted because an HTTP datagram came for a
     /// request without datagram semantics ([RFC 9297 §2]), which only a
     /// protocol part that tracks the request streams does: the sending part
@@ -406,17 +426,21 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         };
         let request = self.method.as_ref().and_then(MethodSlot::get);
         let next = self.checks.headers(self.stage, &headers, request)?;
-        if self.role == Role::Server && self.stage == Stage::Head && next != Stage::Head {
-            // The final response, before it is encoded: a request without
-            // datagram semantics that has datagrams is aborted ([RFC 9297
-            // §2]), and the response is not written.
+        if let (Role::Server, Stage::Head, PseudoHeaders::Response(response)) =
+            (self.role, self.stage, &headers.pseudo)
+            && next != Stage::Head
+        {
+            // The final response, before it is encoded, which the parts
+            // that track the request streams learn with its status: a
+            // request without datagram semantics that has datagrams is
+            // aborted ([RFC 9297 §2]), and the response is not written.
             //
             // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
             let id = self.id;
             if ConnectionDriver::<S::Composition>::TRACKS
                 && self
                     .shared
-                    .with(|driver| driver.final_response(id, StreamSide::Send))
+                    .with(|driver| driver.final_response(id, StreamSide::Send, response.value))
             {
                 self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
                 return Err(WriteRequestStreamError::DatagramWithoutSemantics);

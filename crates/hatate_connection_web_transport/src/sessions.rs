@@ -1,0 +1,146 @@
+//! The session of a connection, as the driver part of WebTransport keeps it
+//! on the connection node ([`WebTransportSessions`]).
+use hatate_connection::{protocol::StreamSide, quic::StreamId};
+use iku_semantics::status::{StatusClass, StatusCode};
+use nitori_driver::id::Numbered;
+
+use crate::SessionState;
+
+/// The WebTransport session of a connection, as the driver part of
+/// WebTransport keeps it on the connection node: at most one, for flow
+/// control is off ([draft §5.1]). Not stable.
+///
+/// A session is kept from when the application declares it until its
+/// final response rejects it, or until the application holds neither end
+/// of its CONNECT stream.
+///
+/// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
+#[derive(Debug, Default, Numbered)]
+pub struct WebTransportSessions {
+    /// The session of the connection, if there is one.
+    session: Option<KeptSession>,
+}
+
+/// A session that was declared, and not rejected.
+#[derive(Debug)]
+struct KeptSession {
+    /// Its CONNECT stream.
+    stream: StreamId,
+    /// Whether its final response was reached.
+    phase: Phase,
+    /// Whether the application holds the reader of the CONNECT stream.
+    reader_held: bool,
+    /// Whether the application holds the writer of the CONNECT stream.
+    writer_held: bool,
+}
+
+/// Where a kept session is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Before its final response.
+    Declared,
+    /// Its final response had a 2xx status.
+    Established,
+}
+
+/// Another session is kept: the connection has at most one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnotherSession;
+
+impl WebTransportSessions {
+    /// No session.
+    pub(crate) const fn new() -> Self {
+        Self { session: None }
+    }
+
+    /// Keeps the session that the application declares on the request
+    /// stream `stream`, before its final response.
+    ///
+    /// # Errors
+    ///
+    /// [`AnotherSession`]: a session is kept already.
+    pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), AnotherSession> {
+        if self.session.is_some() {
+            return Err(AnotherSession);
+        }
+        self.session = Some(KeptSession {
+            stream,
+            phase: Phase::Declared,
+            reader_held: true,
+            writer_held: true,
+        });
+        Ok(())
+    }
+
+    /// Forgets the session on `stream` that [`declare`](Self::declare)
+    /// kept, for a declaration that did not complete.
+    pub(crate) fn withdraw(&mut self, stream: StreamId) {
+        if self.of(stream).is_some() {
+            self.session = None;
+        }
+    }
+
+    /// The state of the session on `stream`, which the application holds:
+    /// one that is not kept was rejected.
+    pub(crate) fn state(&self, stream: StreamId) -> SessionState {
+        match self
+            .session
+            .as_ref()
+            .filter(|session| session.stream == stream)
+        {
+            Some(KeptSession {
+                phase: Phase::Declared,
+                ..
+            }) => SessionState::Declared,
+            Some(KeptSession {
+                phase: Phase::Established,
+                ..
+            }) => SessionState::Established,
+            None => SessionState::Rejected,
+        }
+    }
+
+    /// The final response of the request on `stream` was reached with
+    /// `status`: a session on the stream is established by a 2xx status,
+    /// and rejected by another ([draft §3.2]). Whether it rejected a
+    /// session, which is forgotten.
+    ///
+    /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    pub(crate) fn final_response(&mut self, stream: StreamId, status: StatusCode) -> bool {
+        let Some(session) = self.of(stream) else {
+            return false;
+        };
+        if status.class() == StatusClass::Successful {
+            session.phase = Phase::Established;
+            return false;
+        }
+        self.session = None;
+        true
+    }
+
+    /// The application no longer holds the reader or the writer of the
+    /// request stream `stream`, as `side` names it: a session on the stream
+    /// is forgotten once it holds neither.
+    pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
+        let Some(session) = self.of(stream) else {
+            return;
+        };
+        match side {
+            StreamSide::Receive => session.reader_held = false,
+            StreamSide::Send => session.writer_held = false,
+        }
+        if !session.reader_held && !session.writer_held {
+            self.session = None;
+        }
+    }
+
+    /// The session on `stream`, if it is the one kept.
+    fn of(&mut self, stream: StreamId) -> Option<&mut KeptSession> {
+        self.session
+            .as_mut()
+            .filter(|session| session.stream == stream)
+    }
+}
+
+#[cfg(test)]
+mod tests;

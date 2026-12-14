@@ -20,6 +20,7 @@ use hatate_wire::{
         set::{SettingList as WireSettings, Settings, SettingsOf, SettingsPart},
     },
 };
+use iku_semantics::status::StatusCode;
 use nitori_driver::nitori_hetero::list::{FullList, List, NonEmpty, for_list_shapes};
 use nitori_io::Value;
 
@@ -389,10 +390,10 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// while the application still holds its reader or writer.
     fn released(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
 
-    /// The final response of the request on `stream` is reached: a server
-    /// writes it, before it is encoded, and a client read it. `side` is the
-    /// side that reached it, the sending side of a server and the receiving
-    /// side of a client.
+    /// The final response of the request on `stream` is reached, with the
+    /// status code `status`: a server writes it, before it is encoded, and
+    /// a client read it. `side` is the side that reached it, the sending
+    /// side of a server and the receiving side of a client.
     ///
     /// `true` when the part aborts the stream: the caller aborts `side`
     /// now, and the other side is aborted by its next operation
@@ -401,6 +402,7 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
         _driver: &mut ConnectionDriver<T>,
         _stream: StreamId,
         _side: StreamSide,
+        _status: StatusCode,
     ) -> bool {
         false
     }
@@ -453,11 +455,12 @@ macro_rules! track_request_streams {
                 driver: &mut ConnectionDriver<T>,
                 stream: StreamId,
                 side: StreamSide,
+                status: StatusCode,
             ) -> bool {
                 // Every part is told, whichever aborts.
-                $head::final_response(driver, stream, side)
-                    $(| $ty::final_response(driver, stream, side))*
-                    | $r::final_response(driver, stream, side)
+                $head::final_response(driver, stream, side, status)
+                    $(| $ty::final_response(driver, stream, side, status))*
+                    | $r::final_response(driver, stream, side, status)
             }
             fn take_abort(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
                 $head::take_abort(driver, stream, side)

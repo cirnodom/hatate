@@ -24,6 +24,12 @@ use iku_semantics::method::Method;
 pub(crate) enum MethodClass {
     /// CONNECT: a successful response starts a tunnel.
     Connect,
+    /// CONNECT with the `:protocol` pseudo-header field, extended CONNECT
+    /// ([RFC 9220 §3]): a successful response starts a tunnel, as for
+    /// CONNECT.
+    ///
+    /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
+    ExtendedConnect,
     /// HEAD: the response has no content.
     Head,
     /// Any other method.
@@ -42,11 +48,20 @@ impl MethodClass {
         }
     }
 
+    /// Whether a successful response to the request starts a tunnel: the
+    /// request is CONNECT or extended CONNECT ([RFC 9114 §4.4]).
+    ///
+    /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
+    pub(crate) const fn starts_tunnel(self) -> bool {
+        matches!(self, Self::Connect | Self::ExtendedConnect)
+    }
+
     const fn code(self) -> u8 {
         match self {
             Self::Connect => 1,
             Self::Head => 2,
             Self::Other => 3,
+            Self::ExtendedConnect => 4,
         }
     }
 
@@ -55,6 +70,7 @@ impl MethodClass {
             1 => Some(Self::Connect),
             2 => Some(Self::Head),
             3 => Some(Self::Other),
+            4 => Some(Self::ExtendedConnect),
             _ => None,
         }
     }

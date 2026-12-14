@@ -34,7 +34,7 @@ pub(super) enum Content {
 ///
 /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
 pub(super) fn request_content(method: MethodClass, length: Option<ContentLength>) -> Content {
-    if method == MethodClass::Connect {
+    if method.starts_tunnel() {
         Content::Tunnel
     } else {
         Content::Message {
@@ -55,7 +55,7 @@ pub(super) fn response_content(
     status: StatusCode,
     length: Option<ContentLength>,
 ) -> Content {
-    if method == MethodClass::Connect && status.class() == StatusClass::Successful {
+    if method.starts_tunnel() && status.class() == StatusClass::Successful {
         return Content::Tunnel;
     }
     if method == MethodClass::Head || matches!(status.get(), 204 | 304) {

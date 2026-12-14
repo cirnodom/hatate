@@ -498,6 +498,25 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         true
     }
 
+    /// Another protocol part is done with the HTTP datagrams of the
+    /// request stream `stream`, which the application declared semantics
+    /// for: a WebTransport session whose request was answered with a
+    /// status other than 2xx. The datagrams that came are dropped, and so
+    /// are those that come; the senders and receivers of the application
+    /// find both sides closed, as when its reader and writer are done with
+    /// them. Not stable.
+    #[doc(hidden)]
+    pub fn discard(&mut self, stream: StreamId) {
+        let Some(tracked) = self.streams.get_mut(&stream) else {
+            return;
+        };
+        tracked.queue.clear();
+        tracked.receive = Side::Closed;
+        tracked.send = Side::Closed;
+        tracked.wake_receivers();
+        self.forget_if_done(stream);
+    }
+
     /// Whether this endpoint sends SETTINGS_H3_DATAGRAM with the value 1.
     pub(crate) const fn sent_h3_datagram(&self) -> bool {
         self.bounds.sent_h3_datagram
