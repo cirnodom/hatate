@@ -3,7 +3,9 @@
 //! ([`Session::request_drain`]), each the payload of a DATA frame of its own.
 use core::pin::Pin;
 
-use hatate_connection::{FinishRequestStreamError, WriteRequestStreamError, frame::Data};
+use hatate_connection::{
+    FinishRequestStreamError, RequestStreamWriter, WriteRequestStreamError, frame::Data,
+};
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{CapsuleHeader, WriteCapsuleHeaderError, WriteCapsuleHeaderExt as _};
 use iku_web_transport::{
@@ -14,7 +16,7 @@ use nitori_codec::{EncodeOn, EncodedLen, Widen};
 use nitori_io::{Combine, Write};
 use snafu::{ResultExt as _, Snafu};
 
-use super::{ConnectWriter, InactiveSessionError, SendErrorOf, Session, terminate};
+use super::{ConnectWriter, InactiveSessionError, Parts, SendErrorOf, Session, terminate};
 use crate::connection::WebTransportConnection;
 
 /// A WT_CLOSE_SESSION capsule, written whole as the payload of one DATA
@@ -116,8 +118,9 @@ pub enum CloseSessionError<W> {
         source: InactiveSessionError,
     },
     /// The DATA frame of the WT_CLOSE_SESSION capsule could not be written,
-    /// as [`RequestStreamWriter::write_frame`] fails: the capsule was not
-    /// sent, and the session is as the writer left it.
+    /// as [`RequestStreamWriter::write_frame`] fails: the session reset the
+    /// CONNECT stream and stopped the peer from sending on it with
+    /// WT_SESSION_GONE, and is terminated.
     ///
     /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
     #[snafu(display("could not write the WT_CLOSE_SESSION capsule"))]
@@ -150,7 +153,10 @@ pub enum RequestDrainError<W> {
         source: InactiveSessionError,
     },
     /// The DATA frame of the WT_DRAIN_SESSION capsule could not be written,
-    /// as [`RequestStreamWriter::write_frame`] fails.
+    /// as [`RequestStreamWriter::write_frame`] fails: the capsules of the
+    /// CONNECT stream are broken off, and the session reset the stream and
+    /// stopped the peer from sending on it with WT_SESSION_GONE, and is
+    /// terminated.
     ///
     /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
     #[snafu(display("could not write the WT_DRAIN_SESSION capsule"))]
@@ -164,23 +170,30 @@ impl<S: WebTransportConnection> Session<S> {
     /// Closes the session with `close`, its code and message ([draft §6]):
     /// writes a WT_CLOSE_SESSION capsule in a DATA frame of its own,
     /// finishes the CONNECT stream, and stops the peer from sending on it
-    /// with WT_SESSION_GONE. The session is then terminated, and the peer
-    /// finishes or resets its side of the stream.
+    /// with WT_SESSION_GONE. The peer finishes or resets its side of the
+    /// stream.
     ///
+    /// The session is terminated by the close, from its start, whatever
+    /// comes of the writing: a capsule that could not be written leaves the
+    /// stream reset and the peer stopped, with WT_SESSION_GONE. Either way,
+    /// once the close returns or is dropped, the HTTP datagrams of the
+    /// session are no longer sent, and the connection no longer keeps it.
     /// The session is closed once: a terminated session, whichever endpoint
     /// ended it, is not closed again.
     ///
     /// # Cancellation
     ///
     /// Dropped while it writes the capsule, the close leaves the DATA frame
-    /// cut short, as a dropped [`RequestStreamWriter::write_frame`] does;
-    /// the session is not terminated, and a later close fails to write.
+    /// cut short, as a dropped [`RequestStreamWriter::write_frame`] does,
+    /// and resets the stream and stops the peer from sending on it, with
+    /// WT_SESSION_GONE.
     ///
     /// # Errors
     ///
     /// [`CloseSessionError`]: the session is not established or was
     /// terminated, the capsule could not be written, or the stream could not
-    /// be finished after it.
+    /// be finished after it; the session is terminated by all but the
+    /// first.
     ///
     /// # Panics
     ///
@@ -196,20 +209,19 @@ impl<S: WebTransportConnection> Session<S> {
     ) -> Result<(), CloseSessionError<SendErrorOf<S>>> {
         self.check_active()
             .context(close_session_error::InactiveSnafu)?;
-        let this = self.project();
-        let ConnectWriter::Open(writer) = this.writer else {
-            // invariant: the session resets or finishes its writer only when
-            // it is terminated.
-            unreachable!("an active session holds its writer")
-        };
-        writer
+        let parts = self.parts();
+        // [draft §6]: sending the capsule terminates the session; the close
+        // does, from its start.
+        terminate(parts.reading, &parts.reader);
+        let mut write = CapsuleWrite::new(parts);
+        write
+            .writer()
             .write_frame(Data(CloseSessionCapsule(close)))
             .await
             .context(close_session_error::WriteSnafu)?;
-        let finished = this.writer.finish();
-        let mut reader = this.reader;
-        reader.as_mut().stop_sending(WT_SESSION_GONE);
-        terminate(this.reading, &reader);
+        let mut parts = write.written();
+        let finished = parts.writer.finish();
+        parts.reader.as_mut().stop_sending(WT_SESSION_GONE);
         finished.context(close_session_error::FinishSnafu)
     }
 
@@ -217,10 +229,19 @@ impl<S: WebTransportConnection> Session<S> {
     /// writes a WT_DRAIN_SESSION capsule in a DATA frame of its own. The
     /// session goes on as before.
     ///
+    /// # Cancellation
+    ///
+    /// Dropped while it writes the capsule, the request leaves the DATA
+    /// frame cut short, as a dropped [`RequestStreamWriter::write_frame`]
+    /// does, and the capsules of the CONNECT stream broken off: the session
+    /// resets the stream and stops the peer from sending on it, with
+    /// WT_SESSION_GONE, and is terminated.
+    ///
     /// # Errors
     ///
     /// [`RequestDrainError`]: the session is not established or was
-    /// terminated, or the capsule could not be written.
+    /// terminated, or the capsule could not be written, which terminates
+    /// the session.
     ///
     /// # Panics
     ///
@@ -228,19 +249,69 @@ impl<S: WebTransportConnection> Session<S> {
     /// every operation of its handles does.
     ///
     /// [draft §4.7]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.7
+    /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
     #[doc(alias = "WT_DRAIN_SESSION")]
     pub async fn request_drain(
         self: Pin<&mut Self>,
     ) -> Result<(), RequestDrainError<SendErrorOf<S>>> {
         self.check_active()
             .context(request_drain_error::InactiveSnafu)?;
-        let ConnectWriter::Open(writer) = self.project().writer else {
-            // invariant: as for `close`.
+        let mut write = CapsuleWrite::new(self.parts());
+        write
+            .writer()
+            .write_frame(Data(DrainSessionCapsule))
+            .await
+            .context(request_drain_error::WriteSnafu)?;
+        write.written();
+        Ok(())
+    }
+}
+
+/// The parts of a session while it writes a capsule on the CONNECT stream.
+/// Dropped before the capsule is written, because the write failed or was
+/// dropped, the write leaves the capsules of the stream broken off: the
+/// session resets the stream and stops the peer from sending on it, with
+/// WT_SESSION_GONE, and is terminated.
+struct CapsuleWrite<'a, S: WebTransportConnection> {
+    /// The parts, until the capsule is written.
+    parts: Option<Parts<'a, S>>,
+}
+
+impl<'a, S: WebTransportConnection> CapsuleWrite<'a, S> {
+    /// For an active session, whose writer is open.
+    const fn new(parts: Parts<'a, S>) -> Self {
+        Self { parts: Some(parts) }
+    }
+
+    /// The writer of the CONNECT stream.
+    fn writer(&mut self) -> &mut RequestStreamWriter<S> {
+        let Some(Parts {
+            writer: ConnectWriter::Open(writer),
+            ..
+        }) = &mut self.parts
+        else {
+            // invariant: the session resets or finishes its writer only
+            // when it is terminated, or after the capsule is written.
             unreachable!("an active session holds its writer")
         };
         writer
-            .write_frame(Data(DrainSessionCapsule))
-            .await
-            .context(request_drain_error::WriteSnafu)
+    }
+
+    /// The capsule is written: the parts, given back.
+    fn written(mut self) -> Parts<'a, S> {
+        self.parts
+            .take()
+            // invariant: they are taken here only, which consumes the write.
+            .expect("the parts are held until the capsule is written")
+    }
+}
+
+impl<S: WebTransportConnection> Drop for CapsuleWrite<'_, S> {
+    fn drop(&mut self) {
+        if let Some(mut parts) = self.parts.take() {
+            parts.writer.reset(WT_SESSION_GONE);
+            parts.reader.as_mut().stop_sending(WT_SESSION_GONE);
+            terminate(parts.reading, &parts.reader);
+        }
     }
 }

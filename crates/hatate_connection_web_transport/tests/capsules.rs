@@ -1,9 +1,9 @@
 //! The capsules of established WebTransport sessions, on the in-memory
 //! layer: the negotiation fields of the request and the response, the
 //! CONNECT stream that the session stops lending once established, its
-//! events, closing and draining both ways, and what a bare peer makes of
-//! them and makes them face (draft-ietf-webtrans-http3-17 §3.2, §3.3, §4.7,
-//! §6; RFC 9297 §3).
+//! events, closing and draining both ways, the ending of the CONNECT stream
+//! without a capsule, and what a bare peer makes of them and makes them face
+//! (draft-ietf-webtrans-http3-17 §3.2, §3.3, §4.7, §5.4, §6; RFC 9297 §3).
 mod common;
 
 use std::{
@@ -19,7 +19,7 @@ use common::{
     request_streams_with_head, response, stays_pending, wire_connect, wire_headers, write_response,
 };
 use hatate_connection::{
-    quic::SendStream as _,
+    quic::{ReceiveStream as _, SendStream as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, MemoryReadError, memory_layers},
 };
 use hatate_connection_datagram::SendHttpDatagramError;
@@ -27,10 +27,11 @@ use hatate_connection_extended_connect::{
     RequestStreamFrame, headers_from_request, headers_from_response, into_request, into_response,
 };
 use hatate_connection_web_transport::{
-    InactiveSessionError, NextEventError, Session, SessionEvent, SessionState,
+    CloseSessionError, FinishSessionError, InactiveSessionError, NextEventError, RequestDrainError,
+    Session, SessionEvent, SessionState, TerminatedSessionError,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
-use hatate_wire_web_transport::WT_SESSION_GONE;
+use hatate_wire_web_transport::{WT_ALPN_ERROR, WT_SESSION_GONE};
 use iku_semantics::field::{ReadField as _, SetField as _};
 use iku_web_transport::{
     ApplicationErrorMessage, AvailableProtocols, AvailableProtocolsKey, CloseSession,
@@ -58,6 +59,46 @@ fn expect_closed(ends: &[&End<Wt>], session: Pin<&mut WtSession>) -> CloseSessio
         Ok(SessionEvent::Closed(close)) => close,
         other => panic!("expected the session to be closed, got {other:?}"),
     }
+}
+
+/// That a session was terminated, as its events find it.
+const TERMINATED: InactiveSessionError = InactiveSessionError::Terminated {
+    source: TerminatedSessionError,
+};
+
+/// That the HTTP datagrams of `session` are no longer sent.
+fn sends_no_datagrams(session: &WtSession) {
+    assert_eq!(
+        session.datagram_sender().send(Bytes::from_static(b"late")),
+        Err(SendHttpDatagramError::SendSideClosed)
+    );
+}
+
+/// That `session` was terminated: its events, its capsules and the ending
+/// of its CONNECT stream fail, it lends no CONNECT stream, and its datagrams
+/// are no longer sent.
+fn terminated(ends: &[&End<Wt>], mut session: Pin<&mut WtSession>) {
+    inactive(ends, session.as_mut(), TERMINATED);
+    assert!(matches!(
+        complete(ends, session.as_mut().close(&close_session(1, ""))),
+        Err(CloseSessionError::Inactive { source: TERMINATED })
+    ));
+    assert!(matches!(
+        complete(ends, session.as_mut().request_drain()),
+        Err(RequestDrainError::Inactive { source: TERMINATED })
+    ));
+    assert!(matches!(
+        session.as_mut().finish(),
+        Err(FinishSessionError::Terminated {
+            source: TerminatedSessionError
+        })
+    ));
+    assert_eq!(
+        session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED),
+        Err(TerminatedSessionError)
+    );
+    assert!(session.as_mut().connect_stream().is_none());
+    sends_no_datagrams(&session);
 }
 
 /// Whether the next event of `session` fails as inactive with `which`.
@@ -138,7 +179,7 @@ fn the_connect_stream_is_lent_until_the_session_is_established() {
 }
 
 #[test]
-fn a_rejected_session_lends_the_connect_stream_to_finish_the_request() {
+fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let streams = request_streams(&client, &server, connect("/session"));
@@ -151,7 +192,8 @@ fn a_rejected_session_lends_the_connect_stream_to_finish_the_request() {
     );
     assert_eq!(server_session.state(), SessionState::Rejected);
 
-    // A rejected session has no events, and its request is finished as any.
+    // A rejected session has no events; the server writes the rest of the
+    // response, and finishes it.
     inactive(
         &ends,
         client_session.as_mut(),
@@ -159,11 +201,75 @@ fn a_rejected_session_lends_the_connect_stream_to_finish_the_request() {
     );
     let stream = server_session.as_mut().connect_stream().unwrap();
     complete(&ends, stream.writer.write_data(&b"not here"[..])).unwrap();
+    server_session.as_mut().finish().unwrap();
+    // It is terminated, and stays rejected.
+    assert_eq!(server_session.state(), SessionState::Rejected);
+    terminated(&ends, server_session.as_mut());
+
+    // The client reads the whole response, to the end of the stream.
     let stream = client_session.as_mut().connect_stream().unwrap();
     let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
     let Some(RequestStreamFrame::Data(_)) = frame else {
         panic!("expected the content of the response");
     };
+    let stream = client_session.as_mut().connect_stream().unwrap();
+    let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
+    assert!(frame.is_none(), "expected the end of the response");
+    client_session.as_mut().finish().unwrap();
+    assert_eq!(client_session.state(), SessionState::Rejected);
+}
+
+#[test]
+fn a_declared_session_is_aborted_with_a_code() {
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let streams = request_streams(&client, &server, connect("/session"));
+    let mut server_session = pin!(Session::declare(streams.server).unwrap());
+    let mut client_session = pin!(Session::declare(streams.client).unwrap());
+    // The server rejects the session without a response.
+    server_session
+        .as_mut()
+        .abort(ErrorCode::H3_REQUEST_REJECTED)
+        .unwrap();
+    assert_eq!(server_session.state(), SessionState::Declared);
+    terminated(&ends, server_session.as_mut());
+    // The connection no longer keeps it.
+    let streams = request_streams(&client, &server, connect("/again"));
+    let mut again = pin!(Session::declare(streams.server).unwrap());
+    // The client finds its request reset.
+    let stream = client_session.as_mut().connect_stream().unwrap();
+    let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>());
+    assert_eq!(common::reset_code(frame), ErrorCode::H3_REQUEST_REJECTED);
+    write_response(&ends, again.as_mut(), response(200));
+}
+
+#[test]
+fn final_responses_204_205_and_206_reject_the_session() {
+    for status in [204, 205, 206] {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        let streams = request_streams(&client, &server, connect("/session"));
+        let mut server_session = pin!(Session::declare(streams.server).unwrap());
+        let mut client_session = pin!(Session::declare(streams.client).unwrap());
+        // A server that writes one rejects the session.
+        write_response(&ends, server_session.as_mut(), response(status));
+        assert_eq!(server_session.state(), SessionState::Rejected);
+        sends_no_datagrams(&server_session);
+        // A client that reads one finds the session rejected, and aborts
+        // it as malformed.
+        assert_eq!(
+            read_response(&client, &server, client_session.as_mut()),
+            status
+        );
+        assert_eq!(client_session.state(), SessionState::Rejected);
+        sends_no_datagrams(&client_session);
+        client_session
+            .as_mut()
+            .abort(ErrorCode::H3_MESSAGE_ERROR)
+            .unwrap();
+        // Another session may be declared.
+        establish(&client, &server, "/again");
+    }
 }
 
 /// `closer` closes its session with code 7 and the message "bye", and the
@@ -182,15 +288,7 @@ fn closes(pair: &mut EstablishedPair, closer: Role) {
     for session in [closing, closed] {
         // Terminated, and still established.
         assert_eq!(session.state(), SessionState::Established);
-        assert!(session.as_mut().connect_stream().is_none());
-        inactive(&ends, session.as_mut(), InactiveSessionError::Terminated);
-        assert!(complete(&ends, session.as_mut().close(&close_session(1, ""))).is_err());
-        assert!(complete(&ends, session.as_mut().request_drain()).is_err());
-        // Its datagrams are no longer sent.
-        assert_eq!(
-            session.datagram_sender().send(Bytes::from_static(b"late")),
-            Err(SendHttpDatagramError::SendSideClosed)
-        );
+        terminated(&ends, session.as_mut());
     }
 }
 
@@ -305,11 +403,7 @@ impl BareClient {
             self.stream.send.stopped(),
             Some(ErrorCode::H3_MESSAGE_ERROR)
         );
-        inactive(
-            &[&self.server],
-            self.session.as_mut(),
-            InactiveSessionError::Terminated,
-        );
+        terminated(&[&self.server], self.session.as_mut());
     }
 
     /// The server reset its side of the stream with H3_MESSAGE_ERROR, after
@@ -319,11 +413,7 @@ impl BareClient {
             self.stream.receive.reset_code(),
             Some(ErrorCode::H3_MESSAGE_ERROR)
         );
-        inactive(
-            &[&self.server],
-            self.session.as_mut(),
-            InactiveSessionError::Terminated,
-        );
+        terminated(&[&self.server], self.session.as_mut());
     }
 }
 
@@ -353,35 +443,38 @@ fn a_drain_is_one_data_frame() {
 }
 
 #[test]
-fn a_received_close_terminates_the_session_without_waiting_for_the_end_of_the_stream() {
+fn a_received_close_terminates_the_session_and_is_given_at_the_end_of_the_stream() {
     let mut bare = BareClient::new();
-    // The client sends the close and neither finishes its side nor goes on.
+    // The client sends the close, and does not finish its side yet.
     bare.send(&close_capsule(42, b"gone"));
-    let close = expect_closed(&[&bare.server], bare.session.as_mut());
-    assert_eq!(close, close_session(42, "gone"));
-    // The session answered with the end of its side and with STOP_SENDING.
+    stays_pending(&[&bare.server], pin!(bare.session.as_mut().next_event()));
+    // The session is terminated as soon as it read the close: it finished
+    // its side, did not stop the client, and its datagrams are no longer
+    // sent.
     assert!(bare.stream.receive.finished());
     assert_eq!(bare.stream.receive.reset_code(), None);
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
-    // It is terminated: its datagrams are no longer sent.
+    assert_eq!(bare.stream.send.stopped(), None);
+    assert_eq!(bare.session.state(), SessionState::Established);
+    sends_no_datagrams(&bare.session);
+    assert!(matches!(
+        complete(
+            &[&bare.server],
+            bare.session.as_mut().close(&close_session(1, ""))
+        ),
+        Err(CloseSessionError::Inactive { source: TERMINATED })
+    ));
     assert_eq!(
-        bare.session
-            .datagram_sender()
-            .send(Bytes::from_static(b"late")),
-        Err(SendHttpDatagramError::SendSideClosed)
+        bare.session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED),
+        Err(TerminatedSessionError)
     );
-    inactive(
-        &[&bare.server],
-        bare.session.as_mut(),
-        InactiveSessionError::Terminated,
-    );
-    // The end of the client's side that comes later changes nothing.
+    // The read that was dropped goes on in the next, which gives the close
+    // once the client finished its side.
+    stays_pending(&[&bare.server], pin!(bare.session.as_mut().next_event()));
     bare.stream.send.end();
-    inactive(
-        &[&bare.server],
-        bare.session.as_mut(),
-        InactiveSessionError::Terminated,
-    );
+    let close = expect_closed(&[&bare.server], bare.session.as_mut());
+    assert_eq!(close, close_session(42, "gone"));
+    assert_eq!(bare.stream.send.stopped(), None);
+    terminated(&[&bare.server], bare.session.as_mut());
 }
 
 #[test]
@@ -452,10 +545,17 @@ fn capsules_the_session_does_not_interpret_are_given_with_their_value() {
 #[test]
 fn flow_control_capsules_are_skipped_with_their_values() {
     let mut bare = BareClient::new();
-    // WT_MAX_DATA, WT_MAX_STREAM_DATA, WT_MAX_STREAMS (both), WT_DATA_BLOCKED,
-    // WT_STREAM_DATA_BLOCKED and WT_STREAMS_BLOCKED (both).
+    // WT_MAX_DATA, WT_MAX_STREAMS (both), WT_DATA_BLOCKED and
+    // WT_STREAMS_BLOCKED (both).
     let mut wire = Vec::new();
-    for capsule_type in 0x190b_4d3d..=0x190b_4d44 {
+    for capsule_type in [
+        0x190b_4d3d,
+        0x190b_4d3f,
+        0x190b_4d40,
+        0x190b_4d41,
+        0x190b_4d43,
+        0x190b_4d44,
+    ] {
         wire.extend(capsule(capsule_type, &[0x80, 0, 0, 0x10]));
     }
     wire.extend(drain_capsule());
@@ -478,10 +578,32 @@ fn flow_control_capsules_are_skipped_with_their_values() {
 
     // A close after them comes as ever.
     bare.send(&close_capsule(1, b"x"));
+    bare.stream.send.end();
     assert_eq!(
         expect_closed(&[&bare.server], bare.session.as_mut()),
         close_session(1, "x")
     );
+}
+
+#[test]
+fn max_stream_data_and_stream_data_blocked_reset_the_stream() {
+    // WT_MAX_STREAM_DATA.
+    let mut bare = BareClient::new();
+    bare.send(&capsule(0x190b_4d3e, &[0x80, 0, 0, 0x10]));
+    assert!(matches!(
+        bare.next_event(),
+        Err(NextEventError::MaxStreamDataProhibited)
+    ));
+    bare.assert_reset();
+
+    // WT_STREAM_DATA_BLOCKED.
+    let mut bare = BareClient::new();
+    bare.send(&capsule(0x190b_4d42, &[0x80, 0, 0, 0x10]));
+    assert!(matches!(
+        bare.next_event(),
+        Err(NextEventError::StreamDataBlockedProhibited)
+    ));
+    bare.assert_reset();
 }
 
 #[test]
@@ -534,24 +656,50 @@ fn a_close_message_that_is_not_utf8_resets_the_stream() {
 }
 
 #[test]
-fn what_follows_a_close_is_not_read() {
+fn what_comes_with_a_close_resets_the_stream_both_ways() {
     let mut bare = BareClient::new();
-    // The close and a capsule after it, in the same DATA frame, and more
-    // data in another: the session is terminated at the close.
+    // The close and a capsule after it, in the same DATA frame: the session
+    // finds them before it finishes its side.
     let mut wire = close_capsule(1, b"");
     wire.extend(drain_capsule());
     bare.send(&wire);
+    let close = expect_closed(&[&bare.server], bare.session.as_mut());
+    assert_eq!(close, close_session(1, ""));
+    assert!(!bare.stream.receive.finished());
+    bare.assert_reset();
+}
+
+#[test]
+fn what_comes_after_a_close_stops_the_peer() {
+    let mut bare = BareClient::new();
+    // The close, and a capsule once the session finished its side, which is
+    // not reset then.
+    bare.send(&close_capsule(1, b""));
+    stays_pending(&[&bare.server], pin!(bare.session.as_mut().next_event()));
     bare.send(&drain_capsule());
     let close = expect_closed(&[&bare.server], bare.session.as_mut());
     assert_eq!(close, close_session(1, ""));
     assert!(bare.stream.receive.finished());
     assert_eq!(bare.stream.receive.reset_code(), None);
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
-    inactive(
-        &[&bare.server],
-        bare.session.as_mut(),
-        InactiveSessionError::Terminated,
+    assert_eq!(
+        bare.stream.send.stopped(),
+        Some(ErrorCode::H3_MESSAGE_ERROR)
     );
+    terminated(&[&bare.server], bare.session.as_mut());
+}
+
+#[test]
+fn a_reset_after_a_close_fails_the_read() {
+    let mut bare = BareClient::new();
+    bare.send(&close_capsule(1, b""));
+    stays_pending(&[&bare.server], pin!(bare.session.as_mut().next_event()));
+    bare.stream.send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+    assert!(matches!(
+        bare.next_event(),
+        Err(NextEventError::Read { .. })
+    ));
+    assert!(bare.stream.receive.finished());
+    terminated(&[&bare.server], bare.session.as_mut());
 }
 
 #[test]
@@ -665,17 +813,64 @@ fn a_reset_of_the_connect_stream_terminates_the_session() {
         Err(NextEventError::Read { .. })
     ));
     assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
-    assert_eq!(
-        bare.session
-            .datagram_sender()
-            .send(Bytes::from_static(b"late")),
-        Err(SendHttpDatagramError::SendSideClosed)
-    );
-    inactive(
-        &[&bare.server],
-        bare.session.as_mut(),
-        InactiveSessionError::Terminated,
-    );
+    terminated(&[&bare.server], bare.session.as_mut());
+}
+
+#[test]
+fn a_failed_read_terminates_the_session() {
+    let mut bare = BareClient::new();
+    bare.stream
+        .send
+        .fail_transport(ErrorCode::H3_INTERNAL_ERROR);
+    assert!(matches!(
+        bare.next_event(),
+        Err(NextEventError::Read { .. })
+    ));
+    // The reader that failed has no stream left to stop.
+    assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
+    terminated(&[&bare.server], bare.session.as_mut());
+}
+
+#[test]
+fn a_close_that_cannot_be_written_terminates_the_session() {
+    let mut bare = BareClient::new();
+    // The client stopped the server from sending, as when both close at once.
+    bare.stream.receive.stop_sending(ErrorCode::H3_NO_ERROR);
+    assert!(matches!(
+        complete(
+            &[&bare.server],
+            bare.session.as_mut().close(&close_session(1, ""))
+        ),
+        Err(CloseSessionError::Write { .. })
+    ));
+    assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
+    assert_eq!(bare.session.state(), SessionState::Established);
+    terminated(&[&bare.server], bare.session.as_mut());
+}
+
+#[test]
+fn a_drain_that_cannot_be_written_terminates_the_session() {
+    let mut bare = BareClient::new();
+    bare.stream.receive.stop_sending(ErrorCode::H3_NO_ERROR);
+    assert!(matches!(
+        complete(&[&bare.server], bare.session.as_mut().request_drain()),
+        Err(RequestDrainError::Write { .. })
+    ));
+    assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
+    terminated(&[&bare.server], bare.session.as_mut());
+}
+
+#[test]
+fn an_established_session_is_finished_without_a_capsule() {
+    let mut bare = BareClient::new();
+    bare.session.as_mut().finish().unwrap();
+    // The client reads the end of the stream, and no capsule.
+    assert_eq!(data_after_head(&bare.stream.receive.read_available()), []);
+    assert!(bare.stream.receive.finished());
+    assert_eq!(bare.stream.receive.reset_code(), None);
+    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(bare.session.state(), SessionState::Established);
+    terminated(&[&bare.server], bare.session.as_mut());
 }
 
 /// A client of [`Wt`] and a bare server, which sent its SETTINGS: the client
@@ -741,36 +936,39 @@ fn a_client_session_reads_the_capsules_of_the_server() {
         close_session(9, "done")
     );
     // The client finished its side in response, after its request head, and
-    // stopped the server from sending.
+    // did not stop the server.
     let request = frames(&bare.stream.receive.read_available());
     assert_eq!(request.len(), 1);
     assert!(bare.stream.receive.finished());
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(bare.stream.send.stopped(), None);
 }
 
 #[test]
-fn a_client_session_is_closed_by_a_close_without_the_end_of_the_stream() {
+fn a_client_session_is_terminated_by_a_close_before_the_end_of_the_stream() {
     let mut bare = BareServer::new();
     bare.stream
         .send
         .write(&data_frame(&close_capsule(9, b"done")));
+    stays_pending(&[&bare.client], pin!(bare.session.as_mut().next_event()));
+    assert!(bare.stream.receive.finished());
+    assert_eq!(bare.stream.send.stopped(), None);
+    sends_no_datagrams(&bare.session);
+    bare.stream.send.end();
     assert_eq!(
         expect_closed(&[&bare.client], bare.session.as_mut()),
         close_session(9, "done")
     );
-    assert!(bare.stream.receive.finished());
-    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
-    assert_eq!(
-        bare.session
-            .datagram_sender()
-            .send(Bytes::from_static(b"late")),
-        Err(SendHttpDatagramError::SendSideClosed)
-    );
-    inactive(
-        &[&bare.client],
-        bare.session.as_mut(),
-        InactiveSessionError::Terminated,
-    );
+    terminated(&[&bare.client], bare.session.as_mut());
+}
+
+#[test]
+fn a_client_aborts_an_established_session_with_wt_alpn_error() {
+    let mut bare = BareServer::new();
+    bare.session.as_mut().abort(WT_ALPN_ERROR).unwrap();
+    assert_eq!(bare.stream.receive.reset_code(), Some(WT_ALPN_ERROR));
+    assert_eq!(bare.stream.send.stopped(), Some(WT_ALPN_ERROR));
+    assert_eq!(bare.session.state(), SessionState::Established);
+    terminated(&[&bare.client], bare.session.as_mut());
 }
 
 #[test]

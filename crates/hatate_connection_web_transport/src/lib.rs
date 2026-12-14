@@ -65,11 +65,14 @@
 //! CONNECT stream, and the sender and the receiver of its HTTP datagrams.
 //!
 //! The session is established by a final response with a 2xx status
-//! ([draft §3.2]), which the application writes (a server) or reads (a
-//! client) on the CONNECT stream ([`Session::connect_stream`]). A final
-//! response with another status rejects it: the HTTP datagrams of the
-//! request are dropped, those that came and those that come, and its
-//! sender and receiver no longer send or receive ([`SessionState`]).
+//! ([draft §3.2]) other than 204, 205 and 206 (RFC 9297 §3.2), which the
+//! application writes (a server) or reads (a client) on the CONNECT stream
+//! ([`Session::connect_stream`]). A final response with another status
+//! rejects it: the HTTP datagrams of the request are dropped, those that
+//! came and those that come, and its sender and receiver no longer send or
+//! receive ([`SessionState`]). The application ends the CONNECT stream of
+//! a session in any state, finishing it ([`Session::finish`]) or aborting
+//! it with an HTTP/3 error code ([`Session::abort`]).
 //!
 //! Once established, the session no longer lends the CONNECT stream, whose
 //! data stream carries capsules ([draft §3.2]): it reads them and gives
@@ -79,8 +82,8 @@
 //! control are skipped, as flow control is off. It closes the session
 //! ([`Session::close`]) and asks the peer to drain it
 //! ([`Session::request_drain`]) with capsules of its own. A session that
-//! either endpoint closed is terminated ([draft §6]), and the connection
-//! may have another.
+//! either endpoint closed or ended is terminated ([draft §6]), and the
+//! connection may have another.
 //!
 //! [draft-ietf-webtrans-http3-17]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17
 //! [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
@@ -123,8 +126,9 @@ use hatate_wire_web_transport::WtEnabled;
 pub use connection::{SessionLoan, WebTransportConnection};
 pub use session::{
     CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, DeclareSessionError,
-    InactiveSessionError, NextEventError, RequestDrainError, ServerRequirement, Session,
-    SessionEvent, SessionState, UninterpretedCapsule, WriteCloseSessionCapsuleError,
+    FinishSessionError, InactiveSessionError, NextEventError, RequestDrainError, ServerRequirement,
+    Session, SessionEvent, SessionState, TerminatedSessionError, UninterpretedCapsule,
+    WriteCloseSessionCapsuleError,
 };
 
 /// The connection part of WebTransport over HTTP/3: SETTINGS_WT_ENABLED,

@@ -34,6 +34,16 @@ fn a_session_is_rejected_by_another_final_response_and_forgotten() {
 }
 
 #[test]
+fn a_session_is_rejected_by_204_205_and_206() {
+    for code in [204, 205, 206] {
+        let mut sessions = WebTransportSessions::new();
+        sessions.declare(stream(0)).unwrap();
+        assert!(sessions.final_response(stream(0), status(code)));
+        assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
+    }
+}
+
+#[test]
 fn the_final_response_of_another_request_leaves_the_session() {
     let mut sessions = WebTransportSessions::new();
     sessions.declare(stream(0)).unwrap();

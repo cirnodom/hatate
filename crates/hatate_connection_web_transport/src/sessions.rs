@@ -114,15 +114,18 @@ impl WebTransportSessions {
 
     /// The final response of the request on `stream` was reached with
     /// `status`: a session on the stream is established by a 2xx status,
-    /// and rejected by another ([draft §3.2]). Whether it rejected a
-    /// session, which is forgotten.
+    /// and rejected by another ([draft §3.2]), or by 204, 205 and 206, which
+    /// a response that uses the Capsule Protocol does not have
+    /// ([RFC 9297 §3.2]). Whether it rejected a session, which is
+    /// forgotten.
     ///
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    /// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
     pub(crate) fn final_response(&mut self, stream: StreamId, status: StatusCode) -> bool {
         let Some(session) = self.of(stream) else {
             return false;
         };
-        if status.class() == StatusClass::Successful {
+        if status.class() == StatusClass::Successful && !matches!(status.get(), 204..=206) {
             session.phase = Phase::Established;
             return false;
         }
