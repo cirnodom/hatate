@@ -24,7 +24,7 @@ use hatate_connection::{
 use hatate_wire::Role;
 use iku_semantics::method::Method;
 use nitori_bytes::AsBuf;
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::{ReadChunkHostExt as _, adapters::UnitWriteBuffer, prelude::*};
 use sakuya_var_int::VarInt;
 
 fn assert_send<T: Send>(_: &T) {}
@@ -87,6 +87,28 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
         assert_send(&writer.write_data(Bytes::from_static(b"payload")));
     }
     let _ = takes_ends;
+
+    // The reader of the data stream, the buffer of DATA frames, and what
+    // they do.
+    fn takes_data_stream_ends(stream: BidirectionalStream<Reader, Writer>) {
+        let BidirectionalStream {
+            receive: reader,
+            send: mut writer,
+        } = stream;
+        let mut reader = Box::pin(reader.into_data_stream_reader());
+        assert_send(&*reader);
+        {
+            let mut data = reader.as_mut().data_stream();
+            assert_send(&data.read_chunk_unpin(NonZeroUsize::new(16).unwrap()));
+        }
+        assert_send(&reader.as_mut().next_frame::<RequestStreamFrame<_>>());
+        let mut buffer =
+            Box::pin(UnitWriteBuffer::new(writer.data_frame_writer(), [0u8; 16]).unwrap());
+        assert_send(&*buffer);
+        assert_send(&buffer.as_mut().write_all(&b"payload"[..], ()));
+        assert_send(&buffer.as_mut().flush());
+    }
+    let _ = takes_data_stream_ends;
 }
 
 /// Polls `task` and the driver of the connection on this thread until the

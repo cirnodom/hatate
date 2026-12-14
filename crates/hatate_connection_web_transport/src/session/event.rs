@@ -17,10 +17,7 @@ use iku_web_transport::{
 use nitori_call::{Receiver, ReceiverFamily};
 #[cfg(doc)]
 use nitori_io::prelude::*;
-use nitori_io::{
-    adapters::ReadLimit,
-    calls::{ReadBeError, ReadExactError},
-};
+use nitori_io::{adapters::ReadLimit, calls::ReadBeError};
 use sakuya_var_int::stream::ReadVarIntError;
 use snafu::{ResultExt as _, Snafu};
 
@@ -256,19 +253,11 @@ impl<E> From<ReadCloseSessionError<ReadRequestStreamError<E>>> for Failure<E> {
             ReadCloseSessionError::Code {
                 source: ReadBeError::Incomplete { .. },
             }
-            | ReadCloseSessionError::Message {
-                source: ReadExactError::Incomplete { .. },
-            } => Self::truncated(),
-            // The message is read into a vector, which grows to hold it.
-            ReadCloseSessionError::Message {
-                source: ReadExactError::InsufficientCapacity { .. },
-            } => unreachable!("a vector holds every message"),
+            | ReadCloseSessionError::MessageIncomplete { .. } => Self::truncated(),
             ReadCloseSessionError::Code {
                 source: ReadBeError::Receiver { source, .. },
             }
-            | ReadCloseSessionError::Message {
-                source: ReadExactError::Receiver { source, .. },
-            } => Self::Read(source),
+            | ReadCloseSessionError::MessageReceiver { source, .. } => Self::Read(source),
             ReadCloseSessionError::MessageNotUtf8 { source } => {
                 Self::Malformed(NextEventError::CloseMessageNotUtf8 { source })
             }

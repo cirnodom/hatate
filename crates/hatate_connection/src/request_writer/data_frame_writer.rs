@@ -149,7 +149,8 @@ impl<S: SharedConnection> WriteUnit for DataFramesSink<S> {
 /// with [`WriteRequestStreamError::Interrupted`]; the failure itself is
 /// reported first. A frame refused by the checks, or by a stream that failed
 /// before it took a byte of the frame, put nothing out, and the writer is as
-/// it was.
+/// it was. Dropped after its first poll, even before a byte of the frame is
+/// out, the operation abandons the writer as a dropped `write_data` does.
 ///
 /// [RFC 9114 §7.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.1
 #[derive(Debug)]

@@ -23,8 +23,8 @@ use hatate_wire::{
     stream::{LendFrameStream, NextFrameError, kind::RequestStreamKind, next_known_frame_lent},
 };
 use nitori_call::{
-    CallSlot, Emitter, Operation, Receiver, ReceiverAccess, ReceiverFamily, ReceiverSlot,
-    Segmented, Start,
+    AccessPlan, CallSlot, Emitter, Lent, Operation, ProvideAccess, Receiver, ReceiverAccess,
+    ReceiverFamily, ReceiverSlot, Segmented, Start, ViewLoan, ViewProjection, project_access,
 };
 use nitori_io::{
     AtEnd, ChunkResult, Min, Read, ReadChunk, ReadResult, Skip, adapters::SegmentJoin,
@@ -110,6 +110,12 @@ pin_project_lite::pin_project! {
 /// traits of `nitori_io` that take a receiver (such as
 /// `ReadChunkHostExt::read_chunk_unpin`). Its errors are
 /// [`ReadRequestStreamError`].
+///
+/// The [`DataFrames`] that `SegmentJoin::get_mut` and
+/// `SegmentJoin::into_inner` give belong with the slot of their own reader
+/// only. Joined with another slot, the reader fails with
+/// [`ReadRequestStreamError::Interrupted`]; the frames of two readers
+/// swapped may fail the connection.
 pub type DataStream<'a, S> =
     SegmentJoin<DataFrames<'a, S>, Pin<&'a mut CallSlot<DataFramesSource<S>, NextDataFrame>>>;
 
@@ -142,6 +148,11 @@ impl<S: SharedConnection> DataStreamReader<S> {
     /// The data stream: the DATA frames of the message as one stream, to the
     /// end of the content (see [the type](Self)). It borrows this reader,
     /// and allocates nothing.
+    ///
+    /// The [`DataFrames`] in it belong with the slot of this reader only (see
+    /// [`DataStream`]): joined with another slot, the reader fails with
+    /// [`ReadRequestStreamError::Interrupted`], and the frames of two readers
+    /// swapped may fail the connection.
     pub fn data_stream(self: Pin<&mut Self>) -> DataStream<'_, S> {
         let this = self.project();
         SegmentJoin::borrowing(
@@ -153,10 +164,12 @@ impl<S: SharedConnection> DataStreamReader<S> {
     }
 
     /// The next frame of the message that was not given to the application,
-    /// as [`RequestStreamReader::next_frame`] gives it, after the read of
-    /// the data stream that was in progress, if one was: a DATA frame whose
-    /// head the data stream read was given, and a HEADERS frame whose head
-    /// it read was not (see [the type](Self)).
+    /// as [`RequestStreamReader::next_frame`] gives it (see
+    /// [the type](Self)): a DATA frame whose head the data stream read was
+    /// given, and what is left of it is skipped; a HEADERS frame whose head
+    /// it read was not, and is given. A read of the data stream in progress,
+    /// in the middle of the head of a frame, is run to its end first, and
+    /// the frame it read is given: a DATA frame with all of its payload.
     ///
     /// # Errors
     ///
@@ -187,8 +200,10 @@ impl<S: SharedConnection> DataStreamReader<S> {
         let reader = this.reader;
         let mut slot = this.slot;
         let running = poll_fn(|cx| {
+            // The read in progress leaves a DATA frame it reads to this read.
             let mut view = DataFramesView {
                 reader: &mut *reader,
+                taken_over: true,
             };
             slot.as_mut().poll_with(Pin::new(&mut view), cx, |_| None)
         })
@@ -249,6 +264,10 @@ pub struct DataFramesSource<S>(PhantomData<fn(S) -> S>);
 /// The view of [`DataFramesSource`]: the reader, borrowed.
 pub struct DataFramesView<'v, S: SharedConnection> {
     reader: &'v mut RequestStreamReader<S>,
+    /// The read of the next frame was taken over by
+    /// [`next_frame`](DataStreamReader::next_frame), which gives the DATA
+    /// frame it reads.
+    taken_over: bool,
 }
 
 impl<S: SharedConnection> ReceiverFamily for DataFramesSource<S> {
@@ -267,24 +286,8 @@ impl<S: SharedConnection> Receiver for DataFrames<'_, S> {
     {
         DataFramesView {
             reader: &mut *self.get_mut().reader,
+            taken_over: false,
         }
-    }
-}
-
-/// The reader lends its frames to the read of the next one.
-impl<S: SharedConnection> LendFrameStream for DataFramesSource<S> {
-    type Parts = WireParts;
-    type Kind = RequestStreamKind;
-    type Io = StoppedOnDrop<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>;
-    type Metadata = ();
-
-    fn frame_stream<'a, 'v>(
-        view: Pin<&'a mut DataFramesView<'v, S>>,
-    ) -> Option<&'a mut RequestFrames<LayerOf<S::Choices>>>
-    where
-        Self: 'v,
-    {
-        view.get_mut().reader.input.frames_mut()
     }
 }
 
@@ -310,11 +313,11 @@ impl<S: SharedConnection> Segmented for DataFramesSource<S> {
 /// reads the next frame and checks it, as
 /// [`next_frame`](RequestStreamReader::next_frame) does, and records it.
 ///
-/// A DATA frame is the next segment, and has been given to the data stream.
-/// A HEADERS frame, the trailers, ends the content, and is left to
-/// [`next_frame`](DataStreamReader::next_frame) to give. The end of the
-/// stream ends it as well. A failure is recorded by the reader, which reads
-/// no more.
+/// A DATA frame is the next segment, and has been given to the data stream;
+/// one read while [`next_frame`](DataStreamReader::next_frame) runs this
+/// read to its end is left to it to give, as is a HEADERS frame, the
+/// trailers, which ends the content. The end of the stream ends it as well.
+/// A failure is recorded by the reader, which reads no more.
 #[derive(Debug)]
 pub struct NextDataFrame;
 
@@ -342,15 +345,18 @@ where
     S: SharedConnection,
     A: ReceiverAccess<Family = DataFramesSource<S>>,
 {
-    if !with_reader(io, RequestStreamReader::before_data_frame).await? {
+    if !with_view(io, |view| view.reader.before_data_frame()).await? {
         return Ok(());
     }
-    let advanced = next_known_frame_lent(&mut *io).await;
-    with_reader(io, |reader| reader.after_data_frame(advanced)).await
+    let advanced = next_known_frame_lent(&mut ReaderFramesAccess { io, state: () }).await;
+    with_view(io, |view| {
+        view.reader.after_data_frame(advanced, view.taken_over)
+    })
+    .await
 }
 
-/// Runs `body` on the reader that the view of `io` borrows.
-async fn with_reader<S, A, R>(io: &mut A, body: impl FnOnce(&mut RequestStreamReader<S>) -> R) -> R
+/// Runs `body` on the view of `io`.
+async fn with_view<S, A, R>(io: &mut A, body: impl FnOnce(&mut DataFramesView<'_, S>) -> R) -> R
 where
     S: SharedConnection,
     A: ReceiverAccess<Family = DataFramesSource<S>>,
@@ -361,10 +367,89 @@ where
             // invariant: the body runs once: the access that runs it is
             // ready.
             let body = body.take().expect("the body runs once");
-            Poll::Ready(body(access.into_pin().get_mut().reader))
+            Poll::Ready(body(access.into_pin().get_mut()))
         })
     })
     .await
+}
+
+/// The access through which the read of the next frame reaches the frames
+/// of the reader: the views of `io`, projected to what the reader has of
+/// its stream ([`ReaderFrames`]).
+struct ReaderFramesAccess<'a, A> {
+    io: &'a mut A,
+    state: (),
+}
+
+impl<S, A> ProvideAccess for ReaderFramesAccess<'_, A>
+where
+    S: SharedConnection,
+    A: ReceiverAccess<Family = DataFramesSource<S>>,
+{
+    type AccessFamily = ReaderFrames<S>;
+    type Lentness = A::Lentness;
+
+    fn access_plan<'b>(
+        &'b mut self,
+    ) -> impl AccessPlan<'b, Family = Self::AccessFamily, Lentness = Self::Lentness> {
+        project_access::<_, ToReaderFrames>(&mut *self.io, &mut self.state)
+    }
+}
+
+/// The receiver family whose views lend the frames of a reader of `S` to the
+/// read of the next frame. It is private, so that the frame stream of a
+/// reader is not lent to the application.
+struct ReaderFrames<S>(PhantomData<fn(S) -> S>);
+
+/// The view of [`ReaderFrames`]: what the reader has of its stream.
+struct ReaderFramesView<'v, S: SharedConnection> {
+    input: &'v mut Input<LayerOf<S::Choices>>,
+}
+
+impl<S: SharedConnection> ReceiverFamily for ReaderFrames<S> {
+    type ReceiverView<'v>
+        = ReaderFramesView<'v, S>
+    where
+        Self: 'v;
+}
+
+/// Projects a view of [`DataFramesSource`] to a view of [`ReaderFrames`].
+struct ToReaderFrames;
+
+impl<S: SharedConnection> ViewProjection<Lent<DataFramesSource<S>>> for ToReaderFrames {
+    type State = ();
+    type Family = ReaderFrames<S>;
+
+    fn project<'v>(
+        view: ViewLoan<'v, DataFramesSource<S>>,
+        _: &'v mut (),
+    ) -> ReaderFramesView<'v, S>
+    where
+        Lent<DataFramesSource<S>>: 'v,
+        Self::Family: 'v,
+    {
+        let input = view.project(|access| Pin::new(&mut access.into_pin().get_mut().reader.input));
+        ReaderFramesView {
+            input: input.get_mut(),
+        }
+    }
+}
+
+/// The reader lends its frames to the read of the next one.
+impl<S: SharedConnection> LendFrameStream for ReaderFrames<S> {
+    type Parts = WireParts;
+    type Kind = RequestStreamKind;
+    type Io = StoppedOnDrop<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>;
+    type Metadata = ();
+
+    fn frame_stream<'a, 'v>(
+        view: Pin<&'a mut ReaderFramesView<'v, S>>,
+    ) -> Option<&'a mut RequestFrames<LayerOf<S::Choices>>>
+    where
+        Self: 'v,
+    {
+        view.get_mut().input.frames_mut()
+    }
 }
 
 impl<S: SharedConnection> RequestStreamReader<S> {
@@ -404,9 +489,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// The data stream read the next frame, with what `advanced` says: the
     /// checks of [`step`](Self::step), without reading the field section of
     /// a HEADERS frame, which is left for [`next_frame`](Self::next_frame).
+    /// A DATA frame read while `next_frame` runs the read to its end
+    /// (`taken_over`) is left to it as well, neither checked nor counted
+    /// here: its `step` checks and counts the frame as it gives it.
     fn after_data_frame(
         &mut self,
         advanced: Option<Result<bool, NextError<S>>>,
+        taken_over: bool,
     ) -> Result<(), ReaderError<S>> {
         let head = match advanced {
             // The frames were given up while the frame was read.
@@ -425,6 +514,10 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Some(Err(error)) => return Err(self.read_failed(Fault::from(error))),
         };
         match head {
+            Head::Data { .. } if taken_over => {
+                self.input.not_given();
+                Ok(())
+            }
             Head::Data { length } => self.data::<()>(length).map(drop),
             Head::Headers => {
                 let kind = self.headers_kind()?;

@@ -237,7 +237,16 @@ fn a_data_frame_cut_short_fails_the_connection_from_the_data_stream() {
 /// waits in the middle of the head of the next frame, the first byte of
 /// `next` (the type), with the view of the stream dropped.
 fn waiting_in_a_head(rig: &mut Rig, next: u8) -> (Pin<Box<StreamReader>>, MemorySendStream) {
-    let bytes = [get(), data_frame(b"ab"), vec![next]].concat();
+    waiting_in_a_head_after(rig, get(), next)
+}
+
+/// [`waiting_in_a_head`], after the request `head`.
+fn waiting_in_a_head_after(
+    rig: &mut Rig,
+    head: Vec<u8>,
+    next: u8,
+) -> (Pin<Box<StreamReader>>, MemorySendStream) {
+    let bytes = [head, data_frame(b"ab"), vec![next]].concat();
     let (reader, raw) = rig.reader_on(Role::Server, &bytes);
     let mut reader = Box::pin(reader.into_data_stream_reader());
     expect_request(rig.run(next_boxed(&mut reader)).unwrap());
@@ -266,14 +275,18 @@ fn a_read_of_the_next_head_goes_on_when_the_data_stream_is_lent_again() {
 }
 
 #[test]
-fn next_frame_completes_a_read_of_the_data_stream_and_gives_what_follows() {
-    // The data stream read the head of a DATA frame: it was given, and is
-    // skipped.
+fn next_frame_completes_a_read_of_the_data_stream_and_gives_the_frame_it_read() {
+    // The read of the data stream was in the middle of the head of a DATA
+    // frame: the frame was not given, and is, with all of its payload.
     let mut rig = Rig::new();
     let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
     raw.write(&[0x02, b'c', b'd']);
     raw.write(&data_frame(b"e"));
     raw.end();
+    assert_eq!(
+        rig.run(next(reader.as_mut())).unwrap(),
+        Seen::Data(b"cd".to_vec())
+    );
     assert_eq!(
         rig.run(next(reader.as_mut())).unwrap(),
         Seen::Data(b"e".to_vec())
@@ -290,6 +303,64 @@ fn next_frame_completes_a_read_of_the_data_stream_and_gives_what_follows() {
     };
     assert_eq!(trailers.fields.len(), 1);
     assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
+}
+
+#[test]
+fn a_data_frame_that_next_frame_takes_over_counts_once_against_the_content_length() {
+    let mut rig = Rig::new();
+    let head = request_with(&[("content-length", "5")]);
+    let (mut reader, raw) = waiting_in_a_head_after(&mut rig, head, 0x00);
+    raw.write(&[0x02, b'c', b'd']);
+    raw.write(&data_frame(b"e"));
+    raw.end();
+    assert_eq!(
+        rig.run(next(reader.as_mut())).unwrap(),
+        Seen::Data(b"cd".to_vec())
+    );
+    assert_eq!(
+        rig.run(next(reader.as_mut())).unwrap(),
+        Seen::Data(b"e".to_vec())
+    );
+    assert_eq!(rig.run(next(reader.as_mut())).unwrap(), Seen::End);
+    assert_eq!(raw.stopped(), None);
+}
+
+#[test]
+fn next_frame_gives_the_failure_of_the_read_it_takes_over() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
+    // The stream ends in the middle of the head.
+    raw.end();
+    let error = rig.run(next(reader.as_mut())).unwrap_err();
+    assert!(
+        matches!(error, ReadRequestStreamError::Truncated),
+        "{error:?}"
+    );
+    assert!(matches!(
+        rig.run(next(reader.as_mut())),
+        Err(ReadRequestStreamError::Failed)
+    ));
+    rig.settle();
+    assert_eq!(rig.closed_with(), Some(ErrorCode::H3_FRAME_ERROR));
+}
+
+#[test]
+fn the_receiving_end_taken_in_the_middle_of_a_head_refuses_reads() {
+    let mut rig = Rig::new();
+    let (mut reader, raw) = waiting_in_a_head(&mut rig, 0x00);
+    raw.write(&[0x02, b'c', b'd']);
+    raw.end();
+    let Some(ReleasedReceiveStream::Frames(mut frames)) = reader.as_mut().take_stream() else {
+        panic!("the frames");
+    };
+    assert!(matches!(
+        rig.run(frames.next_frame::<OnReceiver, _>()),
+        Err(hatate_wire::stream::NextFrameError::Refused { .. })
+    ));
+    assert!(matches!(
+        rig.run(read_stream(reader.as_mut())),
+        Err(ReadRequestStreamError::Failed)
+    ));
 }
 
 #[test]
