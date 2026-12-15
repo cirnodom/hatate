@@ -224,6 +224,25 @@ async fn write_push_promise<
     Ok(())
 }
 
+#[test]
+fn the_push_id_keeps_a_payload_with_an_empty_section_from_being_at_end() {
+    use nitori_io::{AtEndExt as _, ExactLenExt as _};
+
+    let mut payload = PushPromisePayload {
+        push_id: Value {
+            value: VarIntField::new(PushId::new(VarInt::from_u32(7)), VarIntWidth::Four).unwrap(),
+            metadata: (),
+        },
+        section: Chunks {
+            source: nitori_call::DirectAccess(&b""[..]),
+            chunk_maximum: NonZeroUsize::MIN,
+        },
+    };
+    assert_eq!(common::run(payload.section.at_end()), (Ok(true), 0));
+    assert_eq!(common::run(payload.at_end()), (Ok(false), 0));
+    assert_eq!(common::run(payload.remaining_len()), (Ok(4), 0));
+}
+
 /// The length of a payload whose section is a source is the Push ID and the
 /// source's remaining length, as for a section in memory.
 #[test]
