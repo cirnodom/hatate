@@ -13,9 +13,9 @@ use hatate_qpack::{
     static_table, string_literal::WriteError as Literal,
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{EncodeOn, KnownLen};
+use nitori_codec::EncodeOn;
 use nitori_io::{
-    Combine, Write,
+    Combine, KnownLen, Write,
     calls::{WriteAllError, WriteAllExt as _},
 };
 

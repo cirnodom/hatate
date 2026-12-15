@@ -134,7 +134,11 @@ pub enum RequestStreamFrame<P, R = crate::RequestPseudoHeaders> {
     Data(Data<P>),
 }
 
-/// A DATA frame: its payload, which is content of the message.
+/// A DATA frame carrying message content.
+///
+/// The reader lends a [`DataPayload`]. For writing, `Data(payload)` accepts
+/// the same bytes, values and accesses as
+/// [`write_data`](crate::RequestStreamWriter::write_data).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Data<P>(pub P);
 

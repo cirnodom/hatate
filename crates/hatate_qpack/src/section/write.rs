@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 use bytes::{Buf, Bytes};
 use core::fmt;
 use nitori_call::ReceiverAccess;
-use nitori_codec::{EncodeInto, EncodeOn, KnownLen};
+use nitori_codec::{EncodeInto, EncodeOn};
 use nitori_io::{
-    Combine, Write,
+    Combine, KnownLen, Write,
     calls::{WriteAllError, WriteAllExt as _},
 };
 use snafu::{ResultExt, Snafu};

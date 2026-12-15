@@ -26,8 +26,8 @@ use crate::{
     registry::{ClaimedValue, ClaimedValues, UnclaimedValueError, is_reserved},
 };
 use nitori_call::ProvideAccess;
-use nitori_codec::{KnownLen, Widen, staged::MapIo};
-use nitori_io::{AtEnd, ExactLen, ExactLenExt as _, Value};
+use nitori_codec::{Widen, staged::MapIo};
+use nitori_io::{AtEnd, ExactLen, ExactLenExt as _, KnownLen, Value};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 use set::FrameKind;
 use snafu::Snafu;

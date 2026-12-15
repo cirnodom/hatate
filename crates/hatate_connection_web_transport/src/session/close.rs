@@ -1,10 +1,7 @@
 //! The capsules the session writes: WT_CLOSE_SESSION, which ends the
 //! session ([`Session::close`]), and WT_DRAIN_SESSION
 //! ([`Session::request_drain`]), each the payload of a DATA frame of its own.
-use core::{
-    pin::Pin,
-    task::{Context, Poll},
-};
+use core::pin::Pin;
 
 use hatate_connection::{
     FinishRequestStreamError, RequestStreamWriter, WriteRequestStreamError, frame::Data,
@@ -14,12 +11,9 @@ use iku_capsule::{CapsuleHeader, WriteCapsuleHeaderError, WriteCapsuleHeaderExt 
 use iku_web_transport::{
     CloseSession, DrainSession, WriteCloseSessionValueError, WriteCloseSessionValueExt as _,
 };
-use nitori_call::{
-    AccessPlan, BorrowedReceiver, Direct, DirectAccess, Lent, ProvideAccess, ReceiverAccess,
-    ViewLoan, ViewProjection, project_access,
-};
+use nitori_call::{DirectAccess, IntoReceiverAccess, ReceiverAccess};
 use nitori_codec::{EncodeOn, Widen};
-use nitori_io::{AtEnd, Combine, ExactLen, Write};
+use nitori_io::{Combine, KnownLen, Write};
 use snafu::{ResultExt as _, Snafu};
 
 use super::{ConnectWriter, InactiveSessionError, Parts, SendErrorOf, Session, terminate};
@@ -33,93 +27,31 @@ struct CloseSessionCapsule<'a>(&'a CloseSession);
 /// frame: its header, with no value.
 struct DrainSessionCapsule;
 
-/// A capsule that tells its length: the access it provides gives the length
-/// of the capsule as its exact remaining length, at once, and the capsule is
-/// written as `V` writes it. The frame states the length before the payload.
-struct Measured<V> {
-    value: V,
-    /// What the access is taken from: nothing is read from it.
-    gate: DirectAccess<()>,
-    length: CapsuleLength,
-}
-
-impl<V> Measured<V> {
-    fn new(value: V, header: CapsuleHeader) -> Self {
-        Self {
-            value,
-            gate: DirectAccess(()),
-            length: CapsuleLength(capsule_len(header)),
-        }
-    }
-}
-
-/// The family of the access of a [`Measured`] capsule, which is its own state:
-/// the length of the capsule.
-struct CapsuleLength(u64);
-nitori_call::family_receiver!(impl [] for CapsuleLength);
-
-impl AtEnd for CapsuleLength {
-    type RemainderError = !;
-    fn poll_at_end<'v>(
-        host: Pin<&mut Self::ReceiverView<'v>>,
-        _: &mut Context<'_>,
-    ) -> Poll<Result<bool, !>>
-    where
-        Self: 'v,
-    {
-        Poll::Ready(Ok(host.get_pin_mut().0 == 0))
-    }
-}
-
-impl ExactLen for CapsuleLength {
+impl KnownLen for CloseSessionCapsule<'_> {
     type Length = u64;
-    fn poll_remaining_len<'v>(
-        host: Pin<&mut Self::ReceiverView<'v>>,
-        _: &mut Context<'_>,
-    ) -> Poll<Result<u64, !>>
-    where
-        Self: 'v,
-    {
-        Poll::Ready(Ok(host.get_pin_mut().0))
+    fn known_len(&self) -> u64 {
+        capsule_len(self.0.header().capsule_header())
     }
 }
 
-/// The view of the capsule's length, in place of the gate's.
-struct AsCapsuleLength;
-
-impl ViewProjection<Lent<Direct<()>>> for AsCapsuleLength {
-    type State = CapsuleLength;
-    type Family = CapsuleLength;
-    fn project<'v>(
-        _: ViewLoan<'v, Direct<()>>,
-        length: &'v mut CapsuleLength,
-    ) -> BorrowedReceiver<'v, CapsuleLength>
-    where
-        Lent<Direct<()>>: 'v,
-        CapsuleLength: 'v,
-    {
-        BorrowedReceiver(Pin::new(length))
+impl KnownLen for DrainSessionCapsule {
+    type Length = u64;
+    fn known_len(&self) -> u64 {
+        capsule_len(DrainSession::header())
     }
 }
 
-impl<V> ProvideAccess for Measured<V> {
-    type AccessFamily = CapsuleLength;
-    type Lentness = <DirectAccess<()> as ProvideAccess>::Lentness;
-    fn access_plan<'a>(
-        &'a mut self,
-    ) -> impl AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness> {
-        project_access::<_, AsCapsuleLength>(&mut self.gate, &mut self.length)
+impl IntoReceiverAccess for CloseSessionCapsule<'_> {
+    type Access = DirectAccess<Self>;
+    fn into_receiver_access(self) -> Self::Access {
+        DirectAccess(self)
     }
 }
 
-/// The capsule is written as its value is.
-impl<'x, A, V: EncodeOn<&'x mut A>> EncodeOn<&'x mut A> for Measured<V> {
-    type Output = V::Output;
-    type Error = V::Error;
-    type Encoded = V::Encoded;
-    type EncodingOn = V::EncodingOn;
-    fn encode_on(self, io: &'x mut A) -> Self::EncodingOn {
-        self.value.encode_on(io)
+impl IntoReceiverAccess for DrainSessionCapsule {
+    type Access = DirectAccess<Self>;
+    fn into_receiver_access(self) -> Self::Access {
+        DirectAccess(self)
     }
 }
 
@@ -298,10 +230,7 @@ impl<S: WebTransportConnection> Session<S> {
         let mut write = CapsuleWrite::new(parts);
         write
             .writer()
-            .write_frame(Data(Measured::new(
-                CloseSessionCapsule(close),
-                close.header().capsule_header(),
-            )))
+            .write_frame(Data(CloseSessionCapsule(close)))
             .await
             .context(close_session_error::WriteSnafu)?;
         let mut parts = write.written();
@@ -344,10 +273,7 @@ impl<S: WebTransportConnection> Session<S> {
         let mut write = CapsuleWrite::new(self.parts());
         write
             .writer()
-            .write_frame(Data(Measured::new(
-                DrainSessionCapsule,
-                DrainSession::header(),
-            )))
+            .write_data(DrainSessionCapsule)
             .await
             .context(request_drain_error::WriteSnafu)?;
         write.written();

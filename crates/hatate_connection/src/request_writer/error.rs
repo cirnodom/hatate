@@ -39,9 +39,8 @@ impl ConnectionSpecificFieldName {
 /// `W` is the failure of the layer's sending end of the stream
 /// ([`SendError`](crate::quic::SendError)): the source of
 /// [`Stream`](Self::Stream), with the code of the peer's STOP_SENDING in it.
-/// `L` is why the access the payload of a DATA frame provides reports no
-/// length, and `E` why writing it fails; both are `!` for the frames that
-/// have no payload to write ([`write_headers`]).
+/// `L` is why querying the DATA payload length fails and `E` why writing
+/// the payload fails. Both are `!` for [`write_headers`].
 ///
 /// The failures that the writer finds in what it is given
 /// ([`DataBeforeHead`](Self::DataBeforeHead),
@@ -182,10 +181,9 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
         /// The rule it breaks.
         source: MalformedMessageError,
     },
-    /// The access the payload of a DATA frame provides reports no remaining
+    /// The DATA payload's access failed to report its exact remaining
     /// length, which the frame states before the payload ([RFC 9114 §7.1]).
-    /// A payload wrapped around a source can fail so; one in memory, wrapped
-    /// as `DirectAccess`, cannot.
+    /// A source can fail this query. Bytes passed directly cannot.
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
     #[snafu(display("the payload of a DATA frame cannot tell its length"))]

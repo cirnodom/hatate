@@ -85,6 +85,16 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
         let headers: Headers = request_headers(Method::GET, "/", &[]);
         assert_send(&writer.write_headers(&headers));
         assert_send(&writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"payload"))));
+        assert_send(&writer.write_data(Bytes::from_static(b"payload")));
+        assert_send(&writer.write_frame(Data(*b"abc")));
+        assert_send(&writer.write_frame(Data(nitori_call::DirectAccess(
+            sakuya_var_int::VarInt::new(42).unwrap(),
+        ))));
+        let mut source = nitori_call::DirectAccess(Bytes::from_static(b"payload"));
+        assert_send(&writer.write_data(nitori_codec::payload::Chunks {
+            source: &mut source,
+            chunk_maximum: core::num::NonZeroUsize::MIN,
+        }));
     }
     let _ = takes_ends;
 
@@ -275,6 +285,16 @@ fn connection_with_config_and_custom_send_policy_is_send() {
         let headers: Headers = request_headers(Method::GET, "/", &[]);
         assert_send(&writer.write_headers(&headers));
         assert_send(&writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"payload"))));
+        assert_send(&writer.write_data(Bytes::from_static(b"payload")));
+        assert_send(&writer.write_frame(Data(*b"abc")));
+        assert_send(&writer.write_frame(Data(nitori_call::DirectAccess(
+            sakuya_var_int::VarInt::new(42).unwrap(),
+        ))));
+        let mut source = nitori_call::DirectAccess(Bytes::from_static(b"payload"));
+        assert_send(&writer.write_data(nitori_codec::payload::Chunks {
+            source: &mut source,
+            chunk_maximum: core::num::NonZeroUsize::MIN,
+        }));
     }
     let _ = takes_custom_ends;
 }

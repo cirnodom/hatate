@@ -3,7 +3,8 @@ use crate::string_literal::StringLiteral;
 use bytes::Buf;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
-use nitori_codec::{KnownLen, Widen};
+use nitori_codec::Widen;
+use nitori_io::KnownLen;
 
 /// Run a future that completes without waiting.
 pub(crate) fn now<F: Future>(future: F) -> F::Output {

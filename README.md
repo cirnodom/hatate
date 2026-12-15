@@ -36,7 +36,7 @@ The application receives a local construction error with the consumed HEADERS fr
 
 ### Writing request stream frames
 
-Use `writer.write_frame(frame::Headers(head))` or `writer.write_frame(frame::Data(payload))`. The convenience methods `write_headers(head)` and `write_data(payload)` forward to the same checks and encoders. Only DATA needs a length from the application.
+Use `writer.write_frame(frame::Headers(head))` or `writer.write_frame(frame::Data(payload))`. The convenience methods `write_headers(head)` and `write_data(payload)` forward to the same checks and encoders. For DATA, pass a byte slice, array, `Vec<u8>`, `Bytes` or `BytesMut` directly. Both methods use `nitori_call::IntoReceiverAccess` and leave an existing access unchanged. Wrap an encodable value with `nitori_io::KnownLen` in `nitori_call::DirectAccess`, or use `nitori_codec::payload::Chunks` to stream a source with an exact remaining length. If the length query fails, the writer is still usable and has written no part of the frame.
 
 To write content in DATA frames of a size the application chooses without allocating, give `writer.data_frame_writer()` to `nitori_io::adapters::UnitWriteBuffer::new` with storage the application owns, such as `[u8; N]`, and pin the buffer: it writes the storage out as one DATA frame, with the checks of `write_data`, when it is full or flushed. Bytes it still holds when it is dropped are not written, and a buffer dropped while it writes a frame out abandons the writer, as a dropped `write_data` does.
 

@@ -414,3 +414,60 @@ fn borrowed_and_owned_pseudo_headers_keep_segmented_method_path_and_policies() {
         assert_eq!(path.indexing, FieldIndexing::Never);
     }
 }
+
+#[test]
+fn data_from_values_and_accesses() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Role::Client);
+    let head = get(&[]);
+    let mut body = *b"e";
+    let mut source = nitori_call::DirectAccess(Bytes::from_static(b"hi"));
+    rig.run(async {
+        let writer = &mut open.writer;
+        writer.write_headers(&head).await.unwrap();
+        writer.write_data(Bytes::from_static(b"a")).await.unwrap();
+        writer
+            .write_frame(frame::Data(BytesMut::from(&b"b"[..])))
+            .await
+            .unwrap();
+        writer.write_data(*b"c").await.unwrap();
+        writer.write_frame(frame::Data(&b"d"[..])).await.unwrap();
+        writer.write_data(&mut body[..]).await.unwrap();
+        writer.write_frame(frame::Data(vec![b'f'])).await.unwrap();
+        writer
+            .write_data(nitori_call::DirectAccess(&b"g"[..]))
+            .await
+            .unwrap();
+        writer
+            .write_frame(frame::Data(nitori_codec::payload::Chunks {
+                source: &mut source,
+                chunk_maximum: core::num::NonZeroUsize::MIN,
+            }))
+            .await
+            .unwrap();
+        writer.write_data(&b""[..]).await.unwrap();
+        writer
+            .write_data(nitori_call::DirectAccess(
+                sakuya_var_int::VarInt::new(42).unwrap(),
+            ))
+            .await
+            .unwrap();
+    });
+    assert!(source.0.is_empty());
+    assert_eq!(
+        read_back(&mut rig, Role::Server, &open.written()),
+        [
+            Seen::Headers(head),
+            Seen::Data(vec![b'a']),
+            Seen::Data(vec![b'b']),
+            Seen::Data(vec![b'c']),
+            Seen::Data(vec![b'd']),
+            Seen::Data(vec![b'e']),
+            Seen::Data(vec![b'f']),
+            Seen::Data(vec![b'g']),
+            Seen::Data(b"hi".to_vec()),
+            Seen::Data(vec![]),
+            Seen::Data(vec![42])
+        ]
+    );
+}

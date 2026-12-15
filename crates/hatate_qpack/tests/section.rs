@@ -17,11 +17,8 @@ use hatate_qpack::{
     string_literal::StringLiteral,
 };
 use nitori_call::{Operation, Receivers, RootOperation, family_receiver};
-use nitori_codec::{
-    KnownLen as _,
-    host::{DecodeHostExt, DecodeOperation, EncodeHostExt as _},
-};
-use nitori_io::{Combine, Write, WriteSegment, calls::WriteAllError};
+use nitori_codec::host::{DecodeHostExt, DecodeOperation, EncodeHostExt as _};
+use nitori_io::{Combine, KnownLen as _, Write, WriteSegment, calls::WriteAllError};
 use sakuya_var_int::VarInt;
 use support::{huffman, raw, read_whole};
 
@@ -527,7 +524,7 @@ impl Buf for LargeBuf {
     }
 }
 
-impl nitori_codec::KnownLen for LargeBuf {
+impl nitori_io::KnownLen for LargeBuf {
     type Length = u64;
     fn known_len(&self) -> u64 {
         self.0 as u64

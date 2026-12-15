@@ -30,11 +30,11 @@ use nitori_call::{
     call, family_receiver,
 };
 use nitori_codec::{
-    EncodeInto, EncodeOn, KnownLen, Widen,
+    EncodeInto, EncodeOn, Widen,
     payload::{Buffered, Chunks, Fill},
 };
 use nitori_io::{
-    AtEnd, ChunkSegment, Combine, ExactLen, Read, ReadChunk, ReadSegment, Value, Write,
+    AtEnd, ChunkSegment, Combine, ExactLen, KnownLen, Read, ReadChunk, ReadSegment, Value, Write,
     WriteSegment, calls::CopyTotal,
 };
 use support::{huffman, raw};

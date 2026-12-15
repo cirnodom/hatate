@@ -12,8 +12,8 @@ use crate::{
 use alloc::vec::Vec;
 use core::fmt;
 use nitori_call::ReceiverAccess;
-use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn, KnownLen};
-use nitori_io::{Combine, Read, Value, Write};
+use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn};
+use nitori_io::{Combine, KnownLen, Read, Value, Write};
 use sakuya_var_int::{
     VarInt, VarIntField,
     stream::{ReadVarIntError, WriteVarIntError},

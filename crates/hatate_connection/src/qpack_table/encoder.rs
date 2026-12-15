@@ -27,8 +27,8 @@ use hatate_qpack::{
 };
 use nitori_buffer::record_queue::Record;
 use nitori_bytes::AsBuf;
-use nitori_codec::{KnownLen, Widen};
-use nitori_io::Value;
+use nitori_codec::Widen;
+use nitori_io::{KnownLen, Value};
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 

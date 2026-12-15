@@ -3,9 +3,9 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 use nitori_call::ReceiverAccess;
-use nitori_codec::{EncodeOn, KnownLen};
+use nitori_codec::EncodeOn;
 use nitori_io::{
-    Combine, Write,
+    Combine, KnownLen, Write,
     calls::{WriteAllError, WriteAllExt as _},
 };
 

@@ -41,7 +41,7 @@ use hatate_wire::{
         },
     },
 };
-use nitori_call::{ProvideAccess, Receiver, ReceiverSlot};
+use nitori_call::{IntoReceiverAccess, ProvideAccess, Receiver, ReceiverAccess, ReceiverSlot};
 use nitori_codec::{EncodeInto, Widen, host::EncodeHostExt as _};
 use nitori_io::{AtEnd, ExactLen, calls::WriteAllError};
 use sakuya_var_int::stream::WriteVarIntError;
@@ -494,17 +494,20 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         }
     }
 
-    /// Writes a DATA frame with `payload`: the length of the frame is the
-    /// exact remaining length of the access the payload provides, and the
-    /// payload is written as it is ([RFC 9114 §7.2.1]).
+    /// Writes one DATA frame ([RFC 9114 §7.2.1]). Pass bytes directly, for
+    /// example `write_data(bytes)` for a slice, array, `Vec<u8>`, `Bytes` or
+    /// `BytesMut`. An existing access passes through unchanged. For a source,
+    /// choose how to read it with [`Chunks`](nitori_codec::payload::Chunks),
+    /// [`Fill`](nitori_codec::payload::Fill) or
+    /// [`Buffered`](nitori_codec::payload::Buffered).
     ///
-    /// Bytes in memory are written as `write_data(DirectAccess(bytes))`, with
-    /// `DirectAccess` of `nitori_call`; a source is written as a
-    /// [`Chunks`](nitori_codec::payload::Chunks) (or
-    /// [`Fill`](nitori_codec::payload::Fill),
-    /// [`Buffered`](nitori_codec::payload::Buffered)) of an access to it, and
-    /// its length is the source's exact remaining length, which the payload
-    /// waits for.
+    /// As with `write_frame(frame::Data(payload))`, [`IntoReceiverAccess`]
+    /// consumes the payload before the writer checks the message order.
+    /// After the checks, the writer waits for the access's exact remaining
+    /// length and uses it as the frame length. For an encodable value with
+    /// [`KnownLen`](nitori_io::KnownLen), pass
+    /// [`DirectAccess(value)`](nitori_call::DirectAccess) to use its encoded
+    /// length.
     ///
     /// The writer does not count the octets against a Content-Length field
     /// of the head, nor refuse DATA in a response that has no content (to a
@@ -514,11 +517,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// # Errors
     ///
     /// [`WriteRequestStreamError`], as for
-    /// [`write_headers`](Self::write_headers); the access the payload
-    /// provides may report no remaining length (a wrapped source that cannot
-    /// tell it, but not a `DirectAccess`), which nothing was written for, or
-    /// the payload may fail to write, which leaves the frame cut short and
-    /// the writer abandoned.
+    /// [`write_headers`](Self::write_headers). If the length query fails,
+    /// the writer has written no bytes and can be used again. A failure
+    /// while writing the payload cuts the frame short and abandons the writer.
     ///
     /// [RFC 9110 §9.3.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2
     /// [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
@@ -531,13 +532,14 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         (),
         WriteRequestStreamError<
             SendError<LayerOf<S::Choices>>,
-            <P::AccessFamily as AtEnd>::RemainderError,
+            <<P::Access as ReceiverAccess>::Family as AtEnd>::RemainderError,
             E,
         >,
     >
     where
-        P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
-        for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+        P: IntoReceiverAccess,
+        P::Access: ReceiverAccess<Family: ExactLen<Length: Widen<u64>>>,
+        for<'s, 'a> P::Access: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
     {
         self.write_frame(frame::Data(payload)).await
     }

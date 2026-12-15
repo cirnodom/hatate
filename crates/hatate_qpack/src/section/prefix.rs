@@ -6,9 +6,9 @@ use super::{DynamicTable, InsertCount};
 use crate::integer::{self, PaddingError, PrefixedField, PrefixedInt};
 use core::ops::ControlFlow;
 use nitori_call::ReceiverAccess;
-use nitori_codec::{DecodeOn, EncodeOn, KnownLen};
+use nitori_codec::{DecodeOn, EncodeOn};
 use nitori_io::{
-    Combine, Read, Write,
+    Combine, KnownLen, Read, Write,
     calls::{ReadArrayError, WriteAllError, WriteAllExt as _},
     prelude::*,
 };

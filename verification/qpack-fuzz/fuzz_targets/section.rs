@@ -25,10 +25,8 @@ use hatate_qpack::{
     },
 };
 use libfuzzer_sys::fuzz_target;
-use nitori_codec::{
-    KnownLen as _,
-    host::{DecodeHostExt as _, EncodeHostExt as _},
-};
+use nitori_codec::host::{DecodeHostExt as _, EncodeHostExt as _};
+use nitori_io::KnownLen as _;
 use sakuya_var_int::VarInt;
 
 type Line<'a> = FieldLine<&'a [u8], BytesMut>;

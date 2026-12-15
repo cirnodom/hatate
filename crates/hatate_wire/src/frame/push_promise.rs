@@ -17,10 +17,10 @@ use nitori_call::{
     project_access,
 };
 use nitori_codec::{
-    DecodeFrom, DecodeOn, EncodeInto, EncodeOn, KnownLen, Whole, Widen,
+    DecodeFrom, DecodeOn, EncodeInto, EncodeOn, Whole, Widen,
     staged::{KeepsIo, MapIo},
 };
-use nitori_io::{AtEnd, Combine, ExactLen, Read, Value, Write};
+use nitori_io::{AtEnd, Combine, ExactLen, KnownLen, Read, Value, Write};
 use sakuya_var_int::{
     VarIntField,
     stream::{ReadVarIntError, WriteVarIntError},

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use core::future::Future;
 use iku_semantics::field::{FieldLine, FieldSection};
 use nitori_bytes::AsBuf;
-use nitori_call::ProvideAccess;
+use nitori_call::{IntoReceiverAccess, ReceiverAccess};
 use nitori_codec::{EncodeInto, Widen};
 use nitori_io::{AtEnd, ExactLen};
 
@@ -111,16 +111,17 @@ where
 impl<S, P, O, E> WriteFrame<S> for Data<P>
 where
     S: SharedConnection,
-    P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
-    for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+    P: IntoReceiverAccess,
+    P::Access: ReceiverAccess<Family: ExactLen<Length: Widen<u64>>>,
+    for<'s, 'a> P::Access: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
 {
     type Error = WriteRequestStreamError<
         SendError<LayerOf<S::Choices>>,
-        <P::AccessFamily as AtEnd>::RemainderError,
+        <<P::Access as ReceiverAccess>::Family as AtEnd>::RemainderError,
         E,
     >;
 
     async fn write_to(self, writer: &mut RequestStreamWriter<S>) -> Result<(), Self::Error> {
-        writer.send_data(self.0).await
+        writer.send_data(self.0.into_receiver_access()).await
     }
 }

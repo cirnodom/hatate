@@ -10,8 +10,8 @@ mod containers;
 use bytes::{Buf, Bytes};
 use nitori_bytes::{SplitTo, SplitToError};
 use nitori_call::ProvideAccess;
-use nitori_codec::{KnownLen, Widen};
-use nitori_io::{AtEnd, ExactLen, ExactLenExt as _};
+use nitori_codec::Widen;
+use nitori_io::{AtEnd, ExactLen, ExactLenExt as _, KnownLen};
 use snafu::{ResultExt, Snafu};
 
 use crate::huffman;
