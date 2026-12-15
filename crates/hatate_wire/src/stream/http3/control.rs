@@ -123,14 +123,17 @@ where
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
 
-    async fn run_on(mut self, io: &mut A) -> Self::Output {
-        let advanced = self
-            .frames
-            .reborrow()
-            .run_on(io)
-            .await
-            .context(control_stream_error::NextSnafu)?;
-        check_advanced(advanced, self.frames.frame_type())
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(mut self, mut io: A) -> Self::RunningOn {
+        async move {
+            let advanced = self
+                .frames
+                .reborrow()
+                .run_on(&mut io)
+                .await
+                .context(control_stream_error::NextSnafu)?;
+            check_advanced(advanced, self.frames.frame_type())
+        }
     }
 }
 
@@ -150,14 +153,17 @@ where
 {
     type Output = Result<(), ControlStreamError<CriticalStreamError<E>>>;
 
-    async fn run_on(mut self, io: &mut A) -> Self::Output {
-        let advanced = self
-            .frames
-            .reborrow()
-            .run_on(io)
-            .await
-            .context(control_stream_error::NextSnafu)?;
-        check_advanced(advanced, self.frames.frame_type())
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(mut self, mut io: A) -> Self::RunningOn {
+        async move {
+            let advanced = self
+                .frames
+                .reborrow()
+                .run_on(&mut io)
+                .await
+                .context(control_stream_error::NextSnafu)?;
+            check_advanced(advanced, self.frames.frame_type())
+        }
     }
 }
 
@@ -187,7 +193,7 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M: Clone> ControlStream<L, I, M> {
     ) -> Result<ControlFrame<'_, L, I, M>, ControlStreamError<CriticalStreamError<E>>>
     where
         for<'a> NextControlFrame<'a, L, M>: AccessOperation<
-                Poisonable<CriticalStream<I>>,
+                &'a mut Poisonable<CriticalStream<I>>,
                 How,
                 Output = Result<(), ControlStreamError<CriticalStreamError<E>>>,
             >,
@@ -209,7 +215,7 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M: Clone> ControlStream<L, I, M> {
     ) -> Result<ControlFrame<'_, L, I, M>, ControlStreamError<CriticalStreamError<E>>>
     where
         for<'a> NextKnownControlFrame<'a, L, M>: AccessOperation<
-                Poisonable<CriticalStream<I>>,
+                &'a mut Poisonable<CriticalStream<I>>,
                 How,
                 Output = Result<(), ControlStreamError<CriticalStreamError<E>>>,
             >,

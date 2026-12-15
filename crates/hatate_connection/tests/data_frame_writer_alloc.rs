@@ -66,7 +66,7 @@ fn writing_through_a_unit_write_buffer_allocates_nothing() {
     drop(write);
     // The in-memory stream keeps what it was written in a queue that grows:
     // grow it first, so that writing the content does not.
-    let mut warm = Box::pin(writer.write_data(&[0u8; 2 * CONTENT][..]));
+    let mut warm = Box::pin(writer.write_data(nitori_call::DirectAccess(&[0u8; 2 * CONTENT][..])));
     let Poll::Ready(Ok(())) = poll_once(&mut warm) else {
         panic!("the warm-up frame is written");
     };

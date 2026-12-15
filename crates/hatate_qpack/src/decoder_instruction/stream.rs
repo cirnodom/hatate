@@ -42,9 +42,9 @@ impl<A> DecoderStream<A> {
     /// See [`NextDecoderInstruction`] for the limits and errors.
     pub fn next_instruction<'s, M, How: AccessMode>(
         &'s mut self,
-    ) -> impl Future<Output = <NextDecoderInstruction<'s, M> as AccessOperation<A, How>>::Output>
+    ) -> impl Future<Output = <NextDecoderInstruction<'s, M> as AccessOperation<&'s mut A, How>>::Output>
     where
-        NextDecoderInstruction<'s, M>: AccessOperation<A, How>,
+        NextDecoderInstruction<'s, M>: AccessOperation<&'s mut A, How>,
     {
         NextDecoderInstruction {
             progress: &mut self.progress,
@@ -65,33 +65,37 @@ where
         DecodeDecoderInstructionError<<A::Family as Read>::Error>,
     >;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        if matches!(self.progress, InstructionProgress::Inside) {
-            return Err(DecodeDecoderInstructionError::Interrupted);
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            if matches!(self.progress, InstructionProgress::Inside) {
+                return Err(DecodeDecoderInstructionError::Interrupted);
+            }
+            // A call dropped before the first octet, or failing before it, has
+            // read nothing: the stream stays at the boundary.
+            let mut budget = WireBudget::new(self.limits.max_wire_len);
+            let mut io = Progress::borrowing(io, self.progress);
+            let Some(first) = instruction::first_octet(&mut io, &mut budget)
+                .await
+                .context(decode_decoder_instruction_error::PrefixSnafu)?
+            else {
+                return Ok(None);
+            };
+            let instruction = match first.value {
+                0x80..=0xff => SectionAcknowledgment::read(&mut io, &mut budget, first)
+                    .await?
+                    .into(),
+                0x40..=0x7f => StreamCancellation::read(&mut io, &mut budget, first)
+                    .await?
+                    .into(),
+                0x00..=0x3f => InsertCountIncrement::read(&mut io, &mut budget, first)
+                    .await?
+                    .into(),
+            };
+            *self.progress = InstructionProgress::Boundary;
+            Ok(Some(instruction))
         }
-        // A call dropped before the first octet, or failing before it, has
-        // read nothing: the stream stays at the boundary.
-        let mut budget = WireBudget::new(self.limits.max_wire_len);
-        let mut io = Progress::borrowing(io, self.progress);
-        let Some(first) = instruction::first_octet(&mut io, &mut budget)
-            .await
-            .context(decode_decoder_instruction_error::PrefixSnafu)?
-        else {
-            return Ok(None);
-        };
-        let instruction = match first.value {
-            0x80..=0xff => SectionAcknowledgment::read(&mut io, &mut budget, first)
-                .await?
-                .into(),
-            0x40..=0x7f => StreamCancellation::read(&mut io, &mut budget, first)
-                .await?
-                .into(),
-            0x00..=0x3f => InsertCountIncrement::read(&mut io, &mut budget, first)
-                .await?
-                .into(),
-        };
-        *self.progress = InstructionProgress::Boundary;
-        Ok(Some(instruction))
     }
 }
 
@@ -147,9 +151,9 @@ impl<A> DecoderStream<A> {
     pub fn write_instruction<'s, I, How: AccessMode>(
         &'s mut self,
         instruction: I,
-    ) -> impl Future<Output = <WriteDecoderInstruction<'s, I> as AccessOperation<A, How>>::Output>
+    ) -> impl Future<Output = <WriteDecoderInstruction<'s, I> as AccessOperation<&'s mut A, How>>::Output>
     where
-        WriteDecoderInstruction<'s, I>: AccessOperation<A, How>,
+        WriteDecoderInstruction<'s, I>: AccessOperation<&'s mut A, How>,
     {
         WriteDecoderInstruction {
             progress: &mut self.progress,
@@ -170,25 +174,29 @@ where
         EncodeDecoderInstructionError<<A::Family as Write<M>>::Error>,
     >;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        use encode_decoder_instruction_error::*;
-        if matches!(self.progress, InstructionProgress::Inside) {
-            return Err(EncodeDecoderInstructionError::Interrupted);
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            use encode_decoder_instruction_error::*;
+            if matches!(self.progress, InstructionProgress::Inside) {
+                return Err(EncodeDecoderInstructionError::Interrupted);
+            }
+            let Value { value, metadata } = match self.instruction.into_instruction() {
+                DecoderInstruction::SectionAcknowledgment(instruction) => instruction.encode(),
+                DecoderInstruction::StreamCancellation(instruction) => instruction.encode(),
+                DecoderInstruction::InsertCountIncrement(instruction) => instruction.encode(),
+            }
+            .context(IntegerSnafu)?;
+            let bytes = value.as_slice();
+            WireBudget::new(self.limits.max_wire_len).check(bytes.len() as u128)?;
+            let mut unwritten = bytes.len();
+            let report = instruction::put(io, &mut unwritten, self.progress, bytes, metadata)
+                .await
+                .context(SendSnafu)?;
+            *self.progress = InstructionProgress::Boundary;
+            Ok(report)
         }
-        let Value { value, metadata } = match self.instruction.into_instruction() {
-            DecoderInstruction::SectionAcknowledgment(instruction) => instruction.encode(),
-            DecoderInstruction::StreamCancellation(instruction) => instruction.encode(),
-            DecoderInstruction::InsertCountIncrement(instruction) => instruction.encode(),
-        }
-        .context(IntegerSnafu)?;
-        let bytes = value.as_slice();
-        WireBudget::new(self.limits.max_wire_len).check(bytes.len() as u128)?;
-        let mut unwritten = bytes.len();
-        let report = instruction::put(io, &mut unwritten, self.progress, bytes, metadata)
-            .await
-            .context(SendSnafu)?;
-        *self.progress = InstructionProgress::Boundary;
-        Ok(report)
     }
 }
 

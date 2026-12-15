@@ -95,6 +95,7 @@
 //! [`ResetStreamAtLayer`]: hatate_connection::quic::ResetStreamAtLayer
 #![no_std]
 #![forbid(unsafe_code)]
+#![feature(impl_trait_in_assoc_type)]
 #![warn(
     missing_docs,
     clippy::std_instead_of_core,

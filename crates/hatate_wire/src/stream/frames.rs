@@ -170,19 +170,22 @@ struct HeadBytes<M> {
 /// the endpoint, which a [`DecodeOn`] value has no place for.
 struct NextHeadBytes<M>(Option<HeadBytes<M>>);
 
-impl<S, M> DecodeOn<S> for NextHeadBytes<M>
+impl<'x, S, M> DecodeOn<&'x mut S> for NextHeadBytes<M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
 {
     type Error = ReadFrameError<<S::Family as Read>::Error>;
 
-    async fn decode_on(io: &mut S) -> Result<Self, Self::Error> {
-        let Some(r#type) = read_type(&mut *io).await? else {
-            return Ok(Self(None));
-        };
-        let length = read_length(&mut *io).await?;
-        Ok(Self(Some(HeadBytes { r#type, length })))
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(io: &'x mut S) -> Self::DecodingOn {
+        async move {
+            let Some(r#type) = read_type(&mut *io).await? else {
+                return Ok(Self(None));
+            };
+            let length = read_length(&mut *io).await?;
+            Ok(Self(Some(HeadBytes { r#type, length })))
+        }
     }
 }
 
@@ -261,9 +264,13 @@ where
 {
     type Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<G::Error>>;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        let head = read_head::<L, K, A, G::Error, M>(io, self.role).await?;
-        Ok(head.map(|head| FrameStreamState::at(self.role, head)))
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            let head = read_head::<L, K, A, G::Error, M>(io, self.role).await?;
+            Ok(head.map(|head| FrameStreamState::at(self.role, head)))
+        }
     }
 }
 
@@ -284,13 +291,13 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     ///
     /// [`ReadFirstFrameError`]; its [`ErrorCodeOf::error_code`] gives the
     /// connection error the failure calls for, if any.
-    pub async fn read<How: AccessMode, E>(
-        io: &mut Poisonable<I>,
+    pub async fn read<'a, How: AccessMode, E>(
+        io: &'a mut Poisonable<I>,
         role: Role,
     ) -> Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>
     where
         ReadFrameStream<L, K, M>: AccessOperation<
-                Poisonable<I>,
+                &'a mut Poisonable<I>,
                 How,
                 Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>,
             >,
@@ -311,8 +318,8 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
         role: Role,
     ) -> Result<Option<Self>, ReadFrameHeadError<E>>
     where
-        ReadFrameStream<L, K, M>: AccessOperation<
-                Poisonable<I>,
+        for<'a> ReadFrameStream<L, K, M>: AccessOperation<
+                &'a mut Poisonable<I>,
                 How,
                 Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>,
             >,
@@ -436,9 +443,9 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
     pub(super) async fn advance_with<'s, How: AccessMode, O>(
         &'s mut self,
         wrap: impl FnOnce(NextFrame<'s, L, K, M>) -> O,
-    ) -> O::Output
+    ) -> <O as AccessOperation<&'s mut Poisonable<I>, How>>::Output
     where
-        O: AccessOperation<Poisonable<I>, How>,
+        O: AccessOperation<&'s mut Poisonable<I>, How>,
     {
         wrap(NextFrame {
             state: &mut self.state,
@@ -476,8 +483,12 @@ where
 {
     type Output = Result<bool, NextFrameError<G::Error>>;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        self.state.advance(io).await
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            self.state.advance(io).await
+        }
     }
 }
 
@@ -513,13 +524,16 @@ where
 {
     type Output = Result<bool, NextFrameError<G::Error>>;
 
-    async fn run_on(mut self, io: &mut A) -> Self::Output {
-        while self.frames.reborrow().run_on(io).await? {
-            if let FrameType::Known(_) = self.frame_type() {
-                return Ok(true);
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(mut self, mut io: A) -> Self::RunningOn {
+        async move {
+            while self.frames.reborrow().run_on(&mut io).await? {
+                if let FrameType::Known(_) = self.frame_type() {
+                    return Ok(true);
+                }
             }
+            Ok(false)
         }
-        Ok(false)
     }
 }
 
@@ -548,7 +562,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     ) -> Result<Option<Frame<FrameType<L::FrameType>, BorrowedPayload<'s, I>, M>>, NextFrameError<E>>
     where
         for<'a> NextFrame<'a, L, K, M>:
-            AccessOperation<Poisonable<I>, How, Output = Result<bool, NextFrameError<E>>>,
+            AccessOperation<&'a mut Poisonable<I>, How, Output = Result<bool, NextFrameError<E>>>,
     {
         Ok(self
             .advance_with(core::convert::identity)
@@ -570,7 +584,7 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     ) -> Result<Option<Frame<FrameType<L::FrameType>, BorrowedPayload<'s, I>, M>>, NextFrameError<E>>
     where
         for<'a> NextKnownFrame<'a, L, K, M>:
-            AccessOperation<Poisonable<I>, How, Output = Result<bool, NextFrameError<E>>>,
+            AccessOperation<&'a mut Poisonable<I>, How, Output = Result<bool, NextFrameError<E>>>,
     {
         Ok(self
             .advance_with(NextKnownFrame::new)

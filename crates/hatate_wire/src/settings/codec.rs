@@ -12,7 +12,7 @@ use crate::{
 use alloc::vec::Vec;
 use core::fmt;
 use nitori_call::ReceiverAccess;
-use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn, EncodedLen, KnownLen};
+use nitori_codec::{DecodeFrom, DecodeOn, EncodeInto, EncodeOn, KnownLen};
 use nitori_io::{Combine, Read, Value, Write};
 use sakuya_var_int::{
     VarInt, VarIntField,
@@ -58,26 +58,29 @@ pub struct SettingParameter<M = ()> {
     pub value: Value<VarIntField<VarInt>, M>,
 }
 
-impl<S, M> DecodeOn<S> for SettingParameter<M>
+impl<'x, S, M> DecodeOn<&'x mut S> for SettingParameter<M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
 {
     type Error = DecodeSettingParameterError<<S::Family as Read>::Error>;
 
-    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
-        let identifier = Value::<VarIntField<VarInt>, M>::decode_from(&mut *source)
-            .await
-            .context(decode_setting_parameter_error::IdentifierSnafu)?;
-        if let Some(identifier) = Http2SettingIdentifier::of(identifier.value.get()) {
-            return Err(DecodeSettingParameterError::Http2Identifier {
-                source: Http2SettingIdentifierError::new(identifier),
-            });
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(source: &'x mut S) -> Self::DecodingOn {
+        async move {
+            let identifier = Value::<VarIntField<VarInt>, M>::decode_from(&mut *source)
+                .await
+                .context(decode_setting_parameter_error::IdentifierSnafu)?;
+            if let Some(identifier) = Http2SettingIdentifier::of(identifier.value.get()) {
+                return Err(DecodeSettingParameterError::Http2Identifier {
+                    source: Http2SettingIdentifierError::new(identifier),
+                });
+            }
+            let value = Value::<VarIntField<VarInt>, M>::decode_from(&mut *source)
+                .await
+                .context(decode_setting_parameter_error::ValueSnafu)?;
+            Ok(Self { identifier, value })
         }
-        let value = Value::<VarIntField<VarInt>, M>::decode_from(&mut *source)
-            .await
-            .context(decode_setting_parameter_error::ValueSnafu)?;
-        Ok(Self { identifier, value })
     }
 }
 
@@ -302,17 +305,8 @@ pub enum SettingsPayloadError {
     },
 }
 
-/// The length of the identifiers and values of the settings.
-impl<L: SettingList> EncodedLen for SettingsPayload<L> {
-    type Length = u64;
-    type LengthError = !;
-
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.known_len())
-    }
-}
-
 impl<L: SettingList> KnownLen for SettingsPayload<L> {
+    type Length = u64;
     fn known_len(&self) -> u64 {
         let mut length = 0u64;
         for setting in &self.settings {
@@ -325,7 +319,7 @@ impl<L: SettingList> KnownLen for SettingsPayload<L> {
 
 /// Writes the identifier and then the value of each setting, in order, and
 /// gives the merged report of everything it wrote.
-impl<S, L> EncodeOn<S> for SettingsPayload<L>
+impl<'x, S, L> EncodeOn<&'x mut S> for SettingsPayload<L>
 where
     S: ReceiverAccess<Family: Write<(), Report: Combine>>,
     L: SettingList,
@@ -333,27 +327,30 @@ where
     type Output = <S::Family as Write<()>>::Report;
     type Error = EncodeSettingsError<<S::Family as Write<()>>::Error>;
 
-    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
-        let mut report = <S::Family as Write<()>>::Report::default();
-        for (index, setting) in self.settings.iter().enumerate() {
-            let (identifier, value) = fields::<L>(setting);
-            let identifier = Value {
-                value: identifier,
-                metadata: (),
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut S) -> Self::EncodingOn {
+        async move {
+            let mut report = <S::Family as Write<()>>::Report::default();
+            for (index, setting) in self.settings.iter().enumerate() {
+                let (identifier, value) = fields::<L>(setting);
+                let identifier = Value {
+                    value: identifier,
+                    metadata: (),
+                }
+                .encode_into(&mut *sink)
+                .await
+                .context(encode_settings_error::IdentifierSnafu { index })?;
+                let value = Value {
+                    value,
+                    metadata: (),
+                }
+                .encode_into(&mut *sink)
+                .await
+                .context(encode_settings_error::ValueSnafu { index })?;
+                report = report.combine(identifier).combine(value);
             }
-            .encode_into(&mut *sink)
-            .await
-            .context(encode_settings_error::IdentifierSnafu { index })?;
-            let value = Value {
-                value,
-                metadata: (),
-            }
-            .encode_into(&mut *sink)
-            .await
-            .context(encode_settings_error::ValueSnafu { index })?;
-            report = report.combine(identifier).combine(value);
+            Ok(report)
         }
-        Ok(report)
     }
 }
 

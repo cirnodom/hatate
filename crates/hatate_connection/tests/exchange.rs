@@ -330,7 +330,9 @@ fn content_that_is_longer_than_content_length_is_malformed() {
                 yield_now().await;
             }
             // The server stopped the stream: more cannot be written.
-            let written = writer.write_data(bytes::Bytes::from_static(b"x")).await;
+            let written = writer
+                .write_data(nitori_call::DirectAccess(bytes::Bytes::from_static(b"x")))
+                .await;
             assert!(
                 matches!(written, Err(WriteRequestStreamError::Stream { .. })),
                 "{written:?}"
@@ -484,7 +486,11 @@ fn a_request_the_server_rejects_is_a_reset_stream_to_the_client() {
             while !done.get() {
                 yield_now().await;
             }
-            written = Some(writer.write_data(bytes::Bytes::from_static(b"x")).await);
+            written = Some(
+                writer
+                    .write_data(nitori_call::DirectAccess(bytes::Bytes::from_static(b"x")))
+                    .await,
+            );
         }),
     ]);
     assert!(

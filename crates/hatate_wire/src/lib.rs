@@ -45,6 +45,7 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 #![no_std]
 #![forbid(unsafe_code)]
+#![feature(impl_trait_in_assoc_type)]
 #![warn(
     missing_docs,
     clippy::std_instead_of_core,

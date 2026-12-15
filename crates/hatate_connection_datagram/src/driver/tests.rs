@@ -334,7 +334,9 @@ fn a_datagram_after_the_final_response_aborts_at_the_next_operation() {
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), None);
-    let written = poll(pin!(writer.write_data(Bytes::from_static(b"body"))));
+    let written = poll(pin!(
+        writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
+    ));
     assert!(matches!(
         written,
         Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
@@ -413,7 +415,9 @@ fn a_client_judges_the_request_at_the_final_response_it_reads() {
     ));
     assert_eq!(opened.send.stopped(), Some(H3_DATAGRAM_ERROR));
     assert_eq!(opened.receive.reset_code(), None);
-    let written = poll(pin!(writer.write_data(Bytes::from_static(b"body"))));
+    let written = poll(pin!(
+        writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body")))
+    ));
     assert!(matches!(
         written,
         Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))

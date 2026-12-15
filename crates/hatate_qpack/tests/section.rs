@@ -2,8 +2,8 @@ mod support;
 
 use bytes::{Buf, Bytes, BytesMut};
 use core::{
-    pin::{Pin, pin},
-    task::{Context, Poll, Waker},
+    pin::Pin,
+    task::{Context, Poll},
 };
 use hatate_qpack::{
     field_line::{self, FieldLine, TableIndex},
@@ -18,7 +18,7 @@ use hatate_qpack::{
 };
 use nitori_call::{Operation, Receivers, RootOperation, family_receiver};
 use nitori_codec::{
-    EncodedLen as _, KnownLen as _,
+    KnownLen as _,
     host::{DecodeHostExt, DecodeOperation, EncodeHostExt as _},
 };
 use nitori_io::{Combine, Write, WriteSegment, calls::WriteAllError};
@@ -527,16 +527,8 @@ impl Buf for LargeBuf {
     }
 }
 
-impl nitori_codec::EncodedLen for LargeBuf {
-    type Length = u64;
-    type LengthError = !;
-
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.0 as u64)
-    }
-}
-
 impl nitori_codec::KnownLen for LargeBuf {
+    type Length = u64;
     fn known_len(&self) -> u64 {
         self.0 as u64
     }
@@ -586,21 +578,16 @@ impl Write<()> for ReportingSink {
 }
 
 #[test]
-fn payload_prefix_encoded_len_too_long_report_combine_and_unbounded_size_hint() {
+fn payload_prefix_known_len_too_long_report_combine_and_unbounded_size_hint() {
     let prefix = SectionPrefix::encode(
         InsertCount::new(1),
         InsertCount::new(1),
         VarInt::from_u32(64),
     )
     .unwrap();
-    let mut payload = FieldSectionPayload::new(prefix, rows()).unwrap();
+    let payload = FieldSectionPayload::new(prefix, rows()).unwrap();
     assert_eq!(payload.prefix(), prefix);
     let expected_len = payload.known_len();
-    let mut cx = Context::from_waker(Waker::noop());
-    assert_eq!(
-        pin!(payload.encoded_len()).poll(&mut cx),
-        Poll::Ready(Ok(expected_len))
-    );
 
     let mut sink = ReportingSink { bytes: Vec::new() };
     let report = sink.sync_encode_unpin(payload).unwrap();

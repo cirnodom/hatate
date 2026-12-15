@@ -9,7 +9,9 @@ mod containers;
 
 use bytes::{Buf, Bytes};
 use nitori_bytes::{SplitTo, SplitToError};
-use nitori_codec::{EncodedLen, KnownLen, Widen};
+use nitori_call::ProvideAccess;
+use nitori_codec::{KnownLen, Widen};
+use nitori_io::{AtEnd, ExactLen, ExactLenExt as _};
 use snafu::{ResultExt, Snafu};
 
 use crate::huffman;
@@ -67,7 +69,7 @@ pub enum LiteralLengthError<E> {
     /// The octets could not report their length.
     #[snafu(display("could not determine the literal length"))]
     Length {
-        /// The error of the octets' [`EncodedLen`].
+        /// The remainder error of the access the octets provide.
         source: E,
     },
     /// The length on the wire exceeds the range of a prefixed integer.
@@ -94,19 +96,23 @@ impl<S, H> StringLiteral<S, H> {
         Self::raw_with_length(bytes, length)
     }
 
-    /// A raw literal of `bytes`, waiting for its [`EncodedLen`] if necessary.
-    /// Uses the shortest length prefix.
+    /// A raw literal of `bytes`, waiting for the exact remaining length of
+    /// the access `bytes` provides ([`ExactLen`]). Uses the shortest length
+    /// prefix.
     ///
     /// # Errors
     ///
-    /// [`LiteralLengthError::Length`] if `bytes` cannot report its length, or
-    /// [`LiteralLengthError::TooLong`] if it exceeds the prefixed integer range.
-    pub async fn raw_async(mut bytes: S) -> Result<Self, LiteralLengthError<S::LengthError>>
+    /// [`LiteralLengthError::Length`] if the access cannot report the length,
+    /// or [`LiteralLengthError::TooLong`] if it exceeds the prefixed integer
+    /// range.
+    pub async fn raw_async(
+        mut bytes: S,
+    ) -> Result<Self, LiteralLengthError<<S::AccessFamily as AtEnd>::RemainderError>>
     where
-        S: EncodedLen<Length: Widen<u128>>,
+        S: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u128>>>,
     {
         let length = bytes
-            .encoded_len()
+            .remaining_len()
             .await
             .context(literal_length_error::LengthSnafu)?;
         Self::raw_with_length(bytes, length.widen())

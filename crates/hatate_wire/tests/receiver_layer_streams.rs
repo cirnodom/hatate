@@ -543,8 +543,7 @@ async fn frame_futures<R, W, A: ReceiverAccess<Family = R>, B: ReceiverAccess<Fa
     let frame = GoawayFrame::<()>::decode_from(&mut *source)
         .await
         .unwrap_or_else(|_| panic!("a complete frame"));
-    let frame = Frame::new_async(DataFrameType, frame.into_payload())
-        .await
+    let frame = Frame::new(DataFrameType, frame.into_payload())
         .unwrap_or_else(|_| panic!("the payload has a length"));
     frame
         .encode_into(&mut *sink)

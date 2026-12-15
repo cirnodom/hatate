@@ -508,7 +508,7 @@ fn a_server_that_did_not_declare_aborts_a_request_with_datagrams_at_its_final_re
     let written = complete(
         &client,
         &server,
-        client_writer.write_data(Bytes::from_static(b"body")),
+        client_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
     );
     assert_eq!(stop_code(written), H3_DATAGRAM_ERROR);
 }
@@ -532,7 +532,7 @@ fn a_datagram_after_the_final_response_aborts_the_request_at_the_next_operation(
     let written = complete(
         &client,
         &server,
-        server_writer.write_data(Bytes::from_static(b"body")),
+        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
     );
     assert!(matches!(
         written,
@@ -582,14 +582,14 @@ fn a_client_that_did_not_declare_judges_the_request_at_its_final_response() {
     let written = complete(
         &client,
         &server,
-        server_writer.write_data(Bytes::from_static(b"body")),
+        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
     );
     assert_eq!(stop_code(written), H3_DATAGRAM_ERROR);
     // The writer of the client resets the request at its next operation.
     let written = complete(
         &client,
         &server,
-        client_writer.write_data(Bytes::from_static(b"body")),
+        client_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
     );
     assert!(matches!(
         written,
@@ -640,7 +640,7 @@ fn a_declared_request_is_not_aborted() {
     complete(
         &client,
         &server,
-        server_writer.write_data(Bytes::from_static(b"body")),
+        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
     )
     .unwrap();
     for expected in [&b"before"[..], b"after"] {
@@ -879,7 +879,7 @@ fn a_datagram_after_the_receiving_side_closed_is_dropped_without_aborting() {
     complete(
         &client,
         &server,
-        server_writer.write_data(Bytes::from_static(b"body")),
+        server_writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"body"))),
     )
     .unwrap();
     server_writer.finish().unwrap();

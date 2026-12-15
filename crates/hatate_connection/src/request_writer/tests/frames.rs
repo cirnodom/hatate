@@ -149,7 +149,7 @@ fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
         open.writer.write_headers(&head).await.unwrap();
         open.writer.write_data(data(b"hello")).await.unwrap();
         open.writer
-            .write_data(Bytes::from_static(b", world"))
+            .write_data(nitori_call::DirectAccess(Bytes::from_static(b", world")))
             .await
             .unwrap();
         open.writer.write_headers(&tail).await.unwrap();
@@ -310,7 +310,10 @@ fn a_payload_is_a_frame_of_the_length_it_tells_and_is_written_as_it_is() {
     let body = [7u8; 300];
     rig.run(async {
         open.writer.write_headers(&get(&[])).await.unwrap();
-        open.writer.write_data(&body[..]).await.unwrap();
+        open.writer
+            .write_data(nitori_call::DirectAccess(&body[..]))
+            .await
+            .unwrap();
     });
     let bytes = open.written();
     // The head, then a DATA frame whose Length is a two-octet integer.

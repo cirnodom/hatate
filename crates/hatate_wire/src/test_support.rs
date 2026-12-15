@@ -314,8 +314,8 @@ impl<L: FrameSetOn<K>, K: StreamKind> BorrowedFrames<L, K> {
         role: Role,
     ) -> Result<Option<FrameStream<L, K, &'a mut A, M>>, ReadFrameHeadError<E>>
     where
-        ReadFrameStream<L, K, M>: AccessOperation<
-                Poisonable<&'a mut A>,
+        for<'b> ReadFrameStream<L, K, M>: AccessOperation<
+                &'b mut Poisonable<&'a mut A>,
                 How,
                 Output = Result<Option<FrameStreamState<L, K, M>>, ReadFirstFrameError<E>>,
             >,

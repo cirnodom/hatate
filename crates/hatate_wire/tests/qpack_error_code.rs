@@ -1,3 +1,4 @@
+#![feature(impl_trait_in_assoc_type)]
 //! The codes of the failures to read QPACK instructions (RFC 9204 §6): an
 //! instruction that cannot be interpreted is QPACK_ENCODER_STREAM_ERROR on
 //! the encoder stream and QPACK_DECODER_STREAM_ERROR on the decoder stream;

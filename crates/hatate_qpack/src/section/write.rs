@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use bytes::{Buf, Bytes};
 use core::fmt;
 use nitori_call::ReceiverAccess;
-use nitori_codec::{EncodeInto, EncodeOn, EncodedLen, KnownLen};
+use nitori_codec::{EncodeInto, EncodeOn, KnownLen};
 use nitori_io::{
     Combine, Write,
     calls::{WriteAllError, WriteAllExt as _},
@@ -16,7 +16,7 @@ use snafu::{ResultExt, Snafu};
 ///
 /// [`FieldSectionPayload::new`] validates and measures `prefix` and every line
 /// upfront, including dynamic table references and nonzero or negative
-/// prefixes, and implements [`KnownLen`], [`EncodedLen`], and [`EncodeOn`].
+/// prefixes, and implements [`KnownLen`] and [`EncodeOn`].
 pub struct FieldSectionPayload<S = Bytes, H = Bytes> {
     prefix: SectionPrefix,
     lines: Vec<Prepared<S, H>>,
@@ -94,21 +94,13 @@ pub enum FieldSectionPayloadError {
 }
 
 impl<S, H> KnownLen for FieldSectionPayload<S, H> {
+    type Length = u64;
     fn known_len(&self) -> u64 {
         self.wire_len
     }
 }
 
-impl<S, H> EncodedLen for FieldSectionPayload<S, H> {
-    type Length = u64;
-    type LengthError = !;
-
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.wire_len)
-    }
-}
-
-impl<Sink, S, H> EncodeOn<Sink> for FieldSectionPayload<S, H>
+impl<'x, Sink, S, H> EncodeOn<&'x mut Sink> for FieldSectionPayload<S, H>
 where
     Sink: ReceiverAccess<Family: Write<(), Report: Combine>>,
     S: Buf,
@@ -117,20 +109,23 @@ where
     type Output = <Sink::Family as Write<()>>::Report;
     type Error = EncodeFieldSectionError<<Sink::Family as Write<()>>::Error>;
 
-    async fn encode_on(self, sink: &mut Sink) -> Result<Self::Output, Self::Error> {
-        let mut report = self
-            .prefix
-            .encode_into(&mut *sink)
-            .await
-            .context(encode_field_section_error::PrefixSnafu)?;
-        for (index, field) in self.lines.into_iter().enumerate() {
-            let line_report = sink
-                .write_all(field, ())
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut Sink) -> Self::EncodingOn {
+        async move {
+            let mut report = self
+                .prefix
+                .encode_into(&mut *sink)
                 .await
-                .context(encode_field_section_error::LineSnafu { index })?;
-            report = report.combine(line_report);
+                .context(encode_field_section_error::PrefixSnafu)?;
+            for (index, field) in self.lines.into_iter().enumerate() {
+                let line_report = sink
+                    .write_all(field, ())
+                    .await
+                    .context(encode_field_section_error::LineSnafu { index })?;
+                report = report.combine(line_report);
+            }
+            Ok(report)
         }
-        Ok(report)
     }
 }
 

@@ -47,13 +47,14 @@ impl Combine for Early {
 
 struct PayloadBytes<const N: usize>(Value<[u8; N], Early>);
 
-impl<A: ReceiverAccess<Family: Read<Metadata = Early>>, const N: usize> DecodeOn<A>
+impl<'x, A: ReceiverAccess<Family: Read<Metadata = Early>>, const N: usize> DecodeOn<&'x mut A>
     for PayloadBytes<N>
 {
     type Error = ReadArrayError<<A::Family as Read>::Error>;
 
-    async fn decode_on(io: &mut A) -> Result<Self, Self::Error> {
-        io.read_array::<N>().await.map(Self)
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(io: &'x mut A) -> Self::DecodingOn {
+        async move { io.read_array::<N>().await.map(Self) }
     }
 }
 

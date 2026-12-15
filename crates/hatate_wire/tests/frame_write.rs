@@ -197,6 +197,60 @@ fn push_promise_writes_the_push_id_before_the_section() {
     }
 }
 
+#[call(sync)]
+async fn write_push_promise<
+    R: ReadChunk<Metadata = (), Error = !> + ExactLen<Length = usize, RemainderError = !>,
+    W: Write<(), Report = (), Error = !>,
+>(
+    source: &mut impl ReceiverAccess<Family = R>,
+    sink: &mut impl ReceiverAccess<Family = W>,
+    push_id: VarIntField<PushId>,
+) -> Result<(), NewFrameError<!>> {
+    let frame = Frame::new_async(
+        PushPromiseFrameType,
+        PushPromisePayload {
+            push_id: Value {
+                value: push_id,
+                metadata: (),
+            },
+            section: Chunks {
+                source,
+                chunk_maximum: NonZeroUsize::new(5).unwrap(),
+            },
+        },
+    )
+    .await?;
+    sink.encode(frame).await.unwrap();
+    Ok(())
+}
+
+/// The length of a payload whose section is a source is the Push ID and the
+/// source's remaining length, as for a section in memory.
+#[test]
+fn push_promise_of_a_source_counts_the_push_id_in_the_length() {
+    let section = b"encoded field section";
+    for push_id_width in [VarIntWidth::One, VarIntWidth::Four] {
+        let push_id = VarIntField::new(PushId::new(VarInt::from_u32(7)), push_id_width).unwrap();
+        let total = (push_id_width.encoded_len() + section.len()) as u64;
+        let mut source = &section[..];
+        let mut out = Vec::new();
+        (&mut source, &mut out)
+            .sync_write_push_promise_unpin(push_id)
+            .unwrap();
+        assert_eq!(
+            out,
+            [
+                field_bytes(VarIntField::shortest(VarInt::from_u32(0x05))),
+                field_bytes(VarIntField::shortest(VarInt::new(total).unwrap())),
+                field_bytes(push_id),
+                section.to_vec(),
+            ]
+            .concat()
+        );
+        assert!(source.is_empty());
+    }
+}
+
 #[test]
 fn push_promise_counts_the_push_id_in_the_length() {
     // 62 bytes of section and a one-byte push ID make 63, the largest

@@ -84,7 +84,7 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
         assert_send(&reader.next_frame::<RequestStreamFrame<_>>());
         let headers: Headers = request_headers(Method::GET, "/", &[]);
         assert_send(&writer.write_headers(&headers));
-        assert_send(&writer.write_data(Bytes::from_static(b"payload")));
+        assert_send(&writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"payload"))));
     }
     let _ = takes_ends;
 
@@ -185,7 +185,7 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
                 .await
                 .unwrap();
             writer
-                .write_data(Bytes::from_static(b"world"))
+                .write_data(nitori_call::DirectAccess(Bytes::from_static(b"world")))
                 .await
                 .unwrap();
             writer.finish().unwrap();
@@ -212,7 +212,7 @@ fn a_client_and_a_server_on_two_threads_exchange_a_request_and_a_response() {
             .await
             .unwrap();
         writer
-            .write_data(Bytes::from_static(b"hello"))
+            .write_data(nitori_call::DirectAccess(Bytes::from_static(b"hello")))
             .await
             .unwrap();
         writer.finish().unwrap();
@@ -274,7 +274,7 @@ fn connection_with_config_and_custom_send_policy_is_send() {
         assert_send(&reader.next_frame::<RequestStreamFrame<_>>());
         let headers: Headers = request_headers(Method::GET, "/", &[]);
         assert_send(&writer.write_headers(&headers));
-        assert_send(&writer.write_data(Bytes::from_static(b"payload")));
+        assert_send(&writer.write_data(nitori_call::DirectAccess(Bytes::from_static(b"payload"))));
     }
     let _ = takes_custom_ends;
 }

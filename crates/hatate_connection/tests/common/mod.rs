@@ -401,7 +401,10 @@ pub fn data_lengths(seen: &[Seen]) -> Vec<usize> {
 ///
 /// When it cannot be written.
 pub async fn write_data(writer: &mut Writer, bytes: &'static [u8]) {
-    writer.write_data(Bytes::from_static(bytes)).await.unwrap();
+    writer
+        .write_data(nitori_call::DirectAccess(Bytes::from_static(bytes)))
+        .await
+        .unwrap();
 }
 
 /// The headers that write a request for `https://example.com{path}`.

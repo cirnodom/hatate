@@ -142,9 +142,9 @@ impl<I> UnknownStream<I> {
     /// # Errors
     ///
     /// The stream's failure.
-    pub async fn discard<How: AccessMode>(mut self) -> <Discard as AccessOperation<I, How>>::Output
+    pub async fn discard<How: AccessMode, E>(mut self) -> Result<(), E>
     where
-        Discard: AccessOperation<I, How>,
+        for<'a> Discard: AccessOperation<&'a mut I, How, Output = Result<(), E>>,
     {
         Discard { _private: () }.run_on(&mut self.io).await
     }
@@ -156,8 +156,12 @@ where
 {
     type Output = Result<(), <A::Family as nitori_io::Read>::Error>;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        io.skip_to_end().await
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            io.skip_to_end().await
+        }
     }
 }
 

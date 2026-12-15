@@ -303,18 +303,21 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for FieldSectionBytesErro
     }
 }
 
-impl<S> DecodeOn<S> for FieldSectionBytes
+impl<'x, S> DecodeOn<&'x mut S> for FieldSectionBytes
 where
     S: ReceiverAccess<Family: Read<Metadata = ()>>,
 {
     type Error = FieldSectionBytesError<<S::Family as Read>::Error>;
 
-    async fn decode_on(io: &mut S) -> Result<Self, Self::Error> {
-        let mut bytes = BytesMut::new();
-        io.read_to_end(&mut bytes)
-            .await
-            .map_err(FieldSectionBytesError)?;
-        Ok(Self(bytes))
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(io: &'x mut S) -> Self::DecodingOn {
+        async move {
+            let mut bytes = BytesMut::new();
+            io.read_to_end(&mut bytes)
+                .await
+                .map_err(FieldSectionBytesError)?;
+            Ok(Self(bytes))
+        }
     }
 }
 

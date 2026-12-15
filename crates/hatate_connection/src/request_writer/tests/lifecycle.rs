@@ -9,7 +9,7 @@ use nitori_io::{
     calls::{WriteAllError, WriteAllExt as _, WriteAllHostExt as _},
 };
 
-use super::*;
+use super::{Told, *};
 use crate::{
     error::StreamWriteError,
     quic::{QuicLayer as _, ReceiveStream as _, SendStream as _},
@@ -19,24 +19,19 @@ use crate::{
 /// ever.
 struct Stalls;
 
-impl EncodedLen for Stalls {
-    type Length = usize;
-    type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<usize, !> {
-        Ok(10)
-    }
-}
-
-impl<S> EncodeOn<S> for Stalls
+impl<'x, S> EncodeOn<&'x mut S> for Stalls
 where
     S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = ();
     type Error = WriteAllError<<S::Family as Write<()>>::Error>;
-    async fn encode_on(self, sink: &mut S) -> Result<(), Self::Error> {
-        sink.write_all(&b"abc"[..], ()).await?;
-        pending::<()>().await;
-        Ok(())
+    type EncodingOn = impl Future<Output = Result<(), Self::Error>>;
+    fn encode_on(self, sink: &'x mut S) -> Self::EncodingOn {
+        async move {
+            sink.write_all(&b"abc"[..], ()).await?;
+            pending::<()>().await;
+            Ok(())
+        }
     }
 }
 
@@ -45,52 +40,40 @@ struct Cut {
     fail: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Failure;
 
-impl EncodedLen for Cut {
-    type Length = usize;
-    type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<usize, !> {
-        Ok(10)
-    }
-}
-
-impl<S> EncodeOn<S> for Cut
+impl<'x, S> EncodeOn<&'x mut S> for Cut
 where
     S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = ();
     type Error = Result<WriteAllError<<S::Family as Write<()>>::Error>, Failure>;
-    async fn encode_on(self, sink: &mut S) -> Result<(), Self::Error> {
-        if self.fail {
-            sink.write_all(&b"ab"[..], ()).await.map_err(Ok)?;
-            return Err(Err(Failure));
+    type EncodingOn = impl Future<Output = Result<(), Self::Error>>;
+    fn encode_on(self, sink: &'x mut S) -> Self::EncodingOn {
+        async move {
+            if self.fail {
+                sink.write_all(&b"ab"[..], ()).await.map_err(Ok)?;
+                return Err(Err(Failure));
+            }
+            sink.write_all(&b"abc"[..], ()).await.map_err(Ok)?;
+            Ok(())
         }
-        sink.write_all(&b"abc"[..], ()).await.map_err(Ok)?;
-        Ok(())
     }
 }
 
 /// A payload that cannot tell its length.
 struct Unknown;
 
-impl EncodedLen for Unknown {
-    type Length = usize;
-    type LengthError = Failure;
-    async fn encoded_len(&mut self) -> Result<usize, Failure> {
-        Err(Failure)
-    }
-}
-
-impl<S> EncodeOn<S> for Unknown
+impl<'x, S> EncodeOn<&'x mut S> for Unknown
 where
     S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = ();
     type Error = !;
-    async fn encode_on(self, _: &mut S) -> Result<(), !> {
-        unreachable!("a frame is not made of it")
+    type EncodingOn = impl Future<Output = Result<(), !>>;
+    fn encode_on(self, _: &'x mut S) -> Self::EncodingOn {
+        async move { unreachable!("a frame is not made of it") }
     }
 }
 
@@ -197,7 +180,10 @@ fn a_write_dropped_in_the_middle_abandons_the_writer() {
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
     {
-        let mut write = Box::pin(open.writer.write_data(Stalls));
+        let mut write = Box::pin(
+            open.writer
+                .write_data(Told::new(Stalls, Ok::<_, !>(10_usize))),
+        );
         assert!(rig.waits(&mut write), "the payload waits for ever");
     }
     // The frame head and a part of the payload were written.
@@ -231,7 +217,10 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
     let error = rig
-        .run(open.writer.write_data(Cut { fail: false }))
+        .run(
+            open.writer
+                .write_data(Told::new(Cut { fail: false }, Ok::<_, !>(10_usize))),
+        )
         .unwrap_err();
     let WriteRequestStreamError::PayloadLength { source } = error else {
         panic!("{error:?}");
@@ -247,7 +236,10 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
     let mut open = rig.writer(Role::Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     let error = rig
-        .run(open.writer.write_data(Cut { fail: true }))
+        .run(
+            open.writer
+                .write_data(Told::new(Cut { fail: true }, Ok::<_, !>(10_usize))),
+        )
         .unwrap_err();
     assert!(
         matches!(
@@ -271,7 +263,12 @@ fn a_payload_that_cannot_tell_its_length_writes_nothing() {
     let mut open = rig.writer(Role::Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
-    let error = rig.run(open.writer.write_data(Unknown)).unwrap_err();
+    let error = rig
+        .run(
+            open.writer
+                .write_data(Told::new(Unknown, Err::<usize, _>(Failure))),
+        )
+        .unwrap_err();
     assert!(
         matches!(
             error,

@@ -3,7 +3,7 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 use nitori_call::ReceiverAccess;
-use nitori_codec::{EncodeOn, EncodedLen, KnownLen};
+use nitori_codec::{EncodeOn, KnownLen};
 use nitori_io::{
     Combine, Write,
     calls::{WriteAllError, WriteAllExt as _},
@@ -93,29 +93,23 @@ impl Buf for JoinedBytes {
     }
 }
 
-impl EncodedLen for JoinedBytes {
-    type Length = usize;
-    type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<usize, !> {
-        Ok(self.known_len())
-    }
-}
-
 impl KnownLen for JoinedBytes {
+    type Length = usize;
     fn known_len(&self) -> usize {
         self.remaining()
     }
 }
 
 /// Writes the octets whole and returns the merged report.
-impl<S> EncodeOn<S> for JoinedBytes
+impl<'x, S> EncodeOn<&'x mut S> for JoinedBytes
 where
     S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = <S::Family as Write<()>>::Report;
     type Error = WriteAllError<<S::Family as Write<()>>::Error>;
-    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
-        sink.write_all(self, ()).await
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut S) -> Self::EncodingOn {
+        async move { sink.write_all(self, ()).await }
     }
 }
 
@@ -158,28 +152,22 @@ impl Buf for CopiedBytes {
     }
 }
 
-impl EncodedLen for CopiedBytes {
-    type Length = usize;
-    type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<usize, !> {
-        Ok(self.known_len())
-    }
-}
-
 impl KnownLen for CopiedBytes {
+    type Length = usize;
     fn known_len(&self) -> usize {
         self.remaining()
     }
 }
 
 /// Writes the octets whole and returns the merged report.
-impl<S> EncodeOn<S> for CopiedBytes
+impl<'x, S> EncodeOn<&'x mut S> for CopiedBytes
 where
     S: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = <S::Family as Write<()>>::Report;
     type Error = WriteAllError<<S::Family as Write<()>>::Error>;
-    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
-        sink.write_all(self, ()).await
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut S) -> Self::EncodingOn {
+        async move { sink.write_all(self, ()).await }
     }
 }

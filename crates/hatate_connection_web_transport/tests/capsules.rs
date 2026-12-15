@@ -200,7 +200,13 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
         InactiveSessionError::NotEstablished,
     );
     let stream = server_session.as_mut().connect_stream().unwrap();
-    complete(&ends, stream.writer.write_data(&b"not here"[..])).unwrap();
+    complete(
+        &ends,
+        stream
+            .writer
+            .write_data(nitori_call::DirectAccess(&b"not here"[..])),
+    )
+    .unwrap();
     server_session.as_mut().finish().unwrap();
     // It is terminated, and stays rejected.
     assert_eq!(server_session.state(), SessionState::Rejected);

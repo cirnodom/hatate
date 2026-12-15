@@ -430,12 +430,12 @@ pub fn frame_bytes(
 }
 
 /// Reads at most `take` bytes from `io`, stopping at EOF.
-pub fn read_some<A, How: AccessMode>(
-    io: &mut A,
+pub fn read_some<'a, A, How: AccessMode>(
+    io: &'a mut A,
     take: usize,
-) -> impl Future<Output = <ReadSome as AccessOperation<A, How>>::Output>
+) -> impl Future<Output = <ReadSome as AccessOperation<&'a mut A, How>>::Output>
 where
-    ReadSome: AccessOperation<A, How>,
+    ReadSome: AccessOperation<&'a mut A, How>,
 {
     ReadSome(take).run_on(io)
 }
@@ -445,21 +445,25 @@ pub struct ReadSome(usize);
 impl<A: ReceiverAccess<Family: Read<Metadata = ()>>> AccessOperation<A> for ReadSome {
     type Output = Result<Vec<u8>, <A::Family as Read>::Error>;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 7];
-        while bytes.len() < self.0 {
-            let want = (self.0 - bytes.len()).min(buffer.len());
-            let count = io
-                .read(&mut &mut buffer[..want])
-                .await?
-                .map_or(0, |segment| segment.count.get());
-            if count == 0 {
-                break;
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 7];
+            while bytes.len() < self.0 {
+                let want = (self.0 - bytes.len()).min(buffer.len());
+                let count = io
+                    .read(&mut &mut buffer[..want])
+                    .await?
+                    .map_or(0, |segment| segment.count.get());
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
             }
-            bytes.extend_from_slice(&buffer[..count]);
+            Ok(bytes)
         }
-        Ok(bytes)
     }
 }
 

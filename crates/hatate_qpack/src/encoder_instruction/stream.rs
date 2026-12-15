@@ -55,9 +55,11 @@ impl<A> EncoderStream<A> {
     /// See [`NextEncoderInstruction`] for the limits and errors.
     pub fn next_instruction<'s, S, H, M, How: AccessMode>(
         &'s mut self,
-    ) -> impl Future<Output = <NextEncoderInstruction<'s, S, H, M> as AccessOperation<A, How>>::Output>
+    ) -> impl Future<
+        Output = <NextEncoderInstruction<'s, S, H, M> as AccessOperation<&'s mut A, How>>::Output,
+    >
     where
-        NextEncoderInstruction<'s, S, H, M>: AccessOperation<A, How>,
+        NextEncoderInstruction<'s, S, H, M>: AccessOperation<&'s mut A, How>,
     {
         NextEncoderInstruction {
             progress: &mut self.progress,
@@ -80,39 +82,43 @@ where
         DecodeEncoderInstructionError<<A::Family as Read>::Error>,
     >;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        if matches!(self.progress, InstructionProgress::Inside) {
-            return Err(DecodeEncoderInstructionError::Interrupted);
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            if matches!(self.progress, InstructionProgress::Inside) {
+                return Err(DecodeEncoderInstructionError::Interrupted);
+            }
+            let limits = self.limits;
+            // A call dropped before the first octet, or failing before it, has
+            // read nothing: the stream stays at the boundary.
+            let mut wire = WireBudget::new(limits.max_wire_len);
+            let mut io = Progress::borrowing(io, self.progress);
+            let Some(first) = instruction::first_octet(&mut io, &mut wire)
+                .await
+                .context(decode_encoder_instruction_error::PrefixSnafu)?
+            else {
+                return Ok(None);
+            };
+            let instruction = match first.value {
+                0x80..=0xff => {
+                    InsertWithNameReference::read(&mut io, &mut wire, limits.max_decoded_len, first)
+                        .await?
+                        .into()
+                }
+                0x40..=0x7f => {
+                    InsertWithLiteralName::read(&mut io, &mut wire, limits.max_decoded_len, first)
+                        .await?
+                        .into()
+                }
+                0x20..=0x3f => SetDynamicTableCapacity::read(&mut io, &mut wire, first)
+                    .await?
+                    .into(),
+                0..=0x1f => Duplicate::read(&mut io, &mut wire, first).await?.into(),
+            };
+            *self.progress = InstructionProgress::Boundary;
+            Ok(Some(instruction))
         }
-        let limits = self.limits;
-        // A call dropped before the first octet, or failing before it, has
-        // read nothing: the stream stays at the boundary.
-        let mut wire = WireBudget::new(limits.max_wire_len);
-        let mut io = Progress::borrowing(io, self.progress);
-        let Some(first) = instruction::first_octet(&mut io, &mut wire)
-            .await
-            .context(decode_encoder_instruction_error::PrefixSnafu)?
-        else {
-            return Ok(None);
-        };
-        let instruction = match first.value {
-            0x80..=0xff => {
-                InsertWithNameReference::read(&mut io, &mut wire, limits.max_decoded_len, first)
-                    .await?
-                    .into()
-            }
-            0x40..=0x7f => {
-                InsertWithLiteralName::read(&mut io, &mut wire, limits.max_decoded_len, first)
-                    .await?
-                    .into()
-            }
-            0x20..=0x3f => SetDynamicTableCapacity::read(&mut io, &mut wire, first)
-                .await?
-                .into(),
-            0..=0x1f => Duplicate::read(&mut io, &mut wire, first).await?.into(),
-        };
-        *self.progress = InstructionProgress::Boundary;
-        Ok(Some(instruction))
     }
 }
 
@@ -215,9 +221,9 @@ impl<A> EncoderStream<A> {
     pub fn write_instruction<'s, I, How: AccessMode>(
         &'s mut self,
         instruction: I,
-    ) -> impl Future<Output = <WriteEncoderInstruction<'s, I> as AccessOperation<A, How>>::Output>
+    ) -> impl Future<Output = <WriteEncoderInstruction<'s, I> as AccessOperation<&'s mut A, How>>::Output>
     where
-        WriteEncoderInstruction<'s, I>: AccessOperation<A, How>,
+        WriteEncoderInstruction<'s, I>: AccessOperation<&'s mut A, How>,
     {
         WriteEncoderInstruction {
             progress: &mut self.progress,
@@ -241,43 +247,53 @@ where
 {
     type Output = WriteResult<A::Family, M, O, P>;
 
-    async fn run_on(self, io: &mut A) -> Self::Output {
-        use EncoderInstruction::*;
-        use encode_encoder_instruction_error::*;
-        if matches!(self.progress, InstructionProgress::Inside) {
-            return Err(EncodeEncoderInstructionError::Interrupted);
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            use EncoderInstruction::*;
+            use encode_encoder_instruction_error::*;
+            if matches!(self.progress, InstructionProgress::Inside) {
+                return Err(EncodeEncoderInstructionError::Interrupted);
+            }
+            let instruction = self.instruction.into_instruction();
+            let length = match &instruction {
+                SetDynamicTableCapacity(value) => {
+                    value.check().context(IntegerSnafu)?;
+                    u128::from(value.wire_len())
+                }
+                Duplicate(value) => {
+                    value.check().context(IntegerSnafu)?;
+                    u128::from(value.wire_len())
+                }
+                InsertWithNameReference(value) => {
+                    value.check()?;
+                    value.wire_len_exact()
+                }
+                InsertWithLiteralName(value) => {
+                    value.check()?;
+                    value.wire_len_exact()
+                }
+            };
+            WireBudget::new(self.limits.max_wire_len).check(length)?;
+            DecodedLengthError::check(instruction.decoded_len(), self.limits.max_decoded_len)?;
+            // Invariant: checking the wire limit bounds the length by a usize.
+            let mut unwritten = length as usize;
+            let output = match instruction {
+                SetDynamicTableCapacity(value) => {
+                    value.write(io, &mut unwritten, self.progress).await
+                }
+                Duplicate(value) => value.write(io, &mut unwritten, self.progress).await,
+                InsertWithNameReference(value) => {
+                    value.write(io, &mut unwritten, self.progress).await
+                }
+                InsertWithLiteralName(value) => {
+                    value.write(io, &mut unwritten, self.progress).await
+                }
+            }?;
+            *self.progress = InstructionProgress::Boundary;
+            Ok(output)
         }
-        let instruction = self.instruction.into_instruction();
-        let length = match &instruction {
-            SetDynamicTableCapacity(value) => {
-                value.check().context(IntegerSnafu)?;
-                u128::from(value.wire_len())
-            }
-            Duplicate(value) => {
-                value.check().context(IntegerSnafu)?;
-                u128::from(value.wire_len())
-            }
-            InsertWithNameReference(value) => {
-                value.check()?;
-                value.wire_len_exact()
-            }
-            InsertWithLiteralName(value) => {
-                value.check()?;
-                value.wire_len_exact()
-            }
-        };
-        WireBudget::new(self.limits.max_wire_len).check(length)?;
-        DecodedLengthError::check(instruction.decoded_len(), self.limits.max_decoded_len)?;
-        // Invariant: checking the wire limit bounds the length by a usize.
-        let mut unwritten = length as usize;
-        let output = match instruction {
-            SetDynamicTableCapacity(value) => value.write(io, &mut unwritten, self.progress).await,
-            Duplicate(value) => value.write(io, &mut unwritten, self.progress).await,
-            InsertWithNameReference(value) => value.write(io, &mut unwritten, self.progress).await,
-            InsertWithLiteralName(value) => value.write(io, &mut unwritten, self.progress).await,
-        }?;
-        *self.progress = InstructionProgress::Boundary;
-        Ok(output)
     }
 }
 

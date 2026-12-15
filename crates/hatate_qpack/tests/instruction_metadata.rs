@@ -26,11 +26,11 @@ use hatate_qpack::{
     string_literal::StringLiteral,
 };
 use nitori_call::{
-    CallExecutor, Direct, Emitter, Operation, ReceiverAccess, ReceiverSlot, Start, call,
-    family_receiver,
+    CallExecutor, Direct, Emitter, Operation, ProvideAccess, ReceiverAccess, ReceiverSlot, Start,
+    call, family_receiver,
 };
 use nitori_codec::{
-    EncodeInto, EncodeOn, EncodedLen, KnownLen, Widen,
+    EncodeInto, EncodeOn, KnownLen, Widen,
     payload::{Buffered, Chunks, Fill},
 };
 use nitori_io::{
@@ -513,29 +513,23 @@ struct Claims<S> {
     inner: S,
 }
 
-impl<S> EncodedLen for Claims<S> {
-    type Length = u64;
-    type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.known_len())
-    }
-}
-
 impl<S> KnownLen for Claims<S> {
+    type Length = u64;
     fn known_len(&self) -> u64 {
         self.claimed
     }
 }
 
-impl<K, S, O, E> EncodeOn<K> for Claims<S>
+impl<'x, K, S, O, E> EncodeOn<&'x mut K> for Claims<S>
 where
     K: nitori_call::ReceiverAccess,
     S: for<'a> EncodeInto<&'a mut K, Output = O, Error = E>,
 {
     type Output = O;
     type Error = E;
-    async fn encode_on(self, sink: &mut K) -> Result<O, E> {
-        self.inner.encode_into(sink).await
+    type EncodingOn = impl Future<Output = Result<O, E>>;
+    fn encode_on(self, sink: &'x mut K) -> Self::EncodingOn {
+        async move { self.inner.encode_into(sink).await }
     }
 }
 
@@ -554,7 +548,9 @@ fn buffered<S>(source: S) -> Buffered<S, [u8; 2]> {
 }
 
 /// A raw literal of a source that tells its length.
-async fn lit<S: EncodedLen<Length: Widen<u128>, LengthError: core::fmt::Debug>>(
+async fn lit<
+    S: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u128>, RemainderError: core::fmt::Debug>>,
+>(
     source: S,
 ) -> StringLiteral<S, &'static [u8]> {
     StringLiteral::raw_async(source).await.unwrap()

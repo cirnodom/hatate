@@ -275,7 +275,7 @@ where
 /// [`FrameStream`](crate::stream::FrameStream).
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-impl<S, T, M> DecodeOn<S> for Frame<T, FramePayload<S>, M>
+impl<'x, S, T, M> DecodeOn<&'x mut S> for Frame<T, FramePayload<S>, M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
@@ -284,38 +284,44 @@ where
     type Error = DecodeFrameError<<S::Family as Read>::Error, T::Error>;
     type Decoded = KeepsIo<Self>;
 
-    async fn decode_on(source: &mut S) -> Result<Self::Decoded, Self::Error> {
-        let head = decode_head(source).await?;
-        let payload_len = head.length().get().get();
-        Ok(KeepsIo::new(|io| {
-            head.map_payload(|()| FramePayload::new(io, payload_len))
-        }))
+    type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
+    fn decode_on(source: &'x mut S) -> Self::DecodingOn {
+        async move {
+            let head = decode_head(source).await?;
+            let payload_len = head.length().get().get();
+            Ok(KeepsIo::new(|io| {
+                head.map_payload(|()| FramePayload::new(io, payload_len))
+            }))
+        }
     }
 }
 
 /// Decodes a whole frame: the Type and the Length, then the payload as a
 /// `P` read from it ([`FramePayload::decode_to_end`]), which must take all of
 /// it, such as `Value<VarIntField<GoawayId>, M>` for a GOAWAY frame.
-impl<S, T, P, M, E> DecodeOn<S> for Frame<T, P, M>
+impl<'x, S, T, P, M, E> DecodeOn<&'x mut S> for Frame<T, P, M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
     nitori_codec::Whole<P>:
-        for<'a> DecodeFrom<FramePayload<&'a mut S, &'a mut PayloadLimit>, Error = E>,
+        for<'a> DecodeFrom<FramePayload<&'x mut S, &'a mut PayloadLimit>, Error = E>,
 {
     type Error = DecodeWholeFrameError<<S::Family as Read>::Error, T::Error, E>;
 
-    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
-        let head = decode_head(source)
-            .await
-            .map_err(|source| DecodeWholeFrameError::Frame { source })?;
-        let mut limit = PayloadLimit::new(head.length().get().get());
-        let payload = DecodeToEnd::<P>::new(&mut limit)
-            .run_on(source)
-            .await
-            .map_err(|source| DecodeWholeFrameError::Payload { source })?;
-        Ok(head.map_payload(|()| payload))
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(source: &'x mut S) -> Self::DecodingOn {
+        async move {
+            let head = decode_head(source)
+                .await
+                .map_err(|source| DecodeWholeFrameError::Frame { source })?;
+            let mut limit = PayloadLimit::new(head.length().get().get());
+            let payload = DecodeToEnd::<P>::new(&mut limit)
+                .run_on(source)
+                .await
+                .map_err(|source| DecodeWholeFrameError::Payload { source })?;
+            Ok(head.map_payload(|()| payload))
+        }
     }
 }
 
@@ -459,7 +465,7 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ReadVarIntError<Paylo
 /// so to write it back its payload must write as many bytes as it read: a
 /// payload that writes a value at another width than the one it read, such
 /// as at its shortest, fails on a peer's longer encoding.
-impl<S, T, P, M, O, E> EncodeOn<S> for Frame<T, P, M>
+impl<'x, S, T, P, M, O, E> EncodeOn<&'x mut S> for Frame<T, P, M>
 where
     S: ReceiverAccess<Family: Write<M, Report: Combine>>,
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
@@ -472,30 +478,33 @@ where
     type Output = FrameOutput<<S::Family as Write<M>>::Report, O>;
     type Error = EncodeFrameError<<S::Family as Write<M>>::Error, E>;
 
-    async fn encode_on(self, sink: &mut S) -> Result<Self::Output, Self::Error> {
-        let r#type = self
-            .r#type
-            .encode_into(&mut *sink)
-            .await
-            .context(encode_frame_error::TypeSnafu)?;
-        let mut limit = PayloadWriteLimit::new(self.length.value.get().get());
-        let length = self
-            .length
-            .encode_into(&mut *sink)
-            .await
-            .context(encode_frame_error::LengthSnafu)?;
-        let payload = self
-            .payload
-            .encode_into(FramePayloadSink::borrowing(sink, &mut limit))
-            .await
-            .context(encode_frame_error::PayloadSnafu)?;
-        limit
-            .finish()
-            .context(encode_frame_error::ShortPayloadSnafu)?;
-        Ok(FrameOutput {
-            head: r#type.combine(length),
-            payload,
-        })
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut S) -> Self::EncodingOn {
+        async move {
+            let r#type = self
+                .r#type
+                .encode_into(&mut *sink)
+                .await
+                .context(encode_frame_error::TypeSnafu)?;
+            let mut limit = PayloadWriteLimit::new(self.length.value.get().get());
+            let length = self
+                .length
+                .encode_into(&mut *sink)
+                .await
+                .context(encode_frame_error::LengthSnafu)?;
+            let payload = self
+                .payload
+                .encode_into(FramePayloadSink::borrowing(sink, &mut limit))
+                .await
+                .context(encode_frame_error::PayloadSnafu)?;
+            limit
+                .finish()
+                .context(encode_frame_error::ShortPayloadSnafu)?;
+            Ok(FrameOutput {
+                head: r#type.combine(length),
+                payload,
+            })
+        }
     }
 }
 

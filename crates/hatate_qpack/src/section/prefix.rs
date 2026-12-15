@@ -6,7 +6,7 @@ use super::{DynamicTable, InsertCount};
 use crate::integer::{self, PaddingError, PrefixedField, PrefixedInt};
 use core::ops::ControlFlow;
 use nitori_call::ReceiverAccess;
-use nitori_codec::{DecodeOn, EncodeOn, EncodedLen, KnownLen};
+use nitori_codec::{DecodeOn, EncodeOn, KnownLen};
 use nitori_io::{
     Combine, Read, Write,
     calls::{ReadArrayError, WriteAllError, WriteAllExt as _},
@@ -22,7 +22,7 @@ use snafu::{IntoError, ResultExt, Snafu};
 ///
 /// [`SectionPrefix::encode`] constructs a prefix from a Required Insert Count,
 /// Base, and dynamic table maximum capacity. The prefix reports its wire length
-/// via [`KnownLen`] and [`EncodedLen`], and is written via [`EncodeOn`].
+/// via [`KnownLen`], and is written via [`EncodeOn`].
 ///
 /// It is read from a byte source with [`DecodeOn`], one octet at a time, so
 /// that a section can be read from a stream that gives its payload in
@@ -141,75 +141,73 @@ impl EncodeSectionPrefixError {
 }
 
 impl KnownLen for SectionPrefix {
+    type Length = u64;
     fn known_len(&self) -> u64 {
         (self.encoded_insert_count.encoded_len::<8>() + self.delta_base.encoded_len::<7>()) as u64
     }
 }
 
-impl EncodedLen for SectionPrefix {
-    type Length = u64;
-    type LengthError = !;
-
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.known_len())
-    }
-}
-
-impl<W> EncodeOn<W> for SectionPrefix
+impl<'x, W> EncodeOn<&'x mut W> for SectionPrefix
 where
     W: ReceiverAccess<Family: Write<(), Report: Combine>>,
 {
     type Output = <W::Family as Write<()>>::Report;
     type Error = WriteAllError<<W::Family as Write<()>>::Error>;
 
-    async fn encode_on(self, sink: &mut W) -> Result<Self::Output, Self::Error> {
-        // invariant: `SectionPrefix` checks `encoded_insert_count` at 8 bits
-        // and `delta_base` at 7 bits when constructed or decoded.
-        let ric = integer::encode::<8, _>(0, self.encoded_insert_count)
-            .expect("the prefix checked its encoded insert count");
-        let sign = if self.negative { 0x80 } else { 0 };
-        let delta = integer::encode::<7, _>(sign, self.delta_base)
-            .expect("the prefix checked its delta base");
-        let mut bytes = [0u8; 2 * integer::MAX_ENCODED_LEN];
-        let ric_slice = ric.as_slice();
-        let delta_slice = delta.as_slice();
-        let ric_len = ric_slice.len();
-        let total_len = ric_len + delta_slice.len();
-        bytes[..ric_len].copy_from_slice(ric_slice);
-        bytes[ric_len..total_len].copy_from_slice(delta_slice);
-        sink.write_all(&bytes[..total_len], ()).await
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut W) -> Self::EncodingOn {
+        async move {
+            // invariant: `SectionPrefix` checks `encoded_insert_count` at 8 bits
+            // and `delta_base` at 7 bits when constructed or decoded.
+            let ric = integer::encode::<8, _>(0, self.encoded_insert_count)
+                .expect("the prefix checked its encoded insert count");
+            let sign = if self.negative { 0x80 } else { 0 };
+            let delta = integer::encode::<7, _>(sign, self.delta_base)
+                .expect("the prefix checked its delta base");
+            let mut bytes = [0u8; 2 * integer::MAX_ENCODED_LEN];
+            let ric_slice = ric.as_slice();
+            let delta_slice = delta.as_slice();
+            let ric_len = ric_slice.len();
+            let total_len = ric_len + delta_slice.len();
+            bytes[..ric_len].copy_from_slice(ric_slice);
+            bytes[ric_len..total_len].copy_from_slice(delta_slice);
+            sink.write_all(&bytes[..total_len], ()).await
+        }
     }
 }
 
-impl<S> DecodeOn<S> for SectionPrefix
+impl<'x, S> DecodeOn<&'x mut S> for SectionPrefix
 where
     S: ReceiverAccess<Family: Read<Metadata = ()>>,
 {
     type Error = DecodeSectionPrefixError<<S::Family as Read>::Error>;
 
-    async fn decode_on(io: &mut S) -> Result<Self, Self::Error> {
-        use decode_section_prefix_error::*;
-        let first = octet(io).await.context(InsertCountOctetSnafu)?;
-        let encoded_insert_count = prefixed_integer::<8, _, _>(
-            io,
-            first,
-            |source| InsertCountOctetSnafu.into_error(source),
-            |source| InsertCountSnafu.into_error(source),
-        )
-        .await?;
-        let first = octet(io).await.context(DeltaBaseOctetSnafu)?;
-        let delta_base = prefixed_integer::<7, _, _>(
-            io,
-            first,
-            |source| DeltaBaseOctetSnafu.into_error(source),
-            |source| DeltaBaseSnafu.into_error(source),
-        )
-        .await?;
-        Ok(Self {
-            encoded_insert_count,
-            negative: first & 0x80 != 0,
-            delta_base,
-        })
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(io: &'x mut S) -> Self::DecodingOn {
+        async move {
+            use decode_section_prefix_error::*;
+            let first = octet(io).await.context(InsertCountOctetSnafu)?;
+            let encoded_insert_count = prefixed_integer::<8, _, _>(
+                io,
+                first,
+                |source| InsertCountOctetSnafu.into_error(source),
+                |source| InsertCountSnafu.into_error(source),
+            )
+            .await?;
+            let first = octet(io).await.context(DeltaBaseOctetSnafu)?;
+            let delta_base = prefixed_integer::<7, _, _>(
+                io,
+                first,
+                |source| DeltaBaseOctetSnafu.into_error(source),
+                |source| DeltaBaseSnafu.into_error(source),
+            )
+            .await?;
+            Ok(Self {
+                encoded_insert_count,
+                negative: first & 0x80 != 0,
+                delta_base,
+            })
+        }
     }
 }
 

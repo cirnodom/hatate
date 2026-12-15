@@ -181,7 +181,13 @@ fn what_waits_fails_once_the_connection_ended_and_says_how() {
     let mut written = None;
     let mut sending = None;
     pair.run(vec![Box::pin(async {
-        written = Some(writer.write_data(bytes::Bytes::from_static(b"late")).await);
+        written = Some(
+            writer
+                .write_data(nitori_call::DirectAccess(bytes::Bytes::from_static(
+                    b"late",
+                )))
+                .await,
+        );
         sending = Some(client.open_request().await.map(|_| ()));
     })]);
     assert!(

@@ -25,8 +25,9 @@ use crate::{
     Role,
     registry::{ClaimedValue, ClaimedValues, UnclaimedValueError, is_reserved},
 };
-use nitori_codec::{EncodedLen, KnownLen, Widen, staged::MapIo};
-use nitori_io::Value;
+use nitori_call::ProvideAccess;
+use nitori_codec::{KnownLen, Widen, staged::MapIo};
+use nitori_io::{AtEnd, ExactLen, ExactLenExt as _, Value};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 use set::FrameKind;
 use snafu::Snafu;
@@ -501,30 +502,36 @@ where
 impl<T, P> Frame<T, P>
 where
     T: Copy + Into<VarInt> + TryFrom<VarInt>,
-    P: EncodedLen<Length: Widen<u64>>,
+    P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
 {
     /// The frame of type `r#type` with the payload `payload`, which may
-    /// wait to learn its encoded length.
+    /// wait to learn its length: the exact remaining length of the access
+    /// the payload provides ([`ExactLen`]).
     ///
     /// The Type and the Length are written at the shortest width.
     ///
     /// # Errors
     ///
-    /// [`NewFrameError`]: the type is one of HTTP/2, the payload cannot tell
-    /// its length, or the length exceeds 2^62 - 1.
+    /// [`NewFrameError`]: the type is one of HTTP/2, the access cannot tell
+    /// the length, or the length exceeds 2^62 - 1.
     pub async fn new_async(
         r#type: T,
         mut payload: P,
-    ) -> Result<Self, NewFrameError<P::LengthError>> {
+    ) -> Result<Self, NewFrameError<<P::AccessFamily as AtEnd>::RemainderError>> {
         check_send_type(r#type)?;
         let length = payload
-            .encoded_len()
+            .remaining_len()
             .await
             .map_err(|source| NewFrameError::Length { source })?
             .widen();
         Self::with_measured_payload(r#type, payload, length)
     }
+}
 
+impl<T, P> Frame<T, P>
+where
+    T: Copy + Into<VarInt> + TryFrom<VarInt>,
+{
     fn with_measured_payload<E>(
         r#type: T,
         payload: P,

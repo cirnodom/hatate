@@ -24,6 +24,7 @@
 //! ```
 #![no_std]
 #![forbid(unsafe_code)]
+#![feature(impl_trait_in_assoc_type)]
 #![warn(missing_docs)]
 
 extern crate alloc;

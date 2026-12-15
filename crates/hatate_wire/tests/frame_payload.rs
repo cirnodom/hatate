@@ -677,16 +677,19 @@ fn a_stream_that_ends_at_a_frame_boundary_is_no_frame_error() {
 #[derive(Debug, PartialEq, Eq)]
 struct Pair(u64, u64);
 
-impl<S> DecodeOn<S> for Pair
+impl<'x, S> DecodeOn<&'x mut S> for Pair
 where
     S: ReceiverAccess<Family: Read<Metadata = ()>>,
 {
     type Error = sakuya_var_int::stream::ReadVarIntError<<S::Family as Read>::Error>;
 
-    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
-        let first = VarIntField::<VarInt>::decode_from(&mut *source).await?;
-        let second = VarIntField::<VarInt>::decode_from(&mut *source).await?;
-        Ok(Self(first.get().get(), second.get().get()))
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(source: &'x mut S) -> Self::DecodingOn {
+        async move {
+            let first = VarIntField::<VarInt>::decode_from(&mut *source).await?;
+            let second = VarIntField::<VarInt>::decode_from(&mut *source).await?;
+            Ok(Self(first.get().get(), second.get().get()))
+        }
     }
 }
 
@@ -737,17 +740,20 @@ enum Refused<E> {
     Refusal,
 }
 
-impl<S> DecodeOn<S> for ReadThenRefuse
+impl<'x, S> DecodeOn<&'x mut S> for ReadThenRefuse
 where
     S: ReceiverAccess<Family: Read<Metadata = ()>>,
 {
     type Error = Refused<<S::Family as Read>::Error>;
 
-    async fn decode_on(source: &mut S) -> Result<Self, Self::Error> {
-        VarIntField::<VarInt>::decode_from(&mut *source)
-            .await
-            .map_err(Refused::Read)?;
-        Err(Refused::Refusal)
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(source: &'x mut S) -> Self::DecodingOn {
+        async move {
+            VarIntField::<VarInt>::decode_from(&mut *source)
+                .await
+                .map_err(Refused::Read)?;
+            Err(Refused::Refusal)
+        }
     }
 }
 

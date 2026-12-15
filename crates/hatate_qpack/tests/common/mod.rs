@@ -41,8 +41,11 @@ pub async fn next_encoder<A, How: AccessMode, E>(
     decoded: usize,
 ) -> Result<Option<Read>, DecodeEncoderInstructionError<E>>
 where
-    for<'s> NextEncoderInstruction<'s, Collected, Vec<u8>, ()>:
-        AccessOperation<A, How, Output = Result<Option<Read>, DecodeEncoderInstructionError<E>>>,
+    for<'s> NextEncoderInstruction<'s, Collected, Vec<u8>, ()>: AccessOperation<
+            &'s mut A,
+            How,
+            Output = Result<Option<Read>, DecodeEncoderInstructionError<E>>,
+        >,
 {
     reader.set_limits(EncoderStreamLimits {
         max_wire_len: wire,

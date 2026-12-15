@@ -38,7 +38,7 @@ async fn next_decoder<A, How: AccessMode, E>(
 ) -> Result<Option<DecoderInstruction>, ReadError<E>>
 where
     for<'s> NextDecoderInstruction<'s, ()>:
-        AccessOperation<A, How, Output = Result<Option<DecoderInstruction>, ReadError<E>>>,
+        AccessOperation<&'s mut A, How, Output = Result<Option<DecoderInstruction>, ReadError<E>>>,
 {
     reader.set_limits(DecoderStreamLimits { max_wire_len: wire });
     reader.next_instruction::<(), How>().await

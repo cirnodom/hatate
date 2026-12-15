@@ -205,13 +205,16 @@ pub fn step_text<T, E: ErrorCodeOf<ErrorCode> + Debug>(
 
 pub struct PayloadOctet(Option<u8>);
 
-impl<A: ReceiverAccess<Family: Read<Metadata = ()>>> DecodeOn<A> for PayloadOctet {
+impl<'x, A: ReceiverAccess<Family: Read<Metadata = ()>>> DecodeOn<&'x mut A> for PayloadOctet {
     type Error = <A::Family as Read>::Error;
 
-    async fn decode_on(io: &mut A) -> Result<Self, Self::Error> {
-        let mut byte = [0];
-        let segment = io.read(&mut byte.as_mut_slice()).await?;
-        Ok(Self(segment.map(|_| byte[0])))
+    type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
+    fn decode_on(io: &'x mut A) -> Self::DecodingOn {
+        async move {
+            let mut byte = [0];
+            let segment = io.read(&mut byte.as_mut_slice()).await?;
+            Ok(Self(segment.map(|_| byte[0])))
+        }
     }
 }
 
@@ -223,7 +226,7 @@ pub async fn read_payload<S, B, How: AccessMode, E>(
 where
     B: BorrowMut<PayloadLimit>,
     for<'a> DecodePayloadValue<'a, PayloadOctet>:
-        AccessOperation<S, How, Output = Result<PayloadOctet, E>>,
+        AccessOperation<&'a mut S, How, Output = Result<PayloadOctet, E>>,
 {
     let mut bytes = Vec::new();
     for _ in 0..take {

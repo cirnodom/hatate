@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{huffman as coded, now, raw};
+use crate::test_support::{Told, huffman as coded, now, raw};
 use alloc::vec::Vec;
 
 #[test]
@@ -34,17 +34,11 @@ fn length_padding_is_checked_at_the_given_width() {
 }
 
 #[test]
-fn a_failing_encoded_len_is_reported() {
-    struct Unknown;
-    impl EncodedLen for Unknown {
-        type Length = u64;
-        type LengthError = &'static str;
-        async fn encoded_len(&mut self) -> Result<u64, &'static str> {
-            Err("reset")
-        }
-    }
+fn a_failing_length_is_reported() {
     assert!(matches!(
-        now(StringLiteral::<Unknown, Vec<u8>>::raw_async(Unknown)),
+        now(StringLiteral::<_, Vec<u8>>::raw_async(Told::<u64, _>::new(
+            Err("reset")
+        ))),
         Err(LiteralLengthError::Length { source: "reset" })
     ));
 }
@@ -52,14 +46,8 @@ fn a_failing_encoded_len_is_reported() {
 #[test]
 fn a_raw_length_beyond_the_prefixed_integer_range_is_reported_without_truncation() {
     struct Oversized(u128);
-    impl EncodedLen for Oversized {
-        type Length = u128;
-        type LengthError = !;
-        async fn encoded_len(&mut self) -> Result<u128, !> {
-            Ok(self.known_len())
-        }
-    }
     impl KnownLen for Oversized {
+        type Length = u128;
         fn known_len(&self) -> u128 {
             self.0
         }
@@ -70,7 +58,7 @@ fn a_raw_length_beyond_the_prefixed_integer_range_is_reported_without_truncation
         Err(LiteralLengthError::TooLong { length: actual }) if actual == length
     ));
     assert!(matches!(
-        now(StringLiteral::<_, Vec<u8>>::raw_async(Oversized(length))),
+        now(StringLiteral::<_, Vec<u8>>::raw_async(Told::<_, !>::new(Ok(length)))),
         Err(LiteralLengthError::TooLong { length: actual }) if actual == length
     ));
 }
@@ -81,7 +69,7 @@ fn joined_bytes_keep_a_single_chunk_and_copy_from_the_second() {
     let mut joined = JoinedBytes::default();
     joined.extend([Bytes::new(), first.clone(), Bytes::new()]);
     assert_eq!(joined.as_ref().as_ptr(), first.as_ptr());
-    assert_eq!(now(joined.encoded_len()), Ok(3));
+    assert_eq!(joined.known_len(), 3);
     joined.extend([Bytes::from_static(b"de")]);
     assert_eq!(joined.as_ref(), b"abcde");
     assert_ne!(joined.as_ref().as_ptr(), first.as_ptr());
@@ -100,7 +88,7 @@ fn copied_bytes_collect_borrowed_chunks() {
     let mut copied = CopiedBytes::default();
     copied.extend([&b"ab"[..], &b""[..], &b"c"[..]]);
     assert_eq!(copied.as_ref(), b"abc");
-    assert_eq!(now(copied.encoded_len()), Ok(3));
+    assert_eq!(copied.known_len(), 3);
     copied.advance(2);
     assert_eq!((copied.remaining(), copied.chunk()), (1, &b"c"[..]));
     assert_eq!(copied.into_bytes(), &b"c"[..]);

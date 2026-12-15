@@ -274,17 +274,17 @@ impl<A> QpackEncoderStream<A> {
     ///
     /// [`DecodeQpackEncoderInstructionError`]; the end of the stream is
     /// [`CriticalStreamError::Closed`].
-    pub fn next_instruction<S, H, M, How: AccessMode>(
-        &mut self,
+    pub fn next_instruction<'s, S, H, M, How: AccessMode>(
+        &'s mut self,
     ) -> impl Future<
         Output = <NextQpackEncoderInstruction<S, H, M> as AccessOperation<
-            EncoderStream<CriticalStream<A>>,
+            &'s mut EncoderStream<CriticalStream<A>>,
             How,
         >>::Output,
     >
     where
         NextQpackEncoderInstruction<S, H, M>:
-            AccessOperation<EncoderStream<CriticalStream<A>>, How>,
+            AccessOperation<&'s mut EncoderStream<CriticalStream<A>>, How>,
     {
         NextQpackEncoderInstruction(PhantomData).run_on(&mut self.stream)
     }
@@ -311,25 +311,29 @@ type InstructionValueMarker<S, H, M> = PhantomData<fn() -> EncoderInstruction<S,
 /// The operation behind [`QpackEncoderStream::next_instruction`].
 pub struct NextQpackEncoderInstruction<S, H, M>(InstructionValueMarker<S, H, M>);
 
-impl<A, S, H, M, How: AccessMode, E> AccessOperation<EncoderStream<CriticalStream<A>>, How>
+impl<'a, A, S, H, M, How: AccessMode, E>
+    AccessOperation<&'a mut EncoderStream<CriticalStream<A>>, How>
     for NextQpackEncoderInstruction<S, H, M>
 where
     for<'s> NextEncoderInstruction<'s, S, H, M>: AccessOperation<
-            CriticalStream<A>,
+            &'s mut CriticalStream<A>,
             How,
             Output = Result<Option<EncoderInstruction<S, H, M>>, DecodeEncoderInstructionError<E>>,
         >,
 {
     type Output = Result<EncoderInstruction<S, H, M>, DecodeQpackEncoderInstructionError<E>>;
 
-    async fn run_on(self, stream: &mut EncoderStream<CriticalStream<A>>) -> Self::Output {
-        let instruction = stream
-            .next_instruction::<S, H, M, How>()
-            .await
-            .context(DecodeQpackEncoderInstructionSnafu)?;
-        // invariant: a critical stream reports its end as a failure, so the
-        // instruction stream never sees it end at a boundary.
-        Ok(instruction.expect("a critical stream does not end"))
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, stream: &'a mut EncoderStream<CriticalStream<A>>) -> Self::RunningOn {
+        async move {
+            let instruction = stream
+                .next_instruction::<S, H, M, How>()
+                .await
+                .context(DecodeQpackEncoderInstructionSnafu)?;
+            // invariant: a critical stream reports its end as a failure, so the
+            // instruction stream never sees it end at a boundary.
+            Ok(instruction.expect("a critical stream does not end"))
+        }
     }
 }
 
@@ -410,16 +414,17 @@ impl<A> QpackDecoderStream<A> {
     /// [`DecodeDecoderInstructionError`], whose failures of the stream are
     /// [`CriticalStreamError`]; the end of the stream is
     /// [`CriticalStreamError::Closed`].
-    pub fn next_instruction<M, How: AccessMode>(
-        &mut self,
+    pub fn next_instruction<'s, M, How: AccessMode>(
+        &'s mut self,
     ) -> impl Future<
         Output = <NextQpackDecoderInstruction<M> as AccessOperation<
-            DecoderStream<CriticalStream<A>>,
+            &'s mut DecoderStream<CriticalStream<A>>,
             How,
         >>::Output,
     >
     where
-        NextQpackDecoderInstruction<M>: AccessOperation<DecoderStream<CriticalStream<A>>, How>,
+        NextQpackDecoderInstruction<M>:
+            AccessOperation<&'s mut DecoderStream<CriticalStream<A>>, How>,
     {
         NextQpackDecoderInstruction(PhantomData).run_on(&mut self.stream)
     }
@@ -444,20 +449,23 @@ impl<A> MapIo for QpackDecoderStream<A> {
 /// The operation behind [`QpackDecoderStream::next_instruction`].
 pub struct NextQpackDecoderInstruction<M>(PhantomData<fn() -> M>);
 
-impl<A, M, How: AccessMode, E> AccessOperation<DecoderStream<CriticalStream<A>>, How>
+impl<'a, A, M, How: AccessMode, E> AccessOperation<&'a mut DecoderStream<CriticalStream<A>>, How>
     for NextQpackDecoderInstruction<M>
 where
     for<'s> NextDecoderInstruction<'s, M>: AccessOperation<
-            CriticalStream<A>,
+            &'s mut CriticalStream<A>,
             How,
             Output = Result<Option<DecoderInstruction<M>>, DecodeDecoderInstructionError<E>>,
         >,
 {
     type Output = Result<DecoderInstruction<M>, DecodeDecoderInstructionError<E>>;
 
-    async fn run_on(self, stream: &mut DecoderStream<CriticalStream<A>>) -> Self::Output {
-        let instruction = stream.next_instruction::<M, How>().await?;
-        // invariant: as for the encoder stream.
-        Ok(instruction.expect("a critical stream does not end"))
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, stream: &'a mut DecoderStream<CriticalStream<A>>) -> Self::RunningOn {
+        async move {
+            let instruction = stream.next_instruction::<M, How>().await?;
+            // invariant: as for the encoder stream.
+            Ok(instruction.expect("a critical stream does not end"))
+        }
     }
 }

@@ -108,7 +108,7 @@ type BidirectionalError<L, C, E> = ReadBidirectionalStreamError<
 pub type ReceivedUnidirectionalStream<L, C, I, M = ()> =
     UnidirectionalStream<ReceivedStream<KnownStream<L, C, I, M>, UnknownStream<I>>, M>;
 
-impl<L, C, A, M> DecodeOn<A> for ReceivedUnidirectionalStream<L, C, A, M>
+impl<'x, L, C, A, M> DecodeOn<&'x mut A> for ReceivedUnidirectionalStream<L, C, A, M>
 where
     C: UnidirectionalClass,
     L: StreamSet<C, L> + StreamTypeSet,
@@ -118,44 +118,51 @@ where
     type Error = UnidirectionalError<L, C, <A::Family as Read>::Error>;
     type Decoded = KeepsIo<Self>;
 
-    async fn decode_on(io: &mut A) -> Result<Self::Decoded, Self::Error> {
-        const {
-            assert!(
-                L::CLAIMS_VALID,
-                "the parts claim overlapping or reserved stream types"
-            );
+    type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
+    fn decode_on(io: &'x mut A) -> Self::DecodingOn {
+        async move {
+            const {
+                assert!(
+                    L::CLAIMS_VALID,
+                    "the parts claim overlapping or reserved stream types"
+                );
+            }
+            let field = match Value::<VarIntField<VarInt>, M>::decode_from(&mut *io).await {
+                Ok(field) => field,
+                Err(error) if error.is_incomplete() && error.completed() == 0 => {
+                    return Err(ReadUnidirectionalStreamError::EndedBeforeType);
+                }
+                Err(source) => return Err(ReadUnidirectionalStreamError::Type { source }),
+            };
+            let value = field.value.get();
+            let stream: ReceivedStream<KnownStream<L, C, &mut A, M>, _> =
+                match L::judge(value, false) {
+                    StreamVerdict::Claimed(claimed) => ReceivedStream::Known(KnownStream {
+                        stream: L::read(claimed, field.clone(), io)
+                            .await
+                            .map_err(PartsError::new)
+                            .context(read_unidirectional_stream_error::PartSnafu)?,
+                        parts: PhantomData,
+                    }),
+                    StreamVerdict::NotClaimed => {
+                        ReceivedStream::Unknown(UnknownStream::new(value, io))
+                    }
+                    StreamVerdict::Error(rejection)
+                    | StreamVerdict::ErrorUnlessClaimed(rejection) => {
+                        return Err(ReadUnidirectionalStreamError::Rejected {
+                            stream_type: value,
+                            source: PartsError::new(rejection),
+                        });
+                    }
+                };
+            Ok(KeepsIo::new(|vacant| {
+                UnidirectionalStream::read(
+                    stream.map_io(|_| vacant),
+                    field.value.width(),
+                    field.metadata,
+                )
+            }))
         }
-        let field = match Value::<VarIntField<VarInt>, M>::decode_from(&mut *io).await {
-            Ok(field) => field,
-            Err(error) if error.is_incomplete() && error.completed() == 0 => {
-                return Err(ReadUnidirectionalStreamError::EndedBeforeType);
-            }
-            Err(source) => return Err(ReadUnidirectionalStreamError::Type { source }),
-        };
-        let value = field.value.get();
-        let stream: ReceivedStream<KnownStream<L, C, &mut A, M>, _> = match L::judge(value, false) {
-            StreamVerdict::Claimed(claimed) => ReceivedStream::Known(KnownStream {
-                stream: L::read(claimed, field.clone(), io)
-                    .await
-                    .map_err(PartsError::new)
-                    .context(read_unidirectional_stream_error::PartSnafu)?,
-                parts: PhantomData,
-            }),
-            StreamVerdict::NotClaimed => ReceivedStream::Unknown(UnknownStream::new(value, io)),
-            StreamVerdict::Error(rejection) | StreamVerdict::ErrorUnlessClaimed(rejection) => {
-                return Err(ReadUnidirectionalStreamError::Rejected {
-                    stream_type: value,
-                    source: PartsError::new(rejection),
-                });
-            }
-        };
-        Ok(KeepsIo::new(|vacant| {
-            UnidirectionalStream::read(
-                stream.map_io(|_| vacant),
-                field.value.width(),
-                field.metadata,
-            )
-        }))
     }
 }
 
@@ -231,7 +238,7 @@ impl<E: ErrorCodeOf<ErrorCode>, P: ErrorCodeOf<ErrorCode>, R: ErrorCodeOf<ErrorC
 pub type ReceivedBidirectionalStream<L, C, I, M = ()> =
     ReceivedStream<KnownStream<L, C, I, M>, UnknownStream<I>>;
 
-impl<L, C, A, M> DecodeOn<A> for ReceivedBidirectionalStream<L, C, A, M>
+impl<'x, L, C, A, M> DecodeOn<&'x mut A> for ReceivedBidirectionalStream<L, C, A, M>
 where
     C: BidirectionalClass,
     L: StreamSet<C, L>,
@@ -243,45 +250,52 @@ where
     type Error = BidirectionalError<L, C, <A::Family as Read>::Error>;
     type Decoded = KeepsIo<Self>;
 
-    async fn decode_on(io: &mut A) -> Result<Self::Decoded, Self::Error> {
-        let mut skipped = false;
-        let field = loop {
-            let Some(field) = read_type(&mut *io)
-                .await
-                .context(read_bidirectional_stream_error::HeadSnafu)?
-            else {
-                return Err(ReadBidirectionalStreamError::EndedBeforeType);
-            };
-            if !is_reserved(field.value.get()) {
-                break field;
-            }
-            let length = read_length(&mut *io)
-                .await
-                .context(read_bidirectional_stream_error::HeadSnafu)?;
-            FramePayload::new(&mut *io, length.value.get().get())
-                .finish::<OnAccess, _>()
-                .await
-                .context(read_bidirectional_stream_error::ReservedPayloadSnafu)?;
-            skipped = true;
-        };
-        let value = field.value.get();
-        let stream: ReceivedBidirectionalStream<L, C, &mut A, M> = match L::judge(value, skipped) {
-            StreamVerdict::Claimed(claimed) => ReceivedStream::Known(KnownStream {
-                stream: L::read(claimed, field, io)
+    type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
+    fn decode_on(io: &'x mut A) -> Self::DecodingOn {
+        async move {
+            let mut skipped = false;
+            let field = loop {
+                let Some(field) = read_type(&mut *io)
                     .await
-                    .map_err(PartsError::new)
-                    .context(read_bidirectional_stream_error::PartSnafu)?,
-                parts: PhantomData,
-            }),
-            StreamVerdict::NotClaimed => ReceivedStream::Unknown(UnknownStream::new(value, io)),
-            StreamVerdict::Error(rejection) | StreamVerdict::ErrorUnlessClaimed(rejection) => {
-                return Err(ReadBidirectionalStreamError::Rejected {
-                    value,
-                    source: PartsError::new(rejection),
-                });
-            }
-        };
-        Ok(KeepsIo::new(|vacant| stream.map_io(|_| vacant)))
+                    .context(read_bidirectional_stream_error::HeadSnafu)?
+                else {
+                    return Err(ReadBidirectionalStreamError::EndedBeforeType);
+                };
+                if !is_reserved(field.value.get()) {
+                    break field;
+                }
+                let length = read_length(&mut *io)
+                    .await
+                    .context(read_bidirectional_stream_error::HeadSnafu)?;
+                FramePayload::new(&mut *io, length.value.get().get())
+                    .finish::<OnAccess, _>()
+                    .await
+                    .context(read_bidirectional_stream_error::ReservedPayloadSnafu)?;
+                skipped = true;
+            };
+            let value = field.value.get();
+            let stream: ReceivedBidirectionalStream<L, C, &mut A, M> =
+                match L::judge(value, skipped) {
+                    StreamVerdict::Claimed(claimed) => ReceivedStream::Known(KnownStream {
+                        stream: L::read(claimed, field, io)
+                            .await
+                            .map_err(PartsError::new)
+                            .context(read_bidirectional_stream_error::PartSnafu)?,
+                        parts: PhantomData,
+                    }),
+                    StreamVerdict::NotClaimed => {
+                        ReceivedStream::Unknown(UnknownStream::new(value, io))
+                    }
+                    StreamVerdict::Error(rejection)
+                    | StreamVerdict::ErrorUnlessClaimed(rejection) => {
+                        return Err(ReadBidirectionalStreamError::Rejected {
+                            value,
+                            source: PartsError::new(rejection),
+                        });
+                    }
+                };
+            Ok(KeepsIo::new(|vacant| stream.map_io(|_| vacant)))
+        }
     }
 }
 

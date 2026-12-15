@@ -126,7 +126,7 @@ impl<S, B: BorrowMut<PayloadLimit>> FramePayload<S, B> {
     /// payload and is not given back.
     pub async fn finish<How: AccessMode, E>(mut self) -> Result<S, PayloadError<E>>
     where
-        for<'a> Finish<'a>: AccessOperation<S, How, Output = Result<(), PayloadError<E>>>,
+        for<'a> Finish<'a>: AccessOperation<&'a mut S, How, Output = Result<(), PayloadError<E>>>,
     {
         Finish(self.limit.borrow_mut()).run_on(&mut self.io).await?;
         Ok(self.io)
@@ -146,9 +146,9 @@ impl<S, B: BorrowMut<PayloadLimit>> FramePayload<S, B> {
     /// The value's error.
     pub fn decode<'a, V, How: AccessMode>(
         &'a mut self,
-    ) -> impl Future<Output = <DecodePayloadValue<'a, V> as AccessOperation<S, How>>::Output>
+    ) -> impl Future<Output = <DecodePayloadValue<'a, V> as AccessOperation<&'a mut S, How>>::Output>
     where
-        DecodePayloadValue<'a, V>: AccessOperation<S, How>,
+        DecodePayloadValue<'a, V>: AccessOperation<&'a mut S, How>,
     {
         DecodePayloadValue {
             limit: self.limit.borrow_mut(),
@@ -166,9 +166,9 @@ impl<S, B: BorrowMut<PayloadLimit>> FramePayload<S, B> {
     /// left after it.
     pub fn decode_to_end<'a, V, How: AccessMode>(
         &'a mut self,
-    ) -> impl Future<Output = <DecodeToEnd<'a, V> as AccessOperation<S, How>>::Output>
+    ) -> impl Future<Output = <DecodeToEnd<'a, V> as AccessOperation<&'a mut S, How>>::Output>
     where
-        DecodeToEnd<'a, V>: AccessOperation<S, How>,
+        DecodeToEnd<'a, V>: AccessOperation<&'a mut S, How>,
     {
         DecodeToEnd::<V>::new(self.limit.borrow_mut()).run_on(&mut self.io)
     }
@@ -225,8 +225,12 @@ where
 {
     type Output = Result<(), PayloadError<<S::Family as Read>::Error>>;
 
-    async fn run_on(self, io: &mut S) -> Self::Output {
-        self.0.skip_to_end(io).await
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, mut io: S) -> Self::RunningOn {
+        async move {
+            let io = &mut io;
+            self.0.skip_to_end(io).await
+        }
     }
 }
 
@@ -240,13 +244,17 @@ pub struct DecodePayloadValue<'a, V> {
 impl<S, V, E> AccessOperation<S> for DecodePayloadValue<'_, V>
 where
     S: ReceiverAccess,
-    Whole<V>: for<'a> DecodeFrom<FramePayload<&'a mut S, &'a mut PayloadLimit>, Error = E>,
+    Whole<V>: for<'a> DecodeFrom<FramePayload<S, &'a mut PayloadLimit>, Error = E>,
 {
     type Output = Result<V, E>;
 
-    async fn run_on(self, io: &mut S) -> Self::Output {
-        let Whole(value) = Whole::<V>::decode_from(FramePayload::borrowing(io, self.limit)).await?;
-        Ok(value)
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, io: S) -> Self::RunningOn {
+        async move {
+            let Whole(value) =
+                Whole::<V>::decode_from(FramePayload::borrowing(io, self.limit)).await?;
+            Ok(value)
+        }
     }
 }
 
@@ -268,17 +276,21 @@ impl<'a, V> DecodeToEnd<'a, V> {
 impl<S, V, E> AccessOperation<S> for DecodeToEnd<'_, V>
 where
     S: ReceiverAccess,
-    Whole<V>: for<'a> DecodeFrom<FramePayload<&'a mut S, &'a mut PayloadLimit>, Error = E>,
+    Whole<V>: for<'a> DecodeFrom<FramePayload<S, &'a mut PayloadLimit>, Error = E>,
 {
     type Output = Result<V, DecodeToEndError<E>>;
 
-    async fn run_on(self, io: &mut S) -> Self::Output {
-        let Whole(value) = Whole::<V>::decode_from(FramePayload::borrowing(io, &mut *self.limit))
-            .await
-            .map_err(|source| DecodeToEndError::Value { source })?;
-        match NonZeroU64::new(self.limit.remaining()) {
-            None => Ok(value),
-            Some(left) => Err(DecodeToEndError::Unread { left }),
+    type RunningOn = impl Future<Output = Self::Output>;
+    fn run_on(self, io: S) -> Self::RunningOn {
+        async move {
+            let Whole(value) =
+                Whole::<V>::decode_from(FramePayload::borrowing(io, &mut *self.limit))
+                    .await
+                    .map_err(|source| DecodeToEndError::Value { source })?;
+            match NonZeroU64::new(self.limit.remaining()) {
+                None => Ok(value),
+                Some(left) => Err(DecodeToEndError::Unread { left }),
+            }
         }
     }
 }

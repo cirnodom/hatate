@@ -13,7 +13,7 @@ use hatate_qpack::{
     static_table, string_literal::WriteError as Literal,
 };
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{EncodeOn, EncodedLen, KnownLen};
+use nitori_codec::{EncodeOn, KnownLen};
 use nitori_io::{
     Combine, Write,
     calls::{WriteAllError, WriteAllExt as _},
@@ -243,25 +243,19 @@ struct Liar {
     actual: &'static [u8],
 }
 
-impl EncodedLen for Liar {
-    type Length = u64;
-    type LengthError = !;
-    async fn encoded_len(&mut self) -> Result<u64, !> {
-        Ok(self.known_len())
-    }
-}
-
 impl KnownLen for Liar {
+    type Length = u64;
     fn known_len(&self) -> u64 {
         self.claimed
     }
 }
 
-impl<K: ReceiverAccess<Family: Write<(), Report: Combine>>> EncodeOn<K> for Liar {
+impl<'x, K: ReceiverAccess<Family: Write<(), Report: Combine>>> EncodeOn<&'x mut K> for Liar {
     type Output = <K::Family as Write<()>>::Report;
     type Error = WriteAllError<<K::Family as Write<()>>::Error>;
-    async fn encode_on(self, sink: &mut K) -> Result<Self::Output, Self::Error> {
-        sink.write_all(self.actual, ()).await
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, sink: &'x mut K) -> Self::EncodingOn {
+        async move { sink.write_all(self.actual, ()).await }
     }
 }
 

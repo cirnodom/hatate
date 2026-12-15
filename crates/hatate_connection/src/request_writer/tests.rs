@@ -126,8 +126,8 @@ pub(crate) fn trailers(lines: &[(&'static str, &'static str)]) -> Headers {
 }
 
 /// A payload of the bytes `bytes`.
-pub(crate) fn data(bytes: &'static [u8]) -> Bytes {
-    Bytes::from_static(bytes)
+pub(crate) fn data(bytes: &'static [u8]) -> nitori_call::DirectAccess<Bytes> {
+    nitori_call::DirectAccess(Bytes::from_static(bytes))
 }
 
 /// The frames of `bytes`, read by a reader of `role`, to the end of the
@@ -148,3 +148,97 @@ mod checks;
 mod data_frame_writer;
 mod frames;
 mod lifecycle;
+
+/// A payload `value` that tells the outcome of the exact remaining length it
+/// was made with, `Ok(length)` or `Err(error)`, through the access it
+/// provides. The access reads nothing, and the payload is written as `value`
+/// is.
+pub(crate) struct Told<V, L, E> {
+    value: V,
+    /// What the access is taken from: nothing is read from it.
+    gate: nitori_call::DirectAccess<()>,
+    outcome: Outcome<L, E>,
+}
+
+impl<V, L, E> Told<V, L, E> {
+    pub(crate) const fn new(value: V, outcome: Result<L, E>) -> Self {
+        Self {
+            value,
+            gate: nitori_call::DirectAccess(()),
+            outcome: Outcome(outcome),
+        }
+    }
+}
+
+/// The family of the access of [`Told`], which is its own state.
+pub(crate) struct Outcome<L, E>(Result<L, E>);
+nitori_call::family_receiver!(impl [L, E] for Outcome<L, E>);
+
+impl<L: Clone, E: Clone> nitori_io::AtEnd for Outcome<L, E> {
+    type RemainderError = E;
+    fn poll_at_end<'v>(
+        host: core::pin::Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<bool, E>>
+    where
+        Self: 'v,
+    {
+        core::task::Poll::Ready(host.get_pin_mut().0.clone().map(|_| false))
+    }
+}
+
+impl<L: Clone, E: Clone> nitori_io::ExactLen for Outcome<L, E> {
+    type Length = L;
+    fn poll_remaining_len<'v>(
+        host: core::pin::Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<L, E>>
+    where
+        Self: 'v,
+    {
+        core::task::Poll::Ready(host.get_pin_mut().0.clone())
+    }
+}
+
+/// The view of the outcome, in place of the gate's.
+pub(crate) struct AsOutcome<L, E>(core::marker::PhantomData<fn() -> (L, E)>);
+
+impl<L: Unpin, E: Unpin> nitori_call::ViewProjection<nitori_call::Lent<nitori_call::Direct<()>>>
+    for AsOutcome<L, E>
+{
+    type State = Outcome<L, E>;
+    type Family = Outcome<L, E>;
+    fn project<'v>(
+        _: nitori_call::ViewLoan<'v, nitori_call::Direct<()>>,
+        outcome: &'v mut Outcome<L, E>,
+    ) -> nitori_call::BorrowedReceiver<'v, Outcome<L, E>>
+    where
+        nitori_call::Lent<nitori_call::Direct<()>>: 'v,
+        Outcome<L, E>: 'v,
+    {
+        nitori_call::BorrowedReceiver(core::pin::Pin::new(outcome))
+    }
+}
+
+impl<V, L: Clone + Unpin, E: Clone + Unpin> nitori_call::ProvideAccess for Told<V, L, E> {
+    type AccessFamily = Outcome<L, E>;
+    type Lentness = nitori_call::AtHand;
+    fn access_plan<'a>(
+        &'a mut self,
+    ) -> impl nitori_call::AccessPlan<'a, Family = Self::AccessFamily, Lentness = Self::Lentness>
+    {
+        nitori_call::project_access::<_, AsOutcome<L, E>>(&mut self.gate, &mut self.outcome)
+    }
+}
+
+impl<'x, K, V: nitori_codec::EncodeOn<&'x mut K>, L, E> nitori_codec::EncodeOn<&'x mut K>
+    for Told<V, L, E>
+{
+    type Output = V::Output;
+    type Error = V::Error;
+    type Encoded = V::Encoded;
+    type EncodingOn = V::EncodingOn;
+    fn encode_on(self, sink: &'x mut K) -> Self::EncodingOn {
+        self.value.encode_on(sink)
+    }
+}
