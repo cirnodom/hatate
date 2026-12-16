@@ -158,6 +158,89 @@ pub use crate::__web_transport_part_entry as Part;
 /// The declarations of the driver part of WebTransport, for what
 /// `hatate_connection::composition!` writes. Not for use otherwise; nothing
 /// here is stable.
+///
+/// WebTransport requires extended CONNECT.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection_datagram as dg;
+/// use hatate_connection_web_transport as wt;
+/// struct Host;
+/// hatate_connection::composition!(
+///     impl for Host: LayerChoices<MemoryLayer>, [Http, dg::Part, wt::Part]
+/// );
+/// ```
+///
+/// Extended CONNECT must precede WebTransport.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection_datagram as dg;
+/// use hatate_connection_extended_connect as ext;
+/// use hatate_connection_web_transport as wt;
+/// struct Host;
+/// hatate_connection::composition!(
+///     impl for Host: LayerChoices<MemoryLayer>, [Http, dg::Part, wt::Part, ext::Part]
+/// );
+/// ```
+///
+/// WebTransport requires HTTP Datagrams.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection_extended_connect as ext;
+/// use hatate_connection_web_transport as wt;
+/// struct Host;
+/// hatate_connection::composition!(
+///     impl for Host: LayerChoices<MemoryLayer>, [Http, ext::Part, wt::Part]
+/// );
+/// ```
+///
+/// Without WebTransport the driver cannot track sessions.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection_datagram as dg;
+/// use hatate_connection_extended_connect as ext;
+/// struct Host;
+/// hatate_connection::composition!(
+///     impl for Host: LayerChoices<MemoryLayer>, [Http, ext::Part, dg::Part]
+/// );
+/// use hatate_connection::protocol::TrackRequestStreams;
+/// use hatate_connection_web_transport as wt;
+/// let _ = <wt::Part as TrackRequestStreams<Host>>::TRACKS;
+/// ```
+///
+/// A loan cannot borrow the sessions exclusively twice.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{Http, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection_datagram as dg;
+/// use hatate_connection_extended_connect as ext;
+/// use hatate_connection_web_transport as wt;
+/// struct Host;
+/// hatate_connection::composition!(
+///     impl for Host: LayerChoices<MemoryLayer>, [Http, ext::Part, dg::Part, wt::Part]
+/// );
+/// use hatate_connection::ConnectionDriver;
+/// use wt::driver_declarations::WebTransportSessions;
+/// use nitori_driver::{need::Mut, nitori_hetero::List};
+/// fn borrow(driver: &mut ConnectionDriver<Host>) {
+///     driver.lend::<List![Mut<WebTransportSessions>, Mut<WebTransportSessions>], _>(|_| ());
+/// }
+/// ```
+///
+/// Plain HTTP/3 has no extended CONNECT setting to query.
+///
+/// ```compile_fail,E0277
+/// use std::{cell::RefCell, rc::Rc};
+/// use hatate_connection::{ConnectionDriver, ConnectionHandle, LayerChoices, test_support::MemoryLayer};
+/// use hatate_connection_extended_connect::ConnectProtocolExt;
+/// type Plain = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+/// fn query(handle: &ConnectionHandle<Plain>) {
+///     let _ = ConnectProtocolExt::peer_enable_connect_protocol(handle);
+/// }
+/// ```
 #[doc(hidden)]
 pub mod driver_declarations {
     #[nitori_driver::reexport_declarations(part)]

@@ -9,7 +9,7 @@
 use core::marker::PhantomData;
 
 use hatate_connection::{
-    ConnectionComposition, ConnectionDriver, LayerOf,
+    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
     error::ConnectionError,
     protocol::{StreamSide, TrackRequestStreams},
@@ -147,14 +147,21 @@ pub async fn receive_datagrams<
     }
 }
 
+hatate_connection::__composition! {
+    @capability
+    #[diagnostic::on_unimplemented(
+        message = "connection `{Self}` cannot lend the HTTP datagrams of its request streams"
+    )]
+    trait LendsStreamDatagrams: ConnectionComposition<
+        Choices: ConnectionChoices<Layer: DatagramLayer>,
+        Driver: Lend<RootOf<Self::Driver>, Mut<StreamDatagrams<LayerOf<Self::Choices>>>>,
+    >
+}
+
 /// The datagrams of a request stream follow the stream: the part keeps them
 /// from when the application takes the stream over, and judges the request
 /// at its final response.
-impl<T: ConnectionComposition> TrackRequestStreams<T> for crate::Part
-where
-    LayerOf<T::Choices>: DatagramLayer,
-    T::Driver: Lend<RootOf<T::Driver>, Mut<StreamDatagrams<LayerOf<T::Choices>>>>,
-{
+impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part {
     const TRACKS: bool = true;
 
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
@@ -190,13 +197,9 @@ where
 /// Runs `op` on the datagrams of the request streams of `driver`, or gives
 /// `None` when the driver cannot be entered: an earlier entry panicked, and
 /// the connection is not used after that.
-fn with_datagrams<T: ConnectionComposition, R>(
+fn with_datagrams<T: LendsStreamDatagrams, R>(
     driver: &mut ConnectionDriver<T>,
     op: impl FnOnce(&mut StreamDatagrams<LayerOf<T::Choices>>) -> R,
-) -> Option<R>
-where
-    LayerOf<T::Choices>: DatagramLayer,
-    T::Driver: Lend<RootOf<T::Driver>, Mut<StreamDatagrams<LayerOf<T::Choices>>>>,
-{
+) -> Option<R> {
     driver.lend::<Mut<StreamDatagrams<LayerOf<T::Choices>>>, _>(|datagrams| op(datagrams))
 }

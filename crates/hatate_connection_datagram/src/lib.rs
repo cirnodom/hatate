@@ -185,6 +185,16 @@ pub use crate::__datagram_part_entry as Part;
 /// The declarations of the driver part of HTTP Datagrams, for what
 /// `hatate_connection::composition!` writes. Not for use otherwise; nothing
 /// here is stable.
+///
+/// A datagram-capable QUIC layer alone does not give the driver the
+/// HTTP datagrams of the request streams.
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{LayerChoices, protocol::TrackRequestStreams, test_support::MemoryLayer};
+/// use hatate_connection_datagram::Part;
+/// type Plain = LayerChoices<MemoryLayer>;
+/// let _ = <Part as TrackRequestStreams<Plain>>::TRACKS;
+/// ```
 #[doc(hidden)]
 pub mod driver_declarations {
     #[nitori_driver::reexport_declarations(part)]

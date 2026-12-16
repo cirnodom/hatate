@@ -11,14 +11,69 @@ use common::{
     CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, default_pair, get,
     pair, read_response, request_streams, reset_code, response, settle, wire_connect,
 };
-use hatate_connection::{quic::DatagramFrameLimits, test_support::memory_layers};
+use hatate_connection::{
+    ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    protocol::Fold,
+    quic::DatagramFrameLimits,
+    test_support::{MemoryLayer, memory_layers},
+};
 use hatate_connection_datagram::{Config as DatagramConfig, SendHttpDatagramError};
-use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_extended_connect::{ConnectProtocolExt, RequestStreamFrame};
 use hatate_connection_web_transport::{
     ClientRequirement, DeclareSessionError, ServerRequirement, Session, SessionState, Settings,
     WebTransportConnection,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
+
+struct DatagramsFirst;
+hatate_connection::composition!(
+    impl for DatagramsFirst: LayerChoices<MemoryLayer>,
+    [
+        Http,
+        hatate_connection_datagram::Part,
+        hatate_connection_extended_connect::Part,
+        hatate_connection_web_transport::Part,
+    ]
+);
+
+struct DatagramsLast;
+hatate_connection::composition!(
+    impl for DatagramsLast: LayerChoices<MemoryLayer>,
+    [
+        Http,
+        hatate_connection_extended_connect::Part,
+        hatate_connection_web_transport::Part,
+        hatate_connection_datagram::Part,
+    ]
+);
+
+#[test]
+fn extended_connect_selection_is_independent_of_datagram_position_and_web_transport() {
+    fn check<C: ConnectionComposition<Driver = C>>()
+    where
+        C::Protocol: Fold<C::Choices, (), Output = hatate_connection_extended_connect::Part>,
+        ConnectionDriver<C>: Send,
+        ConnectionHandle<Shared<C>>: ConnectProtocolExt,
+    {
+    }
+
+    check::<DatagramsFirst>();
+    check::<Wt>();
+    check::<DatagramsLast>();
+    check::<NoWt>();
+}
+
+#[test]
+fn sessions_and_datagrams_can_be_borrowed_together_with_datagrams_last() {
+    use hatate_connection_datagram::driver_declarations::StreamDatagrams;
+    use hatate_connection_web_transport::driver_declarations::WebTransportSessions;
+    use nitori_driver::{need::Mut, nitori_hetero::List};
+
+    type Both = List![Mut<WebTransportSessions>, Mut<StreamDatagrams<MemoryLayer>>];
+    let (_client, server) = memory_layers();
+    let mut driver = ConnectionDriver::<DatagramsLast>::new(server, Role::Server);
+    assert_eq!(driver.lend::<Both, _>(|_| ()), Some(()));
+}
 
 #[test]
 fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
@@ -390,7 +445,9 @@ impl<T: WebTransportConnection> AmbiguousIfWebTransport<u8> for T {}
 #[test]
 fn a_connection_without_the_part_declares_no_session() {
     fn declares<S: WebTransportConnection>() {}
+    declares::<Shared<DatagramsFirst>>();
     declares::<Shared<Wt>>();
+    declares::<Shared<DatagramsLast>>();
     // `Session::declare` needs the bound, which this connection lacks.
     <Shared<NoWt> as AmbiguousIfWebTransport<_>>::some_item();
 }

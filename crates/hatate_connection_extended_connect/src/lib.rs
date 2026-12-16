@@ -70,8 +70,8 @@ pub use control::*;
 
 use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
-    ConnectionHandle, Http, SharedConnection,
-    protocol::{PartStart, Selection},
+    ConnectionComposition, ConnectionHandle, Http, SharedConnection,
+    protocol::{Fold, PartStart, Selection},
 };
 use hatate_wire::{
     Role,
@@ -133,6 +133,16 @@ impl Selection for Part {
     }
 }
 
+hatate_connection::__composition! {
+    @capability
+    #[diagnostic::on_unimplemented(
+        message = "connection `{Self}` does not select the extended CONNECT request form"
+    )]
+    trait SelectsExtendedConnect: ConnectionComposition<
+        Protocol: Fold<Self::Choices, (), Output = Part>,
+    >
+}
+
 /// Query the peer's permission without waiting for its control stream.
 pub trait ConnectProtocolExt {
     /// The peer's setting, once the entire SETTINGS frame has arrived.
@@ -142,8 +152,7 @@ pub trait ConnectProtocolExt {
 }
 impl<S: SharedConnection> ConnectProtocolExt for ConnectionHandle<S>
 where
-    <S::Composition as hatate_connection::ConnectionComposition>::Protocol:
-        hatate_connection::protocol::Fold<S::Choices, (), Output = Part>,
+    S::Composition: SelectsExtendedConnect,
 {
     fn peer_enable_connect_protocol(&self) -> Option<EnableConnectProtocol> {
         self.with_peer_settings(

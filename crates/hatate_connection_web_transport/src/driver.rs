@@ -9,7 +9,7 @@
 use core::marker::PhantomData;
 
 use hatate_connection::{
-    ConnectionComposition, ConnectionDriver, LayerOf,
+    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Connection, ConnectionStart},
     protocol::{StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
@@ -75,14 +75,21 @@ type TrackNeeds<T> = List![
     Mut<StreamDatagrams<LayerOf<<T as ConnectionComposition>::Choices>>>
 ];
 
+hatate_connection::__composition! {
+    @capability
+    #[diagnostic::on_unimplemented(
+        message = "connection `{Self}` cannot lend WebTransport sessions and HTTP datagrams together"
+    )]
+    trait LendsSessionAndDatagrams: ConnectionComposition<
+        Choices: ConnectionChoices<Layer: DatagramLayer>,
+        Driver: Lend<RootOf<Self::Driver>, TrackNeeds<Self>>,
+    >
+}
+
 /// The session follows its CONNECT stream: its final response establishes
 /// or rejects it, and it is forgotten once the application holds neither
 /// end of the stream.
-impl<T: ConnectionComposition> TrackRequestStreams<T> for crate::Part
-where
-    LayerOf<T::Choices>: DatagramLayer,
-    T::Driver: Lend<RootOf<T::Driver>, TrackNeeds<T>>,
-{
+impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part {
     const TRACKS: bool = true;
 
     fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {

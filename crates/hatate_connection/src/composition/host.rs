@@ -43,6 +43,10 @@
 /// parameters of the parts in the same order. A host that selects no
 /// extension uses its choices as the composition directly.
 ///
+/// Use a dedicated local type for `Mine`. The macro also implements
+/// `nitori_driver::call::Composition` and the accompanying driver traits
+/// for it. A separate driver composition on the same type would conflict.
+///
 /// The driver of the connection is composed of the driver parts of HTTP/3
 /// and those the listed parts bring, in the order of the parts. A protocol
 /// part brings one or none, and builds it from its share of its parameters
@@ -96,6 +100,17 @@ macro_rules! composition {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __composition {
+    // An extension states its requirements once. Its operations can use
+    // the bounds through the private trait, and every composition meeting
+    // them gets the implementation without registering with the host.
+    (@capability $(#[$attr:meta])* trait $name:ident: $requirements:path) => {
+        $(#[$attr])*
+        trait $name: $requirements {}
+
+        #[diagnostic::do_not_recommend]
+        impl<T: $crate::ConnectionComposition> $name for T where Self: $requirements {}
+    };
+
     // Ask the next part for its entry.
     (@next $h:tt $acc:tt [:: $($seg:ident)::+ $(, $($rest:tt)*)?]) => {
         :: $($seg)::+! {
@@ -166,14 +181,13 @@ macro_rules! __composition {
                 use $crate::driver_declarations::nitori_driver as __hatate_nitori_driver;
                 $($decls)*
 
-                /// The composition of the driver of the connection.
-                #[doc(hidden)]
-                pub struct HostComposition<T>(::core::marker::PhantomData<fn() -> T>);
-
+                // Keep T generic so a part can refer to T::Choices. The
+                // equality fixes T to the local host, its own driver composition.
                 $crate::driver_declarations::nitori_driver::__composition_with_driver! {
                     [__hatate_nitori_driver]
-                    impl<T> for HostComposition<T>: Connection<T>, StoppedClock, WakePriority
+                    impl<T> for __HatateHost: Connection<T>, StoppedClock, WakePriority
                     where
+                        __HatateHost: ConnectionComposition<Driver = T>,
                         T: ConnectionComposition<
                             Choices = __HatateChoices,
                             Protocol = __HatateProtocol,
@@ -196,14 +210,11 @@ macro_rules! __composition {
                 impl $crate::ConnectionComposition for __HatateHost {
                     type Choices = __HatateChoices;
                     type Protocol = __HatateProtocol;
-                    type Driver = HostComposition<__HatateHost>;
+                    type Driver = Self;
                 }
 
-                impl<T> DriverComposition<T> for HostComposition<T>
-                where
-                    T: ConnectionComposition<Choices = __HatateChoices, Protocol = __HatateProtocol>,
-                {
-                    fn driver_args(args: PartDriverArgs<T>) -> ArgsOf<PartsOf<Self>> {
+                impl DriverComposition<__HatateHost> for __HatateHost {
+                    fn driver_args(args: PartDriverArgs<Self>) -> ArgsOf<PartsOf<Self>> {
                         // HTTP/3 brings no arguments for its driver parts.
                         let HeadTail { head: (), tail: rest } = NonEmpty::pop_head(args);
                         $crate::__composition! { @args rest [(), ()] [$($plan)*] }
