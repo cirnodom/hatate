@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::{
     future::{Future, poll_fn},
     pin::pin,
-    task::Poll,
+    task::{Context, Poll},
 };
 
 use bytes::Bytes;
@@ -275,61 +275,7 @@ pub async fn send_encoder_instructions<
 >(
     host: &mut impl LentAccess<Family = W>,
 ) {
-    host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
-    let Err(error) = run_send_encoder_instructions(host).await;
-    host.with(|mut view| {
-        let list_pat![_, _, _, closing] = view.needs();
-        closing.fail(error);
-    });
-}
-
-async fn run_send_encoder_instructions<
-    T: ConnectionComposition,
-    W: CallFamily<
-            C = SendEncoderInstructions<T>,
-            K = Connection<T>,
-            Q: Composition<Priority = WakePriority>,
-        >,
->(
-    host: &mut impl LentAccess<Family = W>,
-) -> Result<!, ConnectionError> {
-    poll_fn(|cx| {
-        host.with(|mut view| {
-            let list_pat![_, local, _, _] = view.needs();
-            local.poll_control_stream_open(cx)
-        })
-    })
-    .await;
-    let kind = SingleStreamKind::QpackEncoder;
-    let layer = host.with(|mut view| {
-        let list_pat![quic, _, _, _] = view.needs();
-        quic.layer.clone()
-    });
-    let mut stream = open(&layer, kind).await?;
-    write_to(
-        &mut stream,
-        kind,
-        stream_type_bytes(QpackStreamType::Encoder.value()),
-    )
-    .await?;
-    host.with(|mut view| {
-        let list_pat![_, local, _, _] = view.needs();
-        local.open_encoder_stream();
-    });
-    loop {
-        let octets = poll_fn(|cx| {
-            host.with(|mut view| {
-                let list_pat![_, _, tables, _] = view.needs();
-                tables.poll_encoder_instruction_octets(cx)
-            })
-        })
-        .await;
-        write_to(&mut stream, kind, octets).await?;
-        host.with(|mut view| {
-            let list_pat![_, _, tables, _] = view.needs();
-            tables.finish_encoder_instruction_write();
-        });
-    }
+    send_instructions::<T, W>(host).await;
 }
 
 #[export_needs(export)]
@@ -378,59 +324,118 @@ pub async fn send_decoder_instructions<
 >(
     host: &mut impl LentAccess<Family = W>,
 ) {
+    send_instructions::<T, W>(host).await;
+}
+
+/// Each call owns its stream and selects its own queue and opening order.
+trait InstructionStream<T: ConnectionComposition> {
+    const KIND: SingleStreamKind;
+    const STREAM_TYPE: QpackStreamType;
+
+    fn poll_predecessor(local: &mut LocalSide, cx: &Context<'_>) -> Poll<()>;
+    fn opened(signal_decoder: impl FnOnce());
+    fn poll_octets(tables: &mut QpackTablesOf<T::Choices>, cx: &Context<'_>) -> Poll<Vec<u8>>;
+    fn finish_write(tables: &mut QpackTablesOf<T::Choices>);
+}
+
+impl<T: ConnectionComposition> InstructionStream<T> for SendEncoderInstructions<T> {
+    const KIND: SingleStreamKind = SingleStreamKind::QpackEncoder;
+    const STREAM_TYPE: QpackStreamType = QpackStreamType::Encoder;
+
+    fn poll_predecessor(local: &mut LocalSide, cx: &Context<'_>) -> Poll<()> {
+        local.poll_control_stream_open(cx)
+    }
+
+    fn opened(signal_decoder: impl FnOnce()) {
+        signal_decoder();
+    }
+
+    fn poll_octets(tables: &mut QpackTablesOf<T::Choices>, cx: &Context<'_>) -> Poll<Vec<u8>> {
+        tables.poll_encoder_instruction_octets(cx)
+    }
+
+    fn finish_write(tables: &mut QpackTablesOf<T::Choices>) {
+        tables.finish_encoder_instruction_write();
+    }
+}
+
+impl<T: ConnectionComposition> InstructionStream<T> for SendDecoderInstructions<T> {
+    const KIND: SingleStreamKind = SingleStreamKind::QpackDecoder;
+    const STREAM_TYPE: QpackStreamType = QpackStreamType::Decoder;
+
+    fn poll_predecessor(local: &mut LocalSide, cx: &Context<'_>) -> Poll<()> {
+        local.poll_encoder_stream_open(cx)
+    }
+
+    fn opened(_: impl FnOnce()) {}
+
+    fn poll_octets(tables: &mut QpackTablesOf<T::Choices>, cx: &Context<'_>) -> Poll<Vec<u8>> {
+        tables.poll_instruction_octets(cx)
+    }
+
+    fn finish_write(tables: &mut QpackTablesOf<T::Choices>) {
+        tables.finish_instruction_write();
+    }
+}
+
+async fn send_instructions<T, W>(host: &mut impl LentAccess<Family = W>)
+where
+    T: ConnectionComposition,
+    W: CallFamily<K = Connection<T>, Q: Composition<Priority = WakePriority>>,
+    W::C: InstructionStream<T>
+        + CallKind<
+            W::Q,
+            Connection<T>,
+            Needs = <SendEncoderInstructions<T> as CallKind<W::Q, Connection<T>>>::Needs,
+        >,
+{
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
-    let Err(error) = run_send_decoder_instructions(host).await;
+    let Err(error): Result<!, ConnectionError> = async {
+        poll_fn(|cx| {
+            host.with(|mut view| {
+                let list_pat![_, local, _, _] = view.needs();
+                W::C::poll_predecessor(local, cx)
+            })
+        })
+        .await;
+        let layer = host.with(|mut view| {
+            let list_pat![quic, _, _, _] = view.needs();
+            quic.layer.clone()
+        });
+        let kind = W::C::KIND;
+        let mut stream = open(&layer, kind).await?;
+        write_to(
+            &mut stream,
+            kind,
+            stream_type_bytes(W::C::STREAM_TYPE.value()),
+        )
+        .await?;
+        W::C::opened(|| {
+            host.with(|mut view| {
+                let list_pat![_, local, _, _] = view.needs();
+                local.open_encoder_stream();
+            });
+        });
+        loop {
+            let octets = poll_fn(|cx| {
+                host.with(|mut view| {
+                    let list_pat![_, _, tables, _] = view.needs();
+                    W::C::poll_octets(tables, cx)
+                })
+            })
+            .await;
+            write_to(&mut stream, kind, octets).await?;
+            host.with(|mut view| {
+                let list_pat![_, _, tables, _] = view.needs();
+                W::C::finish_write(tables);
+            });
+        }
+    }
+    .await;
     host.with(|mut view| {
         let list_pat![_, _, _, closing] = view.needs();
         closing.fail(error);
     });
-}
-
-/// Opens the decoder stream and writes the instructions, until a write
-/// fails.
-async fn run_send_decoder_instructions<
-    T: ConnectionComposition,
-    W: CallFamily<
-            C = SendDecoderInstructions<T>,
-            K = Connection<T>,
-            Q: Composition<Priority = WakePriority>,
-        >,
->(
-    host: &mut impl LentAccess<Family = W>,
-) -> Result<!, ConnectionError> {
-    poll_fn(|cx| {
-        host.with(|mut view| {
-            let list_pat![_, local, _, _] = view.needs();
-            local.poll_encoder_stream_open(cx)
-        })
-    })
-    .await;
-    let kind = SingleStreamKind::QpackDecoder;
-    let layer = host.with(|mut view| {
-        let list_pat![quic, _, _, _] = view.needs();
-        quic.layer.clone()
-    });
-    let mut stream = open(&layer, kind).await?;
-    write_to(
-        &mut stream,
-        kind,
-        stream_type_bytes(QpackStreamType::Decoder.value()),
-    )
-    .await?;
-    loop {
-        let octets = poll_fn(|cx| {
-            host.with(|mut view| {
-                let list_pat![_, _, tables, _] = view.needs();
-                tables.poll_instruction_octets(cx)
-            })
-        })
-        .await;
-        write_to(&mut stream, kind, octets).await?;
-        host.with(|mut view| {
-            let list_pat![_, _, tables, _] = view.needs();
-            tables.finish_instruction_write();
-        });
-    }
 }
 
 #[export_needs(export)]

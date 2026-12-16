@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 
 use bytes::buf::IntoIter;
 use common::{
-    response_headers,
+    counting, response_headers,
     spy::{
         SpyConn, SpyLayer, decode_encoder_instructions, first_headers_prefix_and_lines, make_req,
         read_spy_end, read_spy_head, run_spy, settle_spy, spy_pair,
     },
-    yield_now,
+    woken, yield_now,
 };
 use hatate_connection::{
     ConnectionConfig, DynamicTablePolicy, InsertCandidate, LayerChoices, NameListPolicy,
@@ -28,6 +28,42 @@ use hatate_wire::Role;
 use iku_semantics::field::FieldIndexing;
 use nitori_bytes::AsBuf;
 use sakuya_var_int::VarInt;
+
+#[test]
+fn partial_capacity_instruction_resumes_while_decoder_is_blocked() {
+    let (spy, _, mut client, mut server) = spy_pair();
+    // Allow the encoder stream type and one byte of Set Dynamic Table Capacity.
+    // The decoder cannot even write its stream type yet.
+    spy.limit_qpack_writes(2, 0);
+    let (counter, waker) = counting();
+    let mut settle = || {
+        for _ in 0..30 {
+            client.poll_step_with(&waker);
+            server.poll_step();
+        }
+    };
+    settle();
+    assert_eq!(spy.encoder_bytes(), [0x02, 0x3f]);
+    assert!(spy.decoder_bytes().is_empty());
+    assert!(spy.decoder_write_pending());
+
+    let before = woken(&counter);
+    spy.resume_encoder();
+    assert!(woken(&counter) > before, "encoder wakes the driver");
+    settle();
+    // Capacity 4096, without repeating the prefix after the short write.
+    assert_eq!(spy.encoder_bytes(), [0x02, 0x3f, 0xe1, 0x1f]);
+    assert!(spy.decoder_bytes().is_empty());
+
+    let before = woken(&counter);
+    spy.resume_decoder();
+    assert!(woken(&counter) > before, "decoder wakes the driver");
+    settle();
+    assert_eq!(spy.decoder_bytes(), [0x03]);
+    assert_eq!(spy.encoder_bytes(), [0x02, 0x3f, 0xe1, 0x1f]);
+    assert_eq!(client.end, None);
+    assert_eq!(server.end, None);
+}
 
 #[test]
 fn encoder_stream_flow_control_backpressure_degrades_and_resumes() {

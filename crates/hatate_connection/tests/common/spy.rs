@@ -1,5 +1,5 @@
 //! In-memory `QuicLayer` wrapper that records unidirectional and bidirectional
-//! stream writes, and can simulate encoder stream flow-control blocking or
+//! stream writes, and can simulate QPACK stream flow-control blocking or
 //! `SETTINGS_QPACK_BLOCKED_STREAMS = 0`.
 use std::{
     cell::RefCell,
@@ -45,6 +45,11 @@ use nitori_io::{
 };
 use sakuya_var_int::{VarInt, VarIntField};
 
+struct WriteLimit {
+    bytes: usize,
+    waiting: Option<Waker>,
+}
+
 #[derive(Default)]
 struct SpyState {
     uni_order: Vec<StreamId>,
@@ -53,6 +58,8 @@ struct SpyState {
     bidi_writes: BTreeMap<StreamId, Vec<u8>>,
     block_second_uni_after_writes: Option<usize>,
     blocked_write_waker: Option<Waker>,
+    encoder_limit: Option<WriteLimit>,
+    decoder_limit: Option<WriteLimit>,
     override_blocked_streams_zero: bool,
     delay_encoder_read: bool,
     delayed_read_wakers: Vec<Waker>,
@@ -123,6 +130,35 @@ impl SpyLayer {
         }
     }
 
+    pub fn limit_qpack_writes(&self, encoder: usize, decoder: usize) {
+        let mut state = SpyState::lock(&self.state);
+        state.encoder_limit = Some(WriteLimit {
+            bytes: encoder,
+            waiting: None,
+        });
+        state.decoder_limit = Some(WriteLimit {
+            bytes: decoder,
+            waiting: None,
+        });
+    }
+
+    pub fn resume_encoder(&self) {
+        let limit = SpyState::lock(&self.state).encoder_limit.take().unwrap();
+        limit.waiting.expect("encoder did not block").wake();
+    }
+
+    pub fn decoder_write_pending(&self) -> bool {
+        SpyState::lock(&self.state)
+            .decoder_limit
+            .as_ref()
+            .is_some_and(|limit| limit.waiting.is_some())
+    }
+
+    pub fn resume_decoder(&self) {
+        let limit = SpyState::lock(&self.state).decoder_limit.take().unwrap();
+        limit.waiting.expect("decoder did not block").wake();
+    }
+
     pub fn set_override_blocked_streams_zero(&self) {
         SpyState::lock(&self.state).override_blocked_streams_zero = true;
     }
@@ -166,6 +202,7 @@ impl Write<()> for SpySendStream {
     {
         let this = host.get_pin_mut().get_mut();
         let id = this.inner.stream_id();
+        let mut available = input.remaining();
         if this.is_uni {
             let mut state = SpyState::lock(&this.state);
             let is_second_uni = state.uni_order.get(1) == Some(&id);
@@ -176,6 +213,21 @@ impl Write<()> for SpySendStream {
             {
                 state.blocked_write_waker = Some(cx.waker().clone());
                 return Poll::Pending;
+            }
+            let written = state.uni_writes.get(&id).map_or(0, Vec::len);
+            let limit = if is_second_uni {
+                state.encoder_limit.as_mut()
+            } else if state.uni_order.get(2) == Some(&id) {
+                state.decoder_limit.as_mut()
+            } else {
+                None
+            };
+            if let Some(limit) = limit {
+                available = core::cmp::min(available, limit.bytes.saturating_sub(written));
+                if available == 0 && input.has_remaining() {
+                    limit.waiting = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
             }
             let is_first_uni = state.uni_order.first() == Some(&id);
             let override_zero =
@@ -206,6 +258,7 @@ impl Write<()> for SpySendStream {
             }
         }
 
+        let mut input = input.take(available);
         let mut buf = Vec::with_capacity(input.remaining());
         while input.has_remaining() {
             let chunk = input.chunk();
@@ -556,9 +609,13 @@ impl<P: DynamicTablePolicy + 'static> SpyConn<P> {
     }
 
     pub fn poll_step(&mut self) {
+        self.poll_step_with(Waker::noop());
+    }
+
+    pub fn poll_step_with(&mut self, waker: &Waker) {
         if self.end.is_none()
             && let Poll::Ready(end) =
-                Pin::new(&mut self.driver).poll(&mut Context::from_waker(Waker::noop()))
+                Pin::new(&mut self.driver).poll(&mut Context::from_waker(waker))
         {
             self.end = Some(end);
         }
