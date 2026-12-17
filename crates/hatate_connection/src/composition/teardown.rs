@@ -177,11 +177,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return;
         }
         self.outer = None;
-        self.tree = Tree::Ended(EndedOutside::panicked());
+        let _wake_opening = WakeOnDrop(core::mem::take(&mut self.opening));
+        let old_tree = core::mem::replace(&mut self.tree, Tree::Ended(EndedOutside::panicked()));
         if let Some(layer) = self.layer.take() {
             layer.close(ErrorCode::H3_INTERNAL_ERROR);
         }
-        self.wake_enders();
+        drop(old_tree);
     }
 
     /// Extracts the peer summary and per-part kept records, settles
@@ -191,12 +192,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Tree::Ended(outside) = &self.tree {
             return outside.end.clone();
         }
+        let mut wakers = WakeOnDrop(Vec::new());
         let mut guard = CleanTeardownGuard::new(self);
-        let mut wakers = Vec::new();
         let Some(peer) = guard.try_enter(|core| {
-            core.incoming.take_wakers(&mut wakers);
-            core.tables.take_wakers(&mut wakers);
-            core.peer.take_summary_and_wakers(&mut wakers)
+            core.incoming.take_wakers(&mut wakers.0);
+            core.tables.take_wakers(&mut wakers.0);
+            core.peer.take_summary_and_wakers(&mut wakers.0)
         }) else {
             guard.disarm();
             return ConnectionEnd::Panicked;
@@ -207,23 +208,17 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if let Tree::Ended(outside) = &guard.tree {
             let actual = outside.end.clone();
             guard.disarm();
-            for waker in wakers {
-                waker.wake();
-            }
             return actual;
         }
         let parts = <T::Protocol as PartListKeeps<T>>::take_kept_list(&mut guard);
         if let Tree::Ended(outside) = &guard.tree {
             let actual = outside.end.clone();
             guard.disarm();
-            for waker in wakers {
-                waker.wake();
-            }
             return actual;
         }
         guard.outer = None;
         guard.layer = None;
-        wakers.append(&mut guard.opening);
+        wakers.0.append(&mut guard.opening);
         let old_tree = core::mem::replace(
             &mut guard.tree,
             Tree::Ended(EndedOutside {
@@ -234,9 +229,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             }),
         );
         guard.disarm();
-        let wake_on_drop = WakeOnDrop(wakers);
         drop(old_tree);
-        drop(wake_on_drop);
+        drop(wakers);
         end
     }
 

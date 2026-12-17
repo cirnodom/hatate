@@ -22,9 +22,10 @@ use std::{
 
 use frunk_core::hlist::HNil;
 use hatate_connection::{
-    ConnectionChoices, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle,
-    Headers, Http, LayerChoices, OpenRequestError, PseudoHeaders, RemainsOfPart,
-    RequestPseudoHeaders, SharedConnectionDriver, WriteRequestStreamError,
+    AcceptRequestError, ConnectionChoices, ConnectionComposition, ConnectionConfig,
+    ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices, OpenRequestError,
+    PseudoHeaders, RemainsOfPart, RequestPseudoHeaders, SharedConnectionDriver,
+    WriteRequestStreamError,
     driver_declarations::{Connection, ConnectionStart, LocalSide},
     error::{ConnectionEnd, ConnectionEndedError},
     protocol::{DivideLocal, DividedLocal, Part, PartKeeps, PartStart, TrackRequestStreams},
@@ -71,12 +72,14 @@ mod tracker {
     pub struct TrackLocal {
         pub drop_count: Arc<AtomicUsize>,
         pub panic_on_poll: Option<Arc<AtomicBool>>,
+        pub panic_on_take_kept: Option<Arc<AtomicBool>>,
     }
 
     #[derive(Clone)]
     pub struct TrackDriverArgs {
         pub drop_count: Arc<AtomicUsize>,
         pub panic_on_poll: Option<Arc<AtomicBool>>,
+        pub panic_on_take_kept: Option<Arc<AtomicBool>>,
     }
 
     impl DivideLocal<(), TrackDriverArgs> for TrackLocal {
@@ -86,6 +89,7 @@ mod tracker {
                 driver_args: TrackDriverArgs {
                     drop_count: self.drop_count,
                     panic_on_poll: self.panic_on_poll,
+                    panic_on_take_kept: self.panic_on_take_kept,
                 },
             }
         }
@@ -112,6 +116,7 @@ mod tracker {
     pub struct TrackState {
         drop_count: Arc<AtomicUsize>,
         panic_on_poll: Option<Arc<AtomicBool>>,
+        panic_on_take_kept: Option<Arc<AtomicBool>>,
     }
 
     impl Drop for TrackState {
@@ -166,6 +171,7 @@ mod tracker {
             Self {
                 drop_count: Arc::clone(&own.drop_count),
                 panic_on_poll: own.panic_on_poll.clone(),
+                panic_on_take_kept: own.panic_on_take_kept.clone(),
             }
         }
     }
@@ -224,6 +230,17 @@ mod tracker {
         type Kept = TrackRemains;
 
         fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+            let should_panic = driver
+                .lend::<Ref<TrackState>, _>(|state| {
+                    state
+                        .panic_on_take_kept
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                })
+                .unwrap_or(false);
+            if should_panic {
+                panic!("boom inside PartKeeps::take_kept");
+            }
             driver
                 .lend::<Ref<TrackState>, _>(|_| TrackRemains { extracted: true })
                 .unwrap_or_default()
@@ -353,6 +370,7 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
             tracker::TrackLocal {
                 drop_count: client_drops,
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -365,6 +383,7 @@ fn connection_end_failed_tears_down_tree_and_keeps_summary() {
             tracker::TrackLocal {
                 drop_count: server_drops.clone(),
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -413,6 +432,7 @@ fn panic_inside_driver_poll_tears_down_tree_closes_layer_and_ends_panicked() {
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: Some(panic_flag.clone()),
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -456,6 +476,7 @@ fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -468,6 +489,7 @@ fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
             tracker::TrackLocal {
                 drop_count: Arc::new(AtomicUsize::new(0)),
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -525,6 +547,7 @@ fn poisoned_std_mutex_recovers_and_tears_down_cleanly_across_threads() {
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -569,6 +592,7 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
             tracker::TrackLocal {
                 drop_count: drops.clone(),
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -581,6 +605,7 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
             tracker::TrackLocal {
                 drop_count: Arc::new(AtomicUsize::new(0)),
                 panic_on_poll: None,
+                panic_on_take_kept: None,
             }
         ],
     )));
@@ -668,5 +693,80 @@ fn inflight_open_request_wakes_with_panicked_and_write_data_fails() {
                 }
             }
         )
+    ));
+}
+
+#[test]
+fn take_kept_panic_unwinds_into_panicked_and_wakes_accept_and_peer_settings() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let panic_on_take_kept = Arc::new(AtomicBool::new(false));
+    let (_peer_layer, layer) = memory_layers();
+    let shared = Rc::new(RefCell::new(ConnectionDriver::<Tracked>::with_settings(
+        layer,
+        Role::Server,
+        ConnectionConfig::default(),
+        list![
+            (),
+            tracker::TrackLocal {
+                drop_count: drops.clone(),
+                panic_on_poll: None,
+                panic_on_take_kept: Some(panic_on_take_kept.clone()),
+            }
+        ],
+    )));
+    let handle = ConnectionHandle::new(shared.clone());
+    let mut driver = SharedConnectionDriver::new(shared.clone());
+    assert!(
+        Pin::new(&mut driver)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+
+    let (accept_woken, accept_waker) = counting_waker();
+    let mut accept_fut = pin!(handle.accept_request());
+    assert!(
+        accept_fut
+            .as_mut()
+            .poll(&mut Context::from_waker(&accept_waker))
+            .is_pending()
+    );
+
+    let (settings_woken, settings_waker) = counting_waker();
+    let mut settings_fut = pin!(handle.peer_settings(|_| ()));
+    assert!(
+        settings_fut
+            .as_mut()
+            .poll(&mut Context::from_waker(&settings_waker))
+            .is_pending()
+    );
+
+    panic_on_take_kept.store(true, Ordering::SeqCst);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(driver);
+    }));
+    assert!(panicked.is_err());
+
+    assert_eq!(handle.end(), Some(ConnectionEnd::Panicked));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(accept_woken.woken() >= 1);
+    assert!(settings_woken.woken() >= 1);
+
+    assert!(matches!(
+        accept_fut
+            .as_mut()
+            .poll(&mut Context::from_waker(&accept_waker)),
+        Poll::Ready(Err(AcceptRequestError::ConnectionEnded {
+            source: ConnectionEndedError {
+                end: ConnectionEnd::Panicked
+            }
+        }))
+    ));
+    assert!(matches!(
+        settings_fut
+            .as_mut()
+            .poll(&mut Context::from_waker(&settings_waker)),
+        Poll::Ready(Err(ConnectionEndedError {
+            end: ConnectionEnd::Panicked
+        }))
     ));
 }

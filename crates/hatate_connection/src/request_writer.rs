@@ -450,7 +450,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             //
             // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
             let id = self.id;
-            self.final_response = Some(response.value);
+            self.final_response.get_or_insert(response.value);
             if ConnectionDriver::<S::Composition>::TRACKS
                 && self
                     .connection
