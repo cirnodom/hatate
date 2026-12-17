@@ -29,7 +29,7 @@ mod encoder_instructions;
 mod instructions;
 
 use alloc::vec::Vec;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 
 use bytes::{Buf, Bytes};
 use hatate_qpack::{
@@ -345,9 +345,10 @@ impl<P, S: EncoderStore> QpackTables<P, S> {
         self.blocked.len()
     }
 
-    /// Wakes the streams that wait for the table, for the connection ended.
-    pub(crate) fn wake_blocked(&mut self) {
-        self.blocked.wake_all();
+    /// Moves all blocked stream wakers into `out` to be woken once `Tree::Ended`
+    /// is settled.
+    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
+        self.blocked.take_wakers(out);
     }
 }
 

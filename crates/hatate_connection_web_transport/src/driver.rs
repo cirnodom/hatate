@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Connection, ConnectionStart},
-    protocol::{PartKeeps, StreamSide, TrackRequestStreams},
+    protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
 use hatate_connection_datagram::driver_declarations::StreamDatagrams;
@@ -27,7 +27,10 @@ use nitori_driver::{
     part,
 };
 
-use crate::sessions::WebTransportSessions;
+use crate::{
+    connection::SessionNeeds,
+    sessions::{WebTransportSessions, WebTransportSessionsRemains},
+};
 
 #[derive(Numbered)]
 pub struct WebTransportDriverPartTag;
@@ -78,22 +81,43 @@ type TrackNeeds<T> = List![
 hatate_connection::__composition! {
     @capability
     #[diagnostic::on_unimplemented(
+        message = "connection `{Self}` cannot lend WebTransport sessions"
+    )]
+    trait LendsWebTransportSessions: ConnectionComposition<
+        Choices: ConnectionChoices<Layer: crate::ResetStreamAtLayer + DatagramLayer>,
+        Driver: Lend<RootOf<Self::Driver>, SessionNeeds<Self>>,
+    >
+}
+
+hatate_connection::__composition! {
+    @capability
+    #[diagnostic::on_unimplemented(
         message = "connection `{Self}` cannot lend WebTransport sessions and HTTP datagrams together"
     )]
     trait LendsSessionAndDatagrams: ConnectionComposition<
         Choices: ConnectionChoices<Layer: DatagramLayer>,
-        Driver: Lend<RootOf<Self::Driver>, TrackNeeds<Self>>,
+        Driver: Lend<RootOf<Self::Driver>, TrackNeeds<Self>>
+            + Lend<RootOf<Self::Driver>, hatate_connection_datagram::DatagramNeeds<Self>>,
     >
 }
 
 /// The session follows its CONNECT stream: its final response establishes
 /// or rejects it, and it is forgotten once the application holds neither
 /// end of the stream.
-impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part {
+impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part
+where
+    T::Protocol: FindPartKept<T, crate::Part> + FindPartKept<T, hatate_connection_datagram::Part>,
+    crate::Part: PartKeeps<T, Kept = WebTransportSessionsRemains>,
+{
     const TRACKS: bool = true;
 
     fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-        driver.lend::<TrackNeeds<T>, _>(|list_pat![sessions, _]| sessions.released(stream, side));
+        if driver
+            .lend::<TrackNeeds<T>, _>(|list_pat![sessions, _]| sessions.released(stream, side))
+            .is_none()
+        {
+            driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.released(stream, side));
+        }
     }
 
     /// A final response with a status other than 2xx, or with 204, 205 or
@@ -109,13 +133,35 @@ impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part {
         _side: StreamSide,
         status: StatusCode,
     ) -> bool {
-        driver.lend::<TrackNeeds<T>, _>(|list_pat![sessions, datagrams]| {
-            if sessions.final_response(stream, status) {
-                datagrams.discard(stream);
+        if driver
+            .lend::<TrackNeeds<T>, _>(|list_pat![sessions, datagrams]| {
+                if sessions.final_response(stream, status) {
+                    datagrams.discard(stream);
+                }
+            })
+            .is_none()
+        {
+            let rejected = driver
+                .with_part_kept_mut::<crate::Part, _>(|remains| {
+                    remains.final_response(stream, status)
+                })
+                .unwrap_or(false);
+            if rejected {
+                driver.with_part_kept_mut::<hatate_connection_datagram::Part, _>(|datagrams| {
+                    datagrams.discard(stream);
+                });
             }
-        });
+        }
         false
     }
 }
 
-impl<T: ConnectionComposition> PartKeeps<T> for crate::Part {}
+impl<T: LendsWebTransportSessions> PartKeeps<T> for crate::Part {
+    type Kept = WebTransportSessionsRemains;
+
+    fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+        driver
+            .lend::<SessionNeeds<T>, _>(|list_pat![sessions, _peer, _quic]| sessions.take_remains())
+            .unwrap_or_default()
+    }
+}

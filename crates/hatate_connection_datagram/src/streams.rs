@@ -64,6 +64,12 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     /// first.
     unclaimed: Queue<Unclaimed<Y::ReceivedDatagram>>,
     bounds: DatagramDriverArgs,
+    /// Cloned QUIC layer stored on this component so `DatagramSender` can
+    /// obtain it under `DatagramAuthority` without `Ref<Quic<Y>>` exposing it.
+    layer: Y,
+    /// Wakers transferred by `take_remains` to be woken in `Drop` once
+    /// `Tree::Ended` has been settled.
+    ended_wakers: Vec<Waker>,
 }
 
 impl<Y: DatagramLayer> Numbered for StreamDatagrams<Y> {
@@ -76,27 +82,32 @@ impl<Y: DatagramLayer> ExternalAuthority for StreamDatagrams<Y> {
 
 impl<Y: DatagramLayer> Drop for StreamDatagrams<Y> {
     fn drop(&mut self) {
+        for waker in self.ended_wakers.drain(..) {
+            waker.wake();
+        }
         self.connection_ended();
     }
 }
 
 /// What [`StreamDatagrams`] keeps outside the connection tree once the
 /// connection ends: queued datagrams for streams that still have active
-/// [`DatagramReceiver`](crate::DatagramReceiver) handles, and records of streams
-/// judged without datagram semantics.
+/// [`DatagramReceiver`](crate::DatagramReceiver) handles or held stream ends,
+/// and records of streams judged without datagram semantics.
 pub struct StreamDatagramsRemains<Y: DatagramLayer> {
     streams: BTreeMap<StreamId, KeptStream<Y::ReceivedDatagram>>,
 }
 
 struct KeptStream<D> {
+    reader_held: bool,
+    writer_held: bool,
+    semantics: Semantics,
     queue: Queue<D>,
     receivers: usize,
-    without_semantics: bool,
 }
 
 impl<D> KeptStream<D> {
     fn done(&self) -> bool {
-        !self.without_semantics && (self.queue.is_empty() || self.receivers == 0)
+        !self.reader_held && !self.writer_held && (self.queue.is_empty() || self.receivers == 0)
     }
 }
 
@@ -118,16 +129,17 @@ impl<Y: DatagramLayer> RemainsOfPart for StreamDatagramsRemains<Y> {
 
 impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
     /// Checks whether the stream was already judged without datagram semantics
-    /// before the connection ended.
-    pub(crate) fn declare(&self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
-        if self
-            .streams
-            .get(&stream)
-            .is_some_and(|kept| kept.without_semantics)
-        {
-            Err(NoDatagramSemanticsError)
-        } else {
-            Ok(())
+    /// before the connection ended, and marks undecided streams as declared.
+    pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
+        let Some(kept) = self.streams.get_mut(&stream) else {
+            return Ok(());
+        };
+        match kept.semantics {
+            Semantics::Undecided | Semantics::Declared => {
+                kept.semantics = Semantics::Declared;
+                Ok(())
+            }
+            Semantics::Without => Err(NoDatagramSemanticsError),
         }
     }
 
@@ -140,7 +152,7 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
     }
 
     /// Decrements the active receiver count for `stream` and forgets its
-    /// retained queue once no receiver remains.
+    /// retained queue once no receiver remains and neither end is held.
     pub(crate) fn receiver_dropped(&mut self, stream: StreamId) {
         if let Some(kept) = self.streams.get_mut(&stream) {
             kept.receivers = kept.receivers.saturating_sub(1);
@@ -148,6 +160,58 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
                 self.streams.remove(&stream);
             }
         }
+    }
+
+    /// Records that the application released the reader or writer of `stream`,
+    /// reclaiming the retained entry once no end or receiver remains.
+    pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
+        if let Some(kept) = self.streams.get_mut(&stream) {
+            match side {
+                StreamSide::Receive => kept.reader_held = false,
+                StreamSide::Send => kept.writer_held = false,
+            }
+            if kept.done() {
+                self.streams.remove(&stream);
+            }
+        }
+    }
+
+    /// Records a final response reached on `stream` after the connection ended
+    /// (for instance from buffered stream bytes), judging undecided streams
+    /// without semantics and dropping their queued datagrams.
+    pub(crate) fn final_response(&mut self, stream: StreamId) -> bool {
+        let Some(kept) = self.streams.get_mut(&stream) else {
+            return false;
+        };
+        if kept.semantics != Semantics::Undecided {
+            return false;
+        }
+        kept.semantics = Semantics::Without;
+        let had_queued = !kept.queue.is_empty();
+        kept.queue.clear();
+        if kept.done() {
+            self.streams.remove(&stream);
+        }
+        had_queued
+    }
+
+    /// Drops retained datagrams for a stream whose WebTransport session was
+    /// rejected after connection end. Not stable.
+    #[doc(hidden)]
+    pub fn discard(&mut self, stream: StreamId) {
+        if let Some(kept) = self.streams.get_mut(&stream) {
+            kept.queue.clear();
+            if kept.done() {
+                self.streams.remove(&stream);
+            }
+        }
+    }
+
+    /// Whether no per-stream records remain retained outside the tree. Not
+    /// stable.
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
     }
 
     /// Drains the next queued datagram retained for `stream`, returning `None`
@@ -341,14 +405,22 @@ impl<D> TrackedStream<D> {
 }
 
 impl<Y: DatagramLayer> StreamDatagrams<Y> {
-    /// Nothing kept yet, with the bounds and the setting of `bounds`.
-    pub(crate) const fn new(bounds: DatagramDriverArgs) -> Self {
+    /// Nothing kept yet, with the bounds and the setting of `bounds` and the
+    /// cloned `layer`.
+    pub(crate) const fn new(bounds: DatagramDriverArgs, layer: Y) -> Self {
         Self {
             streams: BTreeMap::new(),
             delivered: None,
             unclaimed: Queue::new(),
             bounds,
+            layer,
+            ended_wakers: Vec::new(),
         }
+    }
+
+    /// The cloned QUIC layer held by this component.
+    pub(crate) const fn layer(&self) -> &Y {
+        &self.layer
     }
 
     /// A datagram the peer sent, whole: kept for its stream, or dropped.
@@ -531,12 +603,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
 
     /// The next datagram of the request stream `stream` for a receiver of
     /// the application, in the order they came: `None` once the receiving
-    /// side is closed and the queue empty, or the connection `ended`; or
-    /// `Pending`, and `waker` is woken when that changes.
+    /// side is closed and the queue empty; or `Pending`, and `waker` is
+    /// woken when that changes.
     pub(crate) fn poll_receive(
         &mut self,
         stream: StreamId,
-        ended: bool,
         waker: &Waker,
     ) -> Poll<Option<Y::ReceivedDatagram>> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
@@ -546,7 +617,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             self.forget_if_done(stream);
             return Poll::Ready(Some(payload));
         }
-        if ended || tracked.receive != Side::Open {
+        if tracked.receive != Side::Open {
             return Poll::Ready(None);
         }
         if !tracked
@@ -638,26 +709,30 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         }
     }
 
-    /// Extracts streams with active receivers and queued datagrams (or recorded
-    /// without-semantics judgements) into [`StreamDatagramsRemains`] just
-    /// before the connection tree is dropped.
+    /// Extracts streams with active receivers, held stream ends, or judged
+    /// semantics into [`StreamDatagramsRemains`] just before the connection
+    /// tree is dropped, deferring receiver wakeups until [`Drop`] runs after
+    /// `Tree::Ended` is settled.
     pub(crate) fn take_remains(&mut self) -> StreamDatagramsRemains<Y> {
         let mut streams = BTreeMap::new();
         for (stream, mut tracked) in core::mem::take(&mut self.streams) {
-            tracked.wake_receivers();
-            let without_semantics = tracked.semantics == Semantics::Without;
-            let keep_queue = tracked.receivers > 0 && !tracked.queue.is_empty();
-            if keep_queue || without_semantics {
+            self.ended_wakers.append(&mut tracked.waiting);
+            let keep_queue =
+                (tracked.receivers > 0 || tracked.reader_held) && !tracked.queue.is_empty();
+            let keep = tracked.reader_held || tracked.writer_held || keep_queue;
+            if keep {
                 streams.insert(
                     stream,
                     KeptStream {
+                        reader_held: tracked.reader_held,
+                        writer_held: tracked.writer_held,
+                        semantics: tracked.semantics,
                         queue: if keep_queue {
                             tracked.queue
                         } else {
                             Queue::new()
                         },
                         receivers: tracked.receivers,
-                        without_semantics,
                     },
                 );
             }

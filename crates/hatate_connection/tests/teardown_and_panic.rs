@@ -507,7 +507,7 @@ fn failed_and_layer_ended_connections_drop_tree_immediately() {
 fn panic_in_lend_wakes_driver_drops_tree_wakes_waiters_and_never_cascades() {
     let client_drops = Arc::new(AtomicUsize::new(0));
     let server_drops = Arc::new(AtomicUsize::new(0));
-    let (client_shared, client, _, server_shared, server, _) =
+    let (_client_shared, client, client_layer, server_shared, server, _) =
         tracked_pair(client_drops.clone(), server_drops.clone());
 
     // Settle client & server partially before server settings arrive on client?
@@ -541,12 +541,7 @@ fn panic_in_lend_wakes_driver_drops_tree_wakes_waiters_and_never_cascades() {
     );
 
     // Open a request stream from client with a HEADERS frame referencing dynamic table entry (RIC=1).
-    let raw = client_shared
-        .borrow_mut()
-        .lend::<Ref<hatate_connection::driver_declarations::Quic<MemoryLayer>>, _>(|quic| {
-            quic.layer().open_bidirectional()
-        })
-        .unwrap();
+    let raw = client_layer.open_bidirectional();
     // HEADERS frame (type 0x01, len 0x04): prefix RIC=1 (0x02, 0x00), static/indexed field (0x80).
     raw.send.write(&[0x01, 0x03, 0x02, 0x00, 0x80]);
 

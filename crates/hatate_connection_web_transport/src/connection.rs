@@ -5,6 +5,7 @@
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, LayerOf,
     driver_declarations::{PeerSide, Quic},
+    protocol::FindPartKept,
     quic::ResetStreamAtLayer,
 };
 use hatate_connection_datagram::DatagramConnection;
@@ -15,7 +16,7 @@ use nitori_driver::{
     nitori_hetero::{List, list},
 };
 
-use crate::sessions::{WebTransportAuthority, WebTransportSessions};
+use crate::sessions::{WebTransportAuthority, WebTransportSessions, WebTransportSessionsRemains};
 
 /// What the driver lends the sessions of a connection of the composition
 /// `T`, together. Not stable.
@@ -35,6 +36,7 @@ pub trait WebTransportConnection:
     DatagramConnection<
         Choices: ConnectionChoices<Layer: ResetStreamAtLayer>,
         Composition: ConnectionComposition<
+            Protocol: FindPartKept<Self::Composition, crate::Part>,
             Driver: Lend<
                 RootOf<<Self::Composition as ConnectionComposition>::Driver>,
                 SessionNeeds<Self::Composition>,
@@ -47,6 +49,7 @@ pub trait WebTransportConnection:
 impl<S> WebTransportConnection for S
 where
     S: DatagramConnection<Choices: ConnectionChoices<Layer: ResetStreamAtLayer>>,
+    <S::Composition as ConnectionComposition>::Protocol: FindPartKept<S::Composition, crate::Part>,
     <S::Composition as ConnectionComposition>::Driver: Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
             SessionNeeds<S::Composition>,
@@ -55,16 +58,22 @@ where
 }
 
 /// Borrows the WebTransport sessions and peer/layer state from `connection`,
-/// or observes how the connection ended once the tree has been dropped.
+/// or the outside [`WebTransportSessionsRemains`] once the tree has been
+/// dropped.
 pub(crate) fn lend_sessions<S: WebTransportConnection, R>(
     connection: &ConnectionHandle<S>,
     op: impl for<'a> FnOnce(
-        ConnectionLoan<'a, S::Composition, SessionNeeds<S::Composition>, &'a mut ()>,
+        ConnectionLoan<
+            'a,
+            S::Composition,
+            SessionNeeds<S::Composition>,
+            &'a mut WebTransportSessionsRemains,
+        >,
     ) -> R,
 ) -> R {
-    connection.lend_connection_with::<SessionNeeds<S::Composition>, (), _>(
+    connection.lend_connection_with::<SessionNeeds<S::Composition>, WebTransportSessionsRemains, _>(
         list![WebTransportAuthority::grant(), (), ()],
-        (),
+        WebTransportAuthority::grant(),
         op,
     )
 }

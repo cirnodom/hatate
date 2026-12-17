@@ -271,6 +271,8 @@ pub struct RequestStreamWriter<S: SharedConnection> {
     /// reader of the response, and a server learns it from the reader of the
     /// request.
     method: Option<MethodSlot>,
+    /// The final response status code taken by this writer (server only), if any.
+    final_response: Option<iku_semantics::status::StatusCode>,
 }
 
 impl<S: SharedConnection> RequestStreamWriter<S> {
@@ -295,6 +297,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             checks: Checks::new(role),
             stage: Stage::Head,
             method,
+            final_response: None,
         }
     }
 
@@ -316,6 +319,13 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     #[doc(hidden)]
     pub fn past_head(&self) -> bool {
         self.stage != Stage::Head
+    }
+
+    /// The final response status code taken by this writer, if a server writer
+    /// has already reached one. For extensions; not stable.
+    #[doc(hidden)]
+    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        self.final_response
     }
 
     /// Whether the request of the stream is an extended CONNECT request
@@ -440,6 +450,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             //
             // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
             let id = self.id;
+            self.final_response = Some(response.value);
             if ConnectionDriver::<S::Composition>::TRACKS
                 && self
                     .connection
@@ -569,6 +580,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
+        if let Some(ended) = crate::message::connection_ended(self.connection.shared()) {
+            return Err(ended.into());
+        }
         self.checks.data(self.stage)?;
         let frame = Frame::new_async(Http3FrameType::Data, payload)
             .await
@@ -642,6 +656,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         }
         if stage == Stage::Head {
             return Err(FinishRequestStreamError::Incomplete);
+        }
+        if let Some(ended) = crate::message::connection_ended(connection.shared()) {
+            return Err(ended.into());
         }
         send.finish()
             .map_err(|failure| failure.into_error(connection.shared()))

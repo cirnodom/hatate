@@ -17,21 +17,26 @@ use bytes::{Buf, Bytes};
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices,
     PseudoHeaders, RequestPseudoHeaders, SharedConnectionDriver,
-    driver_declarations::Quic,
+    driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramReceiveExt as _, DatagramSendExt as _, Part, SendHttpDatagramError,
+    Config, DatagramReceiveExt as _, DatagramSendExt as _, NoDatagramSemanticsError, Part,
+    SendHttpDatagramError, StreamDatagramsRemains,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
+    status::StatusCode,
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
-use nitori_driver::{need::Ref, nitori_hetero::list::list};
+use nitori_driver::{
+    need::Ref,
+    nitori_hetero::{List, list::list},
+};
 
 struct Datagrams;
 hatate_connection::composition!(impl for Datagrams: LayerChoices<MemoryLayer>, [Http, Part]);
@@ -234,7 +239,7 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     );
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.lend_connection::<Ref<Quic<MemoryLayer>>, (), _>(|_| {
+        client.lend_connection::<Ref<LocalSide>, (), _>(|_| {
             panic!("panic during datagram connection");
         });
     }));
@@ -274,4 +279,144 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
         Poll::Ready(None)
     ));
     let _ = server;
+}
+
+#[test]
+fn reader_held_without_receiver_retains_queued_datagrams_after_clean_teardown() {
+    for driver_dropped in [false, true] {
+        let (client_shared, client, server_shared, server) = setup_pair();
+
+        let Poll::Ready(Ok(BidirectionalStream {
+            receive: client_reader,
+            send: mut client_writer,
+        })) = pin!(client.open_request()).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("client opens request");
+        };
+        assert!(matches!(
+            pin!(client_writer.write_headers(&get_request()))
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+        settle(&client_shared, &server_shared);
+        let Poll::Ready(Ok(BidirectionalStream {
+            receive: _server_reader,
+            send: server_writer,
+        })) = pin!(server.accept_request()).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("server accepts request");
+        };
+
+        // Server sends datagrams before client takes datagram_receiver(), so
+        // at teardown `reader_held == true` and `receivers == 0`.
+        let sender = server_writer.datagram_sender().unwrap();
+        sender.send(Bytes::from_static(b"queued-1")).unwrap();
+        sender.send(Bytes::from_static(b"queued-2")).unwrap();
+        settle(&client_shared, &server_shared);
+
+        if driver_dropped {
+            let drv = SharedConnectionDriver::new(client_shared.clone());
+            drop(drv);
+            assert_eq!(client.end(), Some(ConnectionEnd::DriverDropped));
+        } else {
+            client.close(ErrorCode::H3_NO_ERROR).unwrap();
+            settle(&client_shared, &server_shared);
+            assert_eq!(
+                client.end(),
+                Some(ConnectionEnd::Closed {
+                    code: ErrorCode::H3_NO_ERROR
+                })
+            );
+        }
+
+        // Taking datagram_receiver() after teardown still drains the retained queue.
+        let receiver = client_reader.datagram_receiver().unwrap();
+        let Poll::Ready(Some(one)) =
+            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected first retained datagram");
+        };
+        assert_eq!(payload_bytes(one), b"queued-1");
+        let Poll::Ready(Some(two)) =
+            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected second retained datagram");
+        };
+        assert_eq!(payload_bytes(two), b"queued-2");
+        assert!(matches!(
+            pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(None)
+        ));
+    }
+}
+
+#[test]
+fn without_semantics_entry_reclaimed_after_ended_when_reader_and_writer_released() {
+    let (client_shared, client, server_shared, server) = setup_pair();
+
+    let Poll::Ready(Ok(BidirectionalStream {
+        receive: _client_reader,
+        send: mut client_writer,
+    })) = pin!(client.open_request()).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("client opens request");
+    };
+    assert!(matches!(
+        pin!(client_writer.write_headers(&get_request()))
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(()))
+    ));
+    settle(&client_shared, &server_shared);
+
+    let Poll::Ready(Ok(BidirectionalStream {
+        receive: server_reader,
+        send: mut server_writer,
+    })) = pin!(server.accept_request()).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("server accepts request");
+    };
+
+    // Final response without declaring datagram semantics puts the stream in `Without`.
+    let response: Headers = Headers {
+        pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
+        fields: FieldSection::new(),
+    };
+    assert!(matches!(
+        pin!(server_writer.write_headers(&response)).poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(()))
+    ));
+
+    server.close(ErrorCode::H3_NO_ERROR).unwrap();
+    settle(&client_shared, &server_shared);
+    assert_eq!(
+        server.end(),
+        Some(ConnectionEnd::Closed {
+            code: ErrorCode::H3_NO_ERROR
+        })
+    );
+
+    // While reader/writer are still held, `without_semantics` remains retained.
+    assert_eq!(
+        server_writer.datagram_sender().err(),
+        Some(NoDatagramSemanticsError)
+    );
+    server.lend_connection::<List![], StreamDatagramsRemains<MemoryLayer>, _>(|loan| match loan {
+        hatate_connection::ConnectionLoan::Ended(ended) => {
+            assert!(!ended.kept.is_empty());
+        }
+        hatate_connection::ConnectionLoan::Live(_) => panic!("expected ended connection"),
+    });
+
+    // Releasing both reader and writer after connection end reclaims the entry cleanly.
+    drop(server_reader);
+    drop(server_writer);
+    server.lend_connection::<List![], StreamDatagramsRemains<MemoryLayer>, _>(|loan| match loan {
+        hatate_connection::ConnectionLoan::Ended(ended) => {
+            assert!(
+                ended.kept.is_empty(),
+                "without_semantics entry must be reclaimed after both ends drop"
+            );
+        }
+        hatate_connection::ConnectionLoan::Live(_) => panic!("expected ended connection"),
+    });
 }

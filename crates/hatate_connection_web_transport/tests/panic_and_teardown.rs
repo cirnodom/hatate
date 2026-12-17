@@ -1,23 +1,72 @@
-//! Tests that WebTransport operations after a connection panic return
-//! structured `ConnectionEnd::Panicked` outcomes instead of cascading panics.
+//! Tests that WebTransport operations after a connection end or panic
+//! preserve `Declared`/`Established` state and return structured outcomes
+//! instead of cascading panics or degrading to `Rejected`.
 mod common;
 
 use std::pin::pin;
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 
 use bytes::Bytes;
-use common::{connect, default_pair, poll, request_streams};
+use common::{EstablishedPair, connect, default_pair, poll, request_streams, settle};
 use hatate_connection::{
-    driver_declarations::Quic,
+    ReadRequestStreamError, SharedConnectionDriver, WriteRequestStreamError,
+    driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
-    test_support::MemoryLayer,
+    quic::{LayerEnd, QuicLayer as _},
 };
 use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_web_transport::{
-    DeclareSessionError, InactiveSessionError, NextEventError, Session, SessionState,
+    CloseSessionError, DeclareSessionError, FinishSessionError, InactiveSessionError,
+    NextEventError, Session, SessionState,
 };
 use hatate_wire::error_code::ErrorCode;
+use iku_web_transport::{ApplicationErrorMessage, CloseSession};
 use nitori_driver::need::Ref;
+
+#[derive(Clone, Copy)]
+enum EndKind {
+    Closed,
+    LayerEnded,
+    DriverDropped,
+    Panicked,
+}
+
+impl EndKind {
+    fn trigger(self, pair: &EstablishedPair) -> ConnectionEnd {
+        match self {
+            Self::Closed => {
+                pair.client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+                settle(&pair.client, &pair.server);
+                ConnectionEnd::Closed {
+                    code: ErrorCode::H3_NO_ERROR,
+                }
+            }
+            Self::LayerEnded => {
+                pair.client.layer.close(ErrorCode::H3_NO_ERROR);
+                settle(&pair.client, &pair.server);
+                ConnectionEnd::LayerEnded {
+                    end: LayerEnd::ConnectionClosed,
+                }
+            }
+            Self::DriverDropped => {
+                let drv = SharedConnectionDriver::new(pair.client.shared.clone());
+                drop(drv);
+                ConnectionEnd::DriverDropped
+            }
+            Self::Panicked => {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pair.client
+                        .handle
+                        .lend_connection::<Ref<LocalSide>, (), _>(|_| {
+                            panic!("boom on established webtransport connection");
+                        });
+                }));
+                assert!(panicked.is_err());
+                ConnectionEnd::Panicked
+            }
+        }
+    }
+}
 
 #[test]
 fn declare_and_session_methods_after_panic_never_cascade() {
@@ -30,11 +79,9 @@ fn declare_and_session_methods_after_panic_never_cascade() {
     let second = request_streams(&client, &server, connect("/wt2"));
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client
-            .handle
-            .lend_connection::<Ref<Quic<MemoryLayer>>, (), _>(|_| {
-                panic!("boom on webtransport connection");
-            });
+        client.handle.lend_connection::<Ref<LocalSide>, (), _>(|_| {
+            panic!("boom on webtransport connection");
+        });
     }));
     assert!(panicked.is_err());
     assert_eq!(client.handle.end(), Some(ConnectionEnd::Panicked));
@@ -53,9 +100,10 @@ fn declare_and_session_methods_after_panic_never_cascade() {
         Err(other) => panic!("expected ConnectionEnded(Panicked), got {other:?}"),
     }
 
-    // Existing session methods return structured outcomes without panicking.
-    assert_eq!(session.state(), SessionState::Rejected);
-    assert!(session.as_mut().connect_stream().is_some());
+    // Declared session keeps Declared state, never leaks connect_stream() after panic,
+    // and reports NotEstablished for capsule operations without panicking.
+    assert_eq!(session.state(), SessionState::Declared);
+    assert!(session.as_mut().connect_stream().is_none());
     assert_eq!(
         session.datagram_sender().send(Bytes::from_static(b"hi")),
         Err(SendHttpDatagramError::ConnectionEnded {
@@ -75,8 +123,61 @@ fn declare_and_session_methods_after_panic_never_cascade() {
         }))
     ));
     let _ = session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED);
-    let _ = std::future::Future::poll(
-        pin!(std::future::ready(())),
-        &mut Context::from_waker(Waker::noop()),
-    );
+    assert_eq!(session.state(), SessionState::Declared);
+}
+
+#[test]
+fn established_session_preserves_state_and_reports_connection_end_across_all_end_modes() {
+    for kind in [
+        EndKind::Closed,
+        EndKind::LayerEnded,
+        EndKind::DriverDropped,
+        EndKind::Panicked,
+    ] {
+        // Test next_event() without calling session.state() beforehand.
+        let mut pair = EstablishedPair::new();
+        let expected_end = kind.trigger(&pair);
+        assert_eq!(pair.client.handle.end(), Some(expected_end.clone()));
+        assert_eq!(pair.client_session.state(), SessionState::Established);
+        assert!(pair.client_session.as_mut().connect_stream().is_none());
+        match poll(pin!(pair.client_session.as_mut().next_event())) {
+            Poll::Ready(Err(NextEventError::Read {
+                source: ReadRequestStreamError::ConnectionEnded { source },
+            })) => {
+                assert_eq!(source.end, expected_end);
+            }
+            other => panic!("expected Read(ConnectionEnded({expected_end:?})), got {other:?}"),
+        }
+        assert_eq!(pair.client_session.state(), SessionState::Established);
+
+        // Test close() on an established session after connection end.
+        let mut pair = EstablishedPair::new();
+        let expected_end = kind.trigger(&pair);
+        let close = CloseSession::new(0, ApplicationErrorMessage::default());
+        match poll(pin!(pair.client_session.as_mut().close(&close))) {
+            Poll::Ready(Err(CloseSessionError::Write {
+                source: WriteRequestStreamError::ConnectionEnded { source },
+            })) => {
+                assert_eq!(source.end, expected_end);
+            }
+            other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
+        }
+        assert_eq!(pair.client_session.state(), SessionState::Established);
+
+        // Test finish() on an established session after connection end.
+        let mut pair = EstablishedPair::new();
+        let expected_end = kind.trigger(&pair);
+        match pair.client_session.as_mut().finish() {
+            Err(FinishSessionError::Finish {
+                source:
+                    hatate_connection::FinishRequestStreamError::ConnectionEnded {
+                        source: ConnectionEndedError { end },
+                    },
+            }) => {
+                assert_eq!(end, expected_end);
+            }
+            other => panic!("expected Finish(ConnectionEnded), got {other:?}"),
+        }
+        assert_eq!(pair.client_session.state(), SessionState::Established);
+    }
 }

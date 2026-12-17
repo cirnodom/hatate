@@ -3,7 +3,7 @@
 use bytes::{Bytes, BytesMut};
 use hatate_connection::{
     ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamWriter,
-    error::{ConnectionEnd, ConnectionEndedError},
+    error::ConnectionEndedError,
     quic::{DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError, StreamId},
 };
 use hatate_wire_datagram::{Datagram, QuarterStreamId, write_datagram};
@@ -33,9 +33,9 @@ impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
         let connection = self.connection_handle();
         let stream = self.id();
         let layer = lend_datagrams(connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![datagrams, _, quic, _]) => {
+            ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
                 datagrams.declare(stream)?;
-                Ok(Some(quic.layer().clone()))
+                Ok(Some(datagrams.layer().clone()))
             }
             ConnectionLoan::Ended(ended) => {
                 ended.kept.declare(stream)?;
@@ -115,7 +115,7 @@ impl<S: DatagramConnection> DatagramSender<S> {
         let stream = self.stream;
         lend_datagrams(&self.connection, |loan| match loan {
             ConnectionLoan::Ended(ended) => Err(ConnectionEndedError { end: ended.end }.into()),
-            ConnectionLoan::Live(list_pat![datagrams, peer, _, local]) => {
+            ConnectionLoan::Live(list_pat![datagrams, peer, local]) => {
                 // [RFC 9297 §2.1.1]: an endpoint sends HTTP datagrams only once
                 // it has both sent and received the setting with the value 1.
                 //
@@ -135,12 +135,12 @@ impl<S: DatagramConnection> DatagramSender<S> {
                 Ok(())
             }
         })?;
+        // invariant: `self.layer` is `None` only when `datagram_sender` ran
+        // after the connection had already ended, in which case
+        // `lend_datagrams` above already observed `ConnectionLoan::Ended` and
+        // returned.
         let Some(layer) = &self.layer else {
-            let end = self
-                .connection
-                .end()
-                .unwrap_or(ConnectionEnd::DriverDropped);
-            return Err(ConnectionEndedError { end }.into());
+            unreachable!("live connection must have cloned layer in datagram_sender")
         };
         let peer = layer.datagram_frame_limits().peer;
         if peer == 0 {

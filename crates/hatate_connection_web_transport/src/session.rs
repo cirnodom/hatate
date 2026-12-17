@@ -5,11 +5,8 @@ use core::{fmt, pin::Pin};
 use hatate_connection::{
     ConnectionLoan, DataStreamReader, FinishRequestStreamError, LayerOf, RequestStreamReader,
     RequestStreamWriter, SharedConnection,
-    error::ConnectionEndedError,
-    quic::{
-        BidirectionalStream, DatagramLayer as _, ReceiveError, ResetStreamAtLayer as _, SendError,
-        StreamId,
-    },
+    error::{ConnectionEnd, ConnectionEndedError},
+    quic::{BidirectionalStream, ReceiveError, SendError, StreamId},
 };
 use hatate_connection_datagram::{
     DatagramReceiveExt as _, DatagramReceiver, DatagramSendExt as _, DatagramSender,
@@ -23,6 +20,7 @@ use nitori_driver::nitori_hetero::list_pat;
 use snafu::{IntoError as _, ResultExt as _, Snafu};
 
 use crate::connection::{WebTransportConnection, lend_sessions};
+use crate::sessions::state_for_final_response;
 
 mod close;
 mod event;
@@ -145,6 +143,13 @@ enum ConnectWriter<S: WebTransportConnection> {
 }
 
 impl<S: WebTransportConnection> ConnectWriter<S> {
+    const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        match self {
+            Self::Open(writer) => writer.final_response_status(),
+            Self::Finished | Self::Reset => None,
+        }
+    }
+
     /// Finishes the stream, if it is open.
     ///
     /// # Errors
@@ -391,11 +396,10 @@ impl<S: WebTransportConnection> Session<S> {
                 let Some(peer) = peer.settings() else {
                     return Err(Refusal::SettingsPending);
                 };
-                let layer = quic.layer();
                 let wt_enabled = peer.find::<WtEnabled>().is_some_and(|s| s.enabled());
                 let h3_datagram = peer.find::<H3Datagram>().is_some_and(|s| s.enabled());
-                let max_datagram_frame_size = layer.datagram_frame_limits().peer > 0;
-                let reset_stream_at = layer.peer_advertises_reset_stream_at();
+                let max_datagram_frame_size = quic.datagram_frame_limits().peer > 0;
+                let reset_stream_at = quic.peer_advertises_reset_stream_at();
                 match role {
                     Role::Client => {
                         let enable_connect_protocol = peer
@@ -531,8 +535,10 @@ impl<S: WebTransportConnection> Session<S> {
     /// terminated stays where it was: established, or still declared or
     /// rejected when the application finished or aborted its CONNECT stream
     /// before or after a rejection ([`finish`](Self::finish),
-    /// [`abort`](Self::abort)). Once the connection tree ends, an
-    /// unterminated session reports [`SessionState::Rejected`].
+    /// [`abort`](Self::abort)). Once the connection tree ends cleanly,
+    /// retained state outside the tree preserves `Declared` / `Established` /
+    /// `Rejected`; on `ConnectionEnd::Panicked`, the session falls back to
+    /// its observed final response status rather than degrading to `Rejected`.
     pub fn state(&self) -> SessionState {
         if let Some(state) = self.reading.terminated() {
             return state;
@@ -540,7 +546,10 @@ impl<S: WebTransportConnection> Session<S> {
         let stream = self.id();
         lend_sessions(self.reader.connection_handle(), |loan| match loan {
             ConnectionLoan::Live(list_pat![sessions, _, _]) => sessions.state(stream),
-            ConnectionLoan::Ended(_) => SessionState::Rejected,
+            ConnectionLoan::Ended(ended) if ended.end == ConnectionEnd::Panicked => {
+                panicked_state(&self.reader, &self.writer)
+            }
+            ConnectionLoan::Ended(ended) => ended.kept.state(stream),
         })
     }
 
@@ -556,11 +565,25 @@ impl<S: WebTransportConnection> Session<S> {
     /// reads and writes itself ([`next_event`](Self::next_event),
     /// [`close`](Self::close), [`request_drain`](Self::request_drain)), so
     /// that their boundaries and the rules of their ending
-    /// ([draft §6]) hold. `None` as well once the session is terminated.
+    /// ([draft §6]) hold. `None` as well once the session is terminated or
+    /// the connection panicked.
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub fn connect_stream(self: Pin<&mut Self>) -> Option<ConnectStream<'_, S>> {
-        if self.reading.terminated().is_some() || self.state() == SessionState::Established {
+        if self.reading.terminated().is_some() {
+            return None;
+        }
+        let stream = self.id();
+        let unavailable = lend_sessions(self.reader.connection_handle(), |loan| match loan {
+            ConnectionLoan::Live(list_pat![sessions, _, _]) => {
+                sessions.state(stream) == SessionState::Established
+            }
+            ConnectionLoan::Ended(ended) => {
+                ended.end == ConnectionEnd::Panicked
+                    || ended.kept.state(stream) == SessionState::Established
+            }
+        });
+        if unavailable {
             return None;
         }
         let this = self.project();
@@ -596,14 +619,15 @@ impl<S: WebTransportConnection> Session<S> {
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub fn finish(self: Pin<&mut Self>) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
         self.check_not_terminated()?;
-        let established = self.state() == SessionState::Established;
+        let pre_state = self.state();
+        let established = pre_state == SessionState::Established;
         let parts = self.parts();
         let finished = parts.writer.finish();
         let mut reader = parts.reader;
         if established {
             reader.as_mut().stop_sending(WT_SESSION_GONE);
         }
-        terminate(parts.reading, &reader);
+        terminate(parts.reading, &reader, pre_state);
         finished.context(finish_session_error::FinishSnafu)
     }
 
@@ -630,9 +654,10 @@ impl<S: WebTransportConnection> Session<S> {
     pub fn abort(self: Pin<&mut Self>, code: ErrorCode) -> Result<(), TerminatedSessionError> {
         self.check_not_terminated()?;
         let mut parts = self.parts();
+        let fallback = panicked_state(&parts.reader, parts.writer);
         parts.reader.as_mut().stop_sending(code);
         parts.writer.reset(code);
-        terminate(parts.reading, &parts.reader);
+        terminate(parts.reading, &parts.reader, fallback);
         Ok(())
     }
 
@@ -692,13 +717,30 @@ struct Parts<'a, S: WebTransportConnection> {
     reading: &'a mut Reading,
 }
 
+/// Determines the fallback [`SessionState`] after `ConnectionEnd::Panicked`
+/// from the final response status observed on the stream ends, never
+/// degrading an established or declared session to `Rejected`.
+fn panicked_state<S: WebTransportConnection>(
+    reader: &DataStreamReader<S>,
+    writer: &ConnectWriter<S>,
+) -> SessionState {
+    reader
+        .final_response_status()
+        .or_else(|| writer.final_response_status())
+        .map_or(SessionState::Declared, state_for_final_response)
+}
+
 /// The session that `reading` follows, on the CONNECT stream that `reader`
 /// reads, is terminated ([draft §6]): the connection no longer keeps it, and
 /// `reading` keeps the state it was terminated in.
 ///
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-fn terminate<S: WebTransportConnection>(reading: &mut Reading, reader: &DataStreamReader<S>) {
-    let state = forget(reading, reader);
+fn terminate<S: WebTransportConnection>(
+    reading: &mut Reading,
+    reader: &DataStreamReader<S>,
+    panicked_fallback: SessionState,
+) {
+    let state = forget(reading, reader, panicked_fallback);
     *reading = Reading::Terminated { state };
 }
 
@@ -708,6 +750,7 @@ fn terminate<S: WebTransportConnection>(reading: &mut Reading, reader: &DataStre
 fn forget<S: WebTransportConnection>(
     reading: &Reading,
     reader: &DataStreamReader<S>,
+    panicked_fallback: SessionState,
 ) -> SessionState {
     if let Some(state) = reading.terminated() {
         return state;
@@ -719,7 +762,15 @@ fn forget<S: WebTransportConnection>(
             sessions.terminated(stream);
             state
         }
-        ConnectionLoan::Ended(_) => SessionState::Rejected,
+        ConnectionLoan::Ended(ended) => {
+            let state = if ended.end == ConnectionEnd::Panicked {
+                panicked_fallback
+            } else {
+                ended.kept.state(stream)
+            };
+            ended.kept.terminated(stream);
+            state
+        }
     })
 }
 

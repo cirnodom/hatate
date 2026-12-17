@@ -12,7 +12,7 @@ use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
     error::ConnectionError,
-    protocol::{PartKeeps, StreamSide, TrackRequestStreams},
+    protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
 use iku_semantics::status::StatusCode;
@@ -30,6 +30,7 @@ use nitori_driver::{
 
 use crate::{
     QueueBounds,
+    connection::DatagramNeeds,
     streams::{StreamDatagrams, StreamDatagramsRemains},
 };
 
@@ -77,12 +78,12 @@ where
     LayerOf<T::Choices>: DatagramLayer,
 {
     fn build<P: Pos>(
-        _: &mut ConnectionStart<T>,
+        start: &mut ConnectionStart<T>,
         own: &DatagramDriverArgs,
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
     ) -> Self {
-        Self::new(*own)
+        Self::new(*own, start.layer_clone())
     }
 }
 
@@ -101,7 +102,7 @@ where
 {
     type Needs = List![
         Mut<StreamDatagrams<LayerOf<T::Choices>>>,
-        Ref<Quic<LayerOf<T::Choices>>>,
+        Mut<Quic<LayerOf<T::Choices>>>,
         Mut<Closing>,
         Ref<Incoming<LayerOf<T::Choices>>>
     ];
@@ -131,7 +132,7 @@ pub async fn receive_datagrams<
 {
     let layer = host.with(|mut view| {
         let list_pat![_, quic, _, _] = view.needs();
-        quic.layer().clone()
+        quic.layer_mut().clone()
     });
     while let Ok(datagram) = layer.receive_datagram().await {
         let failed = host.with(|mut view| {
@@ -157,14 +158,17 @@ hatate_connection::__composition! {
     )]
     trait LendsStreamDatagrams: ConnectionComposition<
         Choices: ConnectionChoices<Layer: DatagramLayer>,
-        Driver: Lend<RootOf<Self::Driver>, Mut<StreamDatagrams<LayerOf<Self::Choices>>>>,
+        Driver: Lend<RootOf<Self::Driver>, DatagramNeeds<Self>>,
     >
 }
 
 /// The datagrams of a request stream follow the stream: the part keeps them
 /// from when the application takes the stream over, and judges the request
 /// at its final response.
-impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part {
+impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part
+where
+    T::Protocol: FindPartKept<T, crate::Part>,
+{
     const TRACKS: bool = true;
 
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
@@ -176,7 +180,11 @@ impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part {
     }
 
     fn released(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
-        with_datagrams(driver, |datagrams| datagrams.released(stream, side));
+        if with_datagrams(driver, |datagrams| datagrams.released(stream, side)).is_none() {
+            driver.with_part_kept_mut::<crate::Part, _>(|remains| {
+                remains.released(stream, side);
+            });
+        }
     }
 
     fn final_response(
@@ -185,15 +193,18 @@ impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part {
         side: StreamSide,
         _status: StatusCode,
     ) -> bool {
-        with_datagrams(driver, |datagrams| datagrams.final_response(stream, side)).unwrap_or(false)
+        if let Some(aborted) =
+            with_datagrams(driver, |datagrams| datagrams.final_response(stream, side))
+        {
+            return aborted;
+        }
+        driver
+            .with_part_kept_mut::<crate::Part, _>(|remains| remains.final_response(stream))
+            .unwrap_or(false)
     }
 
     fn take_abort(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
         with_datagrams(driver, |datagrams| datagrams.take_abort(stream, side)).unwrap_or(false)
-    }
-
-    fn connection_ended(driver: &mut ConnectionDriver<T>) {
-        with_datagrams(driver, |datagrams| datagrams.connection_ended());
     }
 }
 
@@ -201,11 +212,7 @@ impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {
     type Kept = StreamDatagramsRemains<LayerOf<T::Choices>>;
 
     fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
-        with_datagrams(driver, |datagrams| {
-            datagrams.connection_ended();
-            datagrams.take_remains()
-        })
-        .unwrap_or_default()
+        with_datagrams(driver, |datagrams| datagrams.take_remains()).unwrap_or_default()
     }
 }
 
@@ -216,5 +223,5 @@ fn with_datagrams<T: LendsStreamDatagrams, R>(
     driver: &mut ConnectionDriver<T>,
     op: impl FnOnce(&mut StreamDatagrams<LayerOf<T::Choices>>) -> R,
 ) -> Option<R> {
-    driver.lend::<Mut<StreamDatagrams<LayerOf<T::Choices>>>, _>(|datagrams| op(datagrams))
+    driver.lend::<DatagramNeeds<T>, _>(|list_pat![datagrams, _, _]| op(datagrams))
 }

@@ -50,6 +50,7 @@ where
 ///     *ended.kept = K::default();
 /// }
 /// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionEnded<Kept> {
     /// How the connection ended.
     pub end: ConnectionEnd,
@@ -67,9 +68,6 @@ mod sealed {
     /// Locates `Self` inside the records kept outside the tree once the
     /// connection has ended.
     pub trait Outside<T: ConnectionComposition>: Default + 'static {
-        /// The proof type required to borrow `&mut Self` after the tree ended.
-        type Authority: Copy + 'static;
-
         /// Borrows `&Self` from the ended connection's outside storage.
         fn get_kept(records: Records<'_, T>) -> &Self;
 
@@ -84,9 +82,23 @@ mod sealed {
 ///
 /// Implemented automatically for `()` (which keeps nothing) and for any type
 /// implementing [`RemainsOfPart`] whose owning part is in `T::Protocol`.
-pub trait KeptOutside<T: ConnectionComposition>: sealed::Outside<T> {}
+pub trait KeptOutside<T: ConnectionComposition>: sealed::Outside<T> {
+    /// The proof type required to borrow `&mut Self` after the tree ended.
+    type Authority: Copy + 'static;
+}
 
-impl<T: ConnectionComposition, K: sealed::Outside<T>> KeptOutside<T> for K {}
+impl<T: ConnectionComposition> KeptOutside<T> for () {
+    type Authority = ();
+}
+
+impl<T, K> KeptOutside<T> for K
+where
+    T: ConnectionComposition<Protocol: FindPartKept<T, K::Part>>,
+    K: RemainsOfPart,
+    K::Part: PartKeeps<T, Kept = K>,
+{
+    type Authority = K::Authority;
+}
 
 /// Identifies the protocol part that owns this outside record
 /// (`RemainsOfPart`), along with the [`ExternalAuthority`] proof required to
@@ -97,8 +109,6 @@ pub trait RemainsOfPart: ExternalAuthority + Default + 'static {
 }
 
 impl<T: ConnectionComposition> sealed::Outside<T> for () {
-    type Authority = ();
-
     fn get_kept(records: sealed::Records<'_, T>) -> &Self {
         &records.0.unit
     }
@@ -114,8 +124,6 @@ where
     K: RemainsOfPart,
     K::Part: PartKeeps<T, Kept = K>,
 {
-    type Authority = K::Authority;
-
     fn get_kept(records: sealed::Records<'_, T>) -> &Self {
         <T::Protocol as FindPartKept<T, K::Part>>::get(&records.0.parts)
     }

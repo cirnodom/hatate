@@ -198,7 +198,7 @@ mod probe {
             let list_pat![state, quic, _, _] = view.needs();
             state.started = true;
             state.role = Some(quic.role());
-            let _layer: LayerOf<T::Choices> = quic.layer().clone();
+            let _layer: LayerOf<T::Choices> = quic.layer_mut().clone();
             state.layer_cloned = true;
         });
         poll_fn(|cx| {
@@ -224,7 +224,7 @@ mod probe {
     impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Watch<T> {
         type Needs = List![
             Mut<ProbeState>,
-            Ref<Quic<LayerOf<T::Choices>>>,
+            Mut<Quic<LayerOf<T::Choices>>>,
             Ref<PeerSide<T>>,
             Mut<Closing>
         ];

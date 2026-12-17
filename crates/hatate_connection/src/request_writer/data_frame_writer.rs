@@ -232,6 +232,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
+        if let Some(ended) = crate::message::connection_ended(self.connection.shared()) {
+            return Err(ended.into());
+        }
         Ok(())
     }
 

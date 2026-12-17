@@ -30,7 +30,8 @@ use sakuya_var_int::stream::ReadVarIntError;
 use snafu::{ResultExt as _, Snafu};
 
 use super::{
-    InactiveSessionError, Parts, Reading, ReceiveErrorOf, Session, SessionState, forget, terminate,
+    InactiveSessionError, Parts, Reading, ReceiveErrorOf, Session, SessionState, forget,
+    panicked_state, terminate,
 };
 use crate::connection::WebTransportConnection;
 
@@ -311,12 +312,13 @@ impl<E> From<ReadCloseSessionError<ReadRequestStreamError<E>>> for Failure<E> {
 impl<'a, S: WebTransportConnection> Parts<'a, S> {
     /// The session acts on `failure`, and gives the error it is.
     fn fail(&mut self, failure: Failure<ReceiveErrorOf<S>>) -> NextEventError<ReceiveErrorOf<S>> {
+        let fallback = panicked_state(&self.reader, self.writer);
         match failure {
             Failure::Read(source) => {
                 // A reader that read to its end, or failed, stops nothing.
                 self.reader.as_mut().stop_sending(WT_SESSION_GONE);
                 self.writer.reset(WT_SESSION_GONE);
-                terminate(self.reading, &self.reader);
+                terminate(self.reading, &self.reader, fallback);
                 NextEventError::Read { source }
             }
             Failure::Malformed(error) => {
@@ -324,7 +326,7 @@ impl<'a, S: WebTransportConnection> Parts<'a, S> {
                     .as_mut()
                     .stop_sending(ErrorCode::H3_MESSAGE_ERROR);
                 self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
-                terminate(self.reading, &self.reader);
+                terminate(self.reading, &self.reader, fallback);
                 error
             }
         }
@@ -335,8 +337,9 @@ impl<'a, S: WebTransportConnection> Parts<'a, S> {
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     fn closed(&mut self, close: CloseSession) -> SessionEvent<'a, S> {
+        let fallback = panicked_state(&self.reader, self.writer);
         self.finish_in_response();
-        terminate(self.reading, &self.reader);
+        terminate(self.reading, &self.reader, fallback);
         SessionEvent::Closed(close)
     }
 
@@ -357,11 +360,12 @@ impl<'a, S: WebTransportConnection> Parts<'a, S> {
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     fn followed_close(&mut self, close: CloseSession) -> SessionEvent<'a, S> {
+        let fallback = panicked_state(&self.reader, self.writer);
         self.reader
             .as_mut()
             .stop_sending(ErrorCode::H3_MESSAGE_ERROR);
         self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
-        terminate(self.reading, &self.reader);
+        terminate(self.reading, &self.reader, fallback);
         SessionEvent::Closed(close)
     }
 
@@ -396,7 +400,7 @@ impl<'a, S: WebTransportConnection> Parts<'a, S> {
             Poll::Pending => {}
         }
         self.finish_in_response();
-        forget(self.reading, &self.reader);
+        forget(self.reading, &self.reader, SessionState::Established);
         *self.reading = Reading::AfterClose { close };
         self.after_close().await
     }

@@ -501,6 +501,23 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///     handle.lend_connection_with::<Mut<LocalSide>, (), _>((), (), |_| ());
     /// }
     /// ```
+    ///
+    /// Nor can `Quic` be borrowed mutably via `lend_connection_with`:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::{cell::RefCell, rc::Rc};
+    /// use hatate_connection::{
+    ///     ConnectionDriver, ConnectionHandle, LayerChoices,
+    ///     driver_declarations::Quic,
+    ///     test_support::MemoryLayer,
+    /// };
+    /// use nitori_driver::need::Mut;
+    ///
+    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// fn mutate_quic(handle: &ConnectionHandle<Shared>) {
+    ///     handle.lend_connection_with::<Mut<Quic<MemoryLayer>>, (), _>((), (), |_| ());
+    /// }
+    /// ```
     pub fn lend_connection_with<N, K, R>(
         &self,
         proof: N::Proof,

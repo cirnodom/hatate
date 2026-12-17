@@ -133,7 +133,7 @@ pub use session::{
     WriteCloseSessionCapsuleError,
 };
 #[doc(hidden)]
-pub use sessions::WebTransportAuthority;
+pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 
 /// The connection part of WebTransport over HTTP/3: SETTINGS_WT_ENABLED,
 /// and the session of the connection. It brings a driver part, which keeps
@@ -152,7 +152,8 @@ pub use sessions::WebTransportAuthority;
 /// use hatate_connection_datagram as dg;
 /// use hatate_connection_extended_connect as ext;
 /// use hatate_connection_web_transport::{
-///     Part, WebTransportAuthority, driver_declarations::WebTransportSessions,
+///     Part, WebTransportAuthority, WebTransportSessionsRemains,
+///     driver_declarations::WebTransportSessions,
 /// };
 /// use nitori_driver::need::Mut;
 ///
@@ -164,9 +165,9 @@ pub use sessions::WebTransportAuthority;
 /// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
 ///
 /// fn forge(handle: &ConnectionHandle<Shared>) {
-///     handle.lend_connection_with::<Mut<WebTransportSessions>, (), _>(
+///     handle.lend_connection_with::<Mut<WebTransportSessions>, WebTransportSessionsRemains, _>(
 ///         WebTransportAuthority(()),
-///         (),
+///         WebTransportAuthority(()),
 ///         |_| (),
 ///     );
 /// }

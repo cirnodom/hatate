@@ -29,7 +29,7 @@ impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
         let connection = self.connection_handle();
         let stream = self.id();
         lend_datagrams(connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+            ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
                 datagrams.declare(stream)?;
                 datagrams.receiver_held(stream);
                 Ok(())
@@ -68,7 +68,7 @@ impl<S: DatagramConnection> Clone for DatagramReceiver<S> {
     fn clone(&self) -> Self {
         let stream = self.stream;
         lend_datagrams(&self.connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+            ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
                 datagrams.receiver_held(stream);
             }
             ConnectionLoan::Ended(ended) => {
@@ -89,7 +89,7 @@ impl<S: DatagramConnection> Drop for DatagramReceiver<S> {
     fn drop(&mut self) {
         let stream = self.stream;
         lend_datagrams(&self.connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+            ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
                 datagrams.receiver_dropped(stream);
             }
             ConnectionLoan::Ended(ended) => {
@@ -114,8 +114,8 @@ impl<S: DatagramConnection> DatagramReceiver<S> {
         poll_fn(move |cx| {
             let stream = self.stream;
             lend_datagrams(&self.connection, |loan| match loan {
-                ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
-                    datagrams.poll_receive(stream, false, cx.waker())
+                ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
+                    datagrams.poll_receive(stream, cx.waker())
                 }
                 ConnectionLoan::Ended(ended) => ended.kept.poll_receive(stream),
             })

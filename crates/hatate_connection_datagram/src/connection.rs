@@ -6,7 +6,7 @@
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, LayerOf,
     SharedConnection,
-    driver_declarations::{LocalSide, PeerSide, Quic},
+    driver_declarations::{LocalSide, PeerSide},
     protocol::FindPartKept,
     quic::DatagramLayer,
 };
@@ -35,7 +35,6 @@ pub struct NoDatagramSemanticsError;
 pub type DatagramNeeds<T> = List![
     Mut<StreamDatagrams<LayerOf<<T as ConnectionComposition>::Choices>>>,
     Ref<PeerSide<T>>,
-    Ref<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>,
     Ref<LocalSide>
 ];
 
@@ -52,9 +51,6 @@ pub trait DatagramConnection:
             Driver: Lend<
                 RootOf<<Self::Composition as ConnectionComposition>::Driver>,
                 DatagramNeeds<Self::Composition>,
-            > + Lend<
-                RootOf<<Self::Composition as ConnectionComposition>::Driver>,
-                Mut<StreamDatagrams<LayerOf<Self::Choices>>>,
             >,
         >,
     >
@@ -68,9 +64,6 @@ where
     <S::Composition as ConnectionComposition>::Driver: Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
             DatagramNeeds<S::Composition>,
-        > + Lend<
-            RootOf<<S::Composition as ConnectionComposition>::Driver>,
-            Mut<StreamDatagrams<LayerOf<S::Choices>>>,
         >,
 {
 }
@@ -89,7 +82,7 @@ pub(crate) fn lend_datagrams<S: DatagramConnection, R>(
     ) -> R,
 ) -> R {
     connection.lend_connection_with::<DatagramNeeds<S::Composition>, StreamDatagramsRemains<LayerOf<S::Choices>>, _>(
-        list![DatagramAuthority::grant(), (), (), ()],
+        list![DatagramAuthority::grant(), (), ()],
         DatagramAuthority::grant(),
         op,
     )

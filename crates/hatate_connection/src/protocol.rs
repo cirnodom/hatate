@@ -23,10 +23,7 @@ use hatate_wire::{
 use iku_semantics::status::StatusCode;
 use nitori_driver::{
     id::{False, NumberEq, Numbered, True},
-    nitori_hetero::{
-        list::{At, FullList, List, List0, NonEmpty, for_list_shapes},
-        position::{In, Next},
-    },
+    nitori_hetero::list::{FullList, List, List0, NonEmpty, for_list_shapes},
 };
 use nitori_io::Value;
 
@@ -515,15 +512,151 @@ macro_rules! part_list_keeps {
 }
 for_list_shapes!(part_list_keeps);
 
+mod sealed {
+    use core::marker::PhantomData;
+    use nitori_driver::id::{False, True};
+    use nitori_driver::nitori_hetero::list::{
+        FullList, List1, List2, List3, List4, List5, List6, List7,
+    };
+
+    pub trait Sealed {}
+
+    impl Sealed for True {}
+    impl Sealed for False {}
+    impl<R> Sealed for super::NextSegment<R> {}
+    impl<H, I, Tail> Sealed for (H, I, Tail) {}
+
+    pub struct Slot0;
+    pub struct Slot1;
+    pub struct Slot2;
+    pub struct Slot3;
+    pub struct Slot4;
+    pub struct Slot5;
+    pub struct Slot6;
+    pub struct SlotNext<I>(PhantomData<I>);
+
+    /// Sealed element projection inside `KeptList`, replacing `nitori_hetero::list::At`
+    /// so external crates cannot forge list indices.
+    pub trait KeptSlot<Idx>: Sealed {
+        type Item;
+        fn slot(&self) -> &Self::Item;
+        fn slot_mut(&mut self) -> &mut Self::Item;
+    }
+
+    macro_rules! kept_slot_segment {
+        ($shape:ident, $tail_idx:tt, $all:tt, [$(($item:ident, $slot:ident, $idx:tt)),+]) => {
+            kept_slot_segment!(@head $shape, $tail_idx, $all);
+            $(
+                kept_slot_segment!(@arm $shape, $all, $item, $slot, $idx);
+            )+
+        };
+        (@head $shape:ident, $tail_idx:tt, [$($ty:ident),+]) => {
+            impl<$($ty,)+ R: FullList> Sealed for $shape<$($ty,)+ R> {}
+
+            impl<$($ty,)+ R: FullList + KeptSlot<I>, I> KeptSlot<SlotNext<I>> for $shape<$($ty,)+ R> {
+                type Item = R::Item;
+
+                fn slot(&self) -> &Self::Item {
+                    self.$tail_idx.slot()
+                }
+
+                fn slot_mut(&mut self) -> &mut Self::Item {
+                    self.$tail_idx.slot_mut()
+                }
+            }
+        };
+        (@arm $shape:ident, [$($ty:ident),+], $item:ident, $slot:ident, $idx:tt) => {
+            impl<$($ty,)+ R: FullList> KeptSlot<$slot> for $shape<$($ty,)+ R> {
+                type Item = $item;
+
+                fn slot(&self) -> &Self::Item {
+                    &self.$idx
+                }
+
+                fn slot_mut(&mut self) -> &mut Self::Item {
+                    &mut self.$idx
+                }
+            }
+        };
+    }
+
+    kept_slot_segment!(List1, 1, [A], [(A, Slot0, 0)]);
+    kept_slot_segment!(List2, 2, [A, B], [(A, Slot0, 0), (B, Slot1, 1)]);
+    kept_slot_segment!(
+        List3,
+        3,
+        [A, B, C],
+        [(A, Slot0, 0), (B, Slot1, 1), (C, Slot2, 2)]
+    );
+    kept_slot_segment!(
+        List4,
+        4,
+        [A, B, C, D],
+        [(A, Slot0, 0), (B, Slot1, 1), (C, Slot2, 2), (D, Slot3, 3)]
+    );
+    kept_slot_segment!(
+        List5,
+        5,
+        [A, B, C, D, E],
+        [
+            (A, Slot0, 0),
+            (B, Slot1, 1),
+            (C, Slot2, 2),
+            (D, Slot3, 3),
+            (E, Slot4, 4)
+        ]
+    );
+    kept_slot_segment!(
+        List6,
+        6,
+        [A, B, C, D, E, F],
+        [
+            (A, Slot0, 0),
+            (B, Slot1, 1),
+            (C, Slot2, 2),
+            (D, Slot3, 3),
+            (E, Slot4, 4),
+            (F, Slot5, 5)
+        ]
+    );
+    kept_slot_segment!(
+        List7,
+        7,
+        [A, B, C, D, E, F, G],
+        [
+            (A, Slot0, 0),
+            (B, Slot1, 1),
+            (C, Slot2, 2),
+            (D, Slot3, 3),
+            (E, Slot4, 4),
+            (F, Slot5, 5),
+            (G, Slot6, 6)
+        ]
+    );
+}
+
 /// The position of the protocol part `O` in a list of parts.
+///
+/// External crates cannot implement `PartPosition`:
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::protocol::PartPosition;
+///
+/// struct EvilList;
+/// struct EvilPart;
+///
+/// impl PartPosition<EvilPart> for EvilList {
+///     type Index = ();
+/// }
+/// ```
 #[doc(hidden)]
-pub trait PartPosition<O> {
+pub trait PartPosition<O>: sealed::Sealed {
     /// The part's index in the list and in lists lined up with it.
     type Index;
 }
 
 #[doc(hidden)]
-pub trait SegmentPosition<O> {
+pub trait SegmentPosition<O>: sealed::Sealed {
     type Index;
 }
 
@@ -531,7 +664,7 @@ pub trait SegmentPosition<O> {
 pub struct NextSegment<R>(core::marker::PhantomData<R>);
 
 impl<O, R: PartPosition<O>> SegmentPosition<O> for NextSegment<R> {
-    type Index = Next<R::Index>;
+    type Index = sealed::SlotNext<R::Index>;
 }
 
 impl<O, H, I, Tail> SegmentPosition<O> for (H, I, Tail)
@@ -543,8 +676,19 @@ where
     type Index = <<H::Number as NumberEq<O::Number>>::Out as MatchPosition<O, I, Tail>>::Index;
 }
 
+/// External crates cannot implement `MatchPosition`:
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::protocol::MatchPosition;
+///
+/// struct EvilBool;
+///
+/// impl<O, I, Tail> MatchPosition<O, I, Tail> for EvilBool {
+///     type Index = I;
+/// }
+/// ```
 #[doc(hidden)]
-pub trait MatchPosition<O, I, Tail> {
+pub trait MatchPosition<O, I, Tail>: sealed::Sealed {
     type Index;
 }
 
@@ -562,16 +706,16 @@ macro_rules! part_position {
         impl<O, $($part,)+ $rest: FullList> PartPosition<O>
             for $krate::list::$list<$($part,)+ $rest>
         where
-            part_position!(@positions $rest [0 1 2 3 4 5 6]; $($part),+): SegmentPosition<O>,
+            part_position!(@positions $rest [Slot0 Slot1 Slot2 Slot3 Slot4 Slot5 Slot6]; $($part),+): SegmentPosition<O>,
         {
             type Index = <part_position!(
-                @positions $rest [0 1 2 3 4 5 6]; $($part),+
+                @positions $rest [Slot0 Slot1 Slot2 Slot3 Slot4 Slot5 Slot6]; $($part),+
             ) as SegmentPosition<O>>::Index;
         }
     };
-    (@positions $rest:ident [$($unused:literal)*];) => { NextSegment<$rest> };
-    (@positions $rest:ident [$index:literal $($remaining:literal)*]; $head:ident $(, $part:ident)*) => {
-        ($head, In<$index>,
+    (@positions $rest:ident [$($unused:ident)*];) => { NextSegment<$rest> };
+    (@positions $rest:ident [$slot:ident $($remaining:ident)*]; $head:ident $(, $part:ident)*) => {
+        ($head, sealed::$slot,
             part_position!(@positions $rest [$($remaining)*]; $($part),*))
     };
 }
@@ -579,8 +723,29 @@ for_list_shapes!(part_position);
 
 /// Locates the kept record of protocol part `P` inside `Self::KeptList` at
 /// compile time (`FindPartKept`).
+///
+/// External crates cannot implement `FindPartKept` to forge kept records:
+///
+/// ```compile_fail,E0277
+/// use hatate_connection::{
+///     LayerChoices,
+///     protocol::{FindPartKept, PartKeeps},
+///     test_support::MemoryLayer,
+/// };
+/// use nitori_driver::nitori_hetero::list::List0;
+///
+/// struct EvilPart;
+/// impl PartKeeps<LayerChoices<MemoryLayer>> for EvilPart {}
+///
+/// impl FindPartKept<LayerChoices<MemoryLayer>, EvilPart> for List0 {
+///     fn get(_: &List0) -> &() { &() }
+///     fn get_mut(_: &mut List0) -> &mut () { unreachable!() }
+/// }
+/// ```
 #[doc(hidden)]
-pub trait FindPartKept<T: ConnectionComposition, P: PartKeeps<T>>: PartListKeeps<T> {
+pub trait FindPartKept<T: ConnectionComposition, P: PartKeeps<T>>:
+    PartListKeeps<T> + sealed::Sealed
+{
     /// Borrows `P::Kept` from `list`.
     fn get(list: &Self::KeptList) -> &P::Kept;
     /// Mutably borrows `P::Kept` from `list`.
@@ -591,15 +756,15 @@ impl<T, P, L> FindPartKept<T, P> for L
 where
     T: ConnectionComposition,
     P: PartKeeps<T>,
-    L: PartListKeeps<T> + PartPosition<P>,
-    L::KeptList: At<L::Index, Item = P::Kept>,
+    L: PartListKeeps<T> + PartPosition<P> + sealed::Sealed,
+    L::KeptList: sealed::KeptSlot<L::Index, Item = P::Kept>,
 {
     fn get(list: &Self::KeptList) -> &P::Kept {
-        list.at()
+        <L::KeptList as sealed::KeptSlot<L::Index>>::slot(list)
     }
 
     fn get_mut(list: &mut Self::KeptList) -> &mut P::Kept {
-        list.at_mut()
+        <L::KeptList as sealed::KeptSlot<L::Index>>::slot_mut(list)
     }
 }
 

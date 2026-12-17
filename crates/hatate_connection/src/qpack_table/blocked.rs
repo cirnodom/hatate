@@ -120,6 +120,14 @@ impl BlockedStreams {
         }
     }
 
+    /// Moves all blocked stream wakers into `out` to be woken once `Tree::Ended`
+    /// is settled.
+    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
+        for blocked in self.streams.drain(..) {
+            out.push(blocked.waker);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.streams.len()

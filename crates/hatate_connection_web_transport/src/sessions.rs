@@ -1,12 +1,14 @@
 //! The session of a connection, as the driver part of WebTransport keeps it
-//! on the connection node ([`WebTransportSessions`]).
-use hatate_connection::{protocol::StreamSide, quic::StreamId};
+//! on the connection node ([`WebTransportSessions`]) and outside the tree
+//! once ended ([`WebTransportSessionsRemains`]).
+use hatate_connection::{RemainsOfPart, protocol::StreamSide, quic::StreamId};
 use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use crate::SessionState;
 
-/// Authority proof granting external mutable access to [`WebTransportSessions`].
+/// Authority proof granting external mutable access to [`WebTransportSessions`]
+/// and [`WebTransportSessionsRemains`].
 #[derive(Clone, Copy)]
 pub struct WebTransportAuthority(());
 
@@ -36,6 +38,22 @@ impl ExternalAuthority for WebTransportSessions {
     type Authority = WebTransportAuthority;
 }
 
+/// What [`WebTransportSessions`] keeps outside the connection tree once the
+/// connection ends cleanly: the active session that had not yet been
+/// forgotten, if any. Not stable.
+#[derive(Debug, Default)]
+pub struct WebTransportSessionsRemains {
+    session: Option<KeptSession>,
+}
+
+impl ExternalAuthority for WebTransportSessionsRemains {
+    type Authority = WebTransportAuthority;
+}
+
+impl RemainsOfPart for WebTransportSessionsRemains {
+    type Part = crate::Part;
+}
+
 /// A session that was declared, and not rejected.
 #[derive(Debug)]
 struct KeptSession {
@@ -61,6 +79,58 @@ enum Phase {
 /// Another session is kept: the connection has at most one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AnotherSession;
+
+/// Maps a final response status code to the resulting [`SessionState`].
+pub(crate) fn state_for_final_response(status: StatusCode) -> SessionState {
+    if status.class() == StatusClass::Successful && !matches!(status.get(), 204..=206) {
+        SessionState::Established
+    } else {
+        SessionState::Rejected
+    }
+}
+
+fn session_state(session: Option<&KeptSession>, stream: StreamId) -> SessionState {
+    match session.filter(|session| session.stream == stream) {
+        Some(KeptSession {
+            phase: Phase::Declared,
+            ..
+        }) => SessionState::Declared,
+        Some(KeptSession {
+            phase: Phase::Established,
+            ..
+        }) => SessionState::Established,
+        None => SessionState::Rejected,
+    }
+}
+
+fn apply_final_response(
+    slot: &mut Option<KeptSession>,
+    stream: StreamId,
+    status: StatusCode,
+) -> bool {
+    let Some(session) = slot.as_mut().filter(|session| session.stream == stream) else {
+        return false;
+    };
+    if state_for_final_response(status) == SessionState::Established {
+        session.phase = Phase::Established;
+        return false;
+    }
+    *slot = None;
+    true
+}
+
+fn apply_released(slot: &mut Option<KeptSession>, stream: StreamId, side: StreamSide) {
+    let Some(session) = slot.as_mut().filter(|session| session.stream == stream) else {
+        return;
+    };
+    match side {
+        StreamSide::Receive => session.reader_held = false,
+        StreamSide::Send => session.writer_held = false,
+    }
+    if !session.reader_held && !session.writer_held {
+        *slot = None;
+    }
+}
 
 impl WebTransportSessions {
     /// No session.
@@ -109,21 +179,7 @@ impl WebTransportSessions {
     /// The state of the session on `stream`, which the application holds
     /// and did not see terminated: one that is not kept was rejected.
     pub(crate) fn state(&self, stream: StreamId) -> SessionState {
-        match self
-            .session
-            .as_ref()
-            .filter(|session| session.stream == stream)
-        {
-            Some(KeptSession {
-                phase: Phase::Declared,
-                ..
-            }) => SessionState::Declared,
-            Some(KeptSession {
-                phase: Phase::Established,
-                ..
-            }) => SessionState::Established,
-            None => SessionState::Rejected,
-        }
+        session_state(self.session.as_ref(), stream)
     }
 
     /// The final response of the request on `stream` was reached with
@@ -136,30 +192,21 @@ impl WebTransportSessions {
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
     /// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
     pub(crate) fn final_response(&mut self, stream: StreamId, status: StatusCode) -> bool {
-        let Some(session) = self.of(stream) else {
-            return false;
-        };
-        if status.class() == StatusClass::Successful && !matches!(status.get(), 204..=206) {
-            session.phase = Phase::Established;
-            return false;
-        }
-        self.session = None;
-        true
+        apply_final_response(&mut self.session, stream, status)
     }
 
     /// The application no longer holds the reader or the writer of the
     /// request stream `stream`, as `side` names it: a session on the stream
     /// is forgotten once it holds neither.
     pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
-        let Some(session) = self.of(stream) else {
-            return;
-        };
-        match side {
-            StreamSide::Receive => session.reader_held = false,
-            StreamSide::Send => session.writer_held = false,
-        }
-        if !session.reader_held && !session.writer_held {
-            self.session = None;
+        apply_released(&mut self.session, stream, side);
+    }
+
+    /// Extracts the active session record into [`WebTransportSessionsRemains`]
+    /// just before the connection tree is dropped.
+    pub(crate) fn take_remains(&mut self) -> WebTransportSessionsRemains {
+        WebTransportSessionsRemains {
+            session: self.session.take(),
         }
     }
 
@@ -168,6 +215,36 @@ impl WebTransportSessions {
         self.session
             .as_mut()
             .filter(|session| session.stream == stream)
+    }
+}
+
+impl WebTransportSessionsRemains {
+    /// The state of the retained session on `stream`, if any.
+    pub(crate) fn state(&self, stream: StreamId) -> SessionState {
+        session_state(self.session.as_ref(), stream)
+    }
+
+    /// Forgets the retained session on `stream` once terminated.
+    pub(crate) fn terminated(&mut self, stream: StreamId) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.stream == stream)
+        {
+            self.session = None;
+        }
+    }
+
+    /// Records a final response reached on `stream` after the connection ended,
+    /// returning whether it rejected a retained session.
+    pub(crate) fn final_response(&mut self, stream: StreamId, status: StatusCode) -> bool {
+        apply_final_response(&mut self.session, stream, status)
+    }
+
+    /// Records that the reader or writer of `stream` was released after the
+    /// connection ended, forgetting the session once neither end is held.
+    pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
+        apply_released(&mut self.session, stream, side);
     }
 }
 

@@ -18,11 +18,15 @@ fn bounds(datagrams: usize, bytes: usize) -> QueueBounds {
 }
 
 fn kept(stream_queue: QueueBounds, unclaimed: QueueBounds) -> Datagrams {
-    StreamDatagrams::new(DatagramDriverArgs {
-        stream_queue,
-        unclaimed,
-        sent_h3_datagram: true,
-    })
+    let (layer, _) = hatate_connection::test_support::memory_layers();
+    StreamDatagrams::new(
+        DatagramDriverArgs {
+            stream_queue,
+            unclaimed,
+            sent_h3_datagram: true,
+        },
+        layer,
+    )
 }
 
 fn default_kept() -> Datagrams {
@@ -155,11 +159,15 @@ fn moving_unclaimed_datagrams_drops_those_over_the_stream_queue() {
 
 #[test]
 fn without_the_setting_sent_every_datagram_is_dropped() {
-    let mut datagrams = StreamDatagrams::<MemoryLayer>::new(DatagramDriverArgs {
-        stream_queue: QueueBounds::default(),
-        unclaimed: QueueBounds::default(),
-        sent_h3_datagram: false,
-    });
+    let (layer, _) = hatate_connection::test_support::memory_layers();
+    let mut datagrams = StreamDatagrams::<MemoryLayer>::new(
+        DatagramDriverArgs {
+            stream_queue: QueueBounds::default(),
+            unclaimed: QueueBounds::default(),
+            sent_h3_datagram: false,
+        },
+        layer,
+    );
     datagrams.delivered(stream(0));
     receive(&mut datagrams, 0, b"a");
     receive(&mut datagrams, 1, b"b");

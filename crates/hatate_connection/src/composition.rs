@@ -15,7 +15,7 @@ use nitori_driver::{
     call::{Composition, PartsOf, RootOf},
     component::{ArgsOf, Build, Component, Part, PartList},
     composition,
-    driver::{Driver, Lend, Lent, OperateError},
+    driver::{Driver, Lend, Lent},
     export_needs,
     id::Numbered,
     need::{Mut, Need, Pos, View},
@@ -33,8 +33,8 @@ use crate::{
     headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartListKeeps, PartListStart, PartLocals, Selected, Selection, SettingList,
-        StartedParts, StreamSide, TrackRequestStreams, start_parts,
+        PartDriverArgs, PartListStart, PartLocals, Selected, Selection, SettingList, StartedParts,
+        StreamSide, TrackRequestStreams, start_parts,
     },
     qpack_table::{
         DecodeFailure, DecoderTable, HeadersFrame, QpackTables, QpackTablesOf, SectionToken,
@@ -47,9 +47,7 @@ use crate::{
         __nitori_CallKind_SendEncoderInstructions, Accept, AcceptRequests, Closer, LocalStreams,
         SendDecoderInstructions, SendEncoderInstructions,
     },
-    state::{
-        Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, PeerSummary, PeerView, Quic,
-    },
+    state::{Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, PeerView, Quic},
     structure::{
         __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler,
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
@@ -58,6 +56,9 @@ use crate::{
 };
 
 pub(crate) mod host;
+mod teardown;
+pub(crate) use teardown::EndedOutside;
+use teardown::Tree;
 
 #[derive(Numbered)]
 pub struct CoreTag;
@@ -259,51 +260,6 @@ struct CoreView<'a, T: ConnectionComposition> {
     tables: &'a mut QpackTablesOf<T::Choices>,
 }
 
-/// The state kept outside the live connection tree once the connection ends
-/// and the tree has been dropped.
-pub(crate) struct EndedOutside<T: ConnectionComposition> {
-    pub(crate) end: ConnectionEnd,
-    pub(crate) peer: PeerSummary<T>,
-    pub(crate) parts: <T::Protocol as PartListKeeps<T>>::KeptList,
-    pub(crate) unit: (),
-}
-
-impl<T: ConnectionComposition> EndedOutside<T> {
-    fn panicked() -> Self {
-        Self {
-            end: ConnectionEnd::Panicked,
-            peer: PeerSummary::empty(),
-            parts: <T::Protocol as PartListKeeps<T>>::empty_kept_list(),
-            unit: (),
-        }
-    }
-}
-
-/// Whether the connection tree is still running or has ended and been dropped.
-enum Tree<T: ConnectionComposition> {
-    Running(Driver<T::Driver>),
-    Ended(EndedOutside<T>),
-}
-
-/// Wakes the driving future when dropped armed: an operation unwound through
-/// the driver, so the driving future wakes on its next turn to finish with
-/// [`ConnectionEnd::Panicked`] unless a handle entry tears down the tree first.
-struct UnwindNotice<'a>(Option<&'a Waker>);
-
-impl UnwindNotice<'_> {
-    fn disarm(self) {
-        core::mem::forget(self);
-    }
-}
-
-impl Drop for UnwindNotice<'_> {
-    fn drop(&mut self) {
-        if let Some(outer) = self.0 {
-            outer.wake_by_ref();
-        }
-    }
-}
-
 /// A connection: the driver of an HTTP/3 connection with type choices `T`,
 /// which is a future that completes with how the connection ended.
 ///
@@ -331,6 +287,9 @@ impl Drop for UnwindNotice<'_> {
 /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
 pub struct ConnectionDriver<T: ConnectionComposition> {
     tree: Tree<T>,
+    /// Underlying QUIC layer handle retained until teardown so `teardown_panicked`
+    /// can close it and wake any in-flight `open_request()` futures.
+    layer: Option<LayerOf<T::Choices>>,
     /// The settings the protocol parts put in this endpoint's SETTINGS.
     local_settings: hatate_wire::settings::set::Settings<SettingList<T>>,
     role: Role,
@@ -402,6 +361,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         } = start_parts::<T>(local, role);
         Self {
             local_settings: settings.table,
+            layer: Some(layer.clone()),
             tree: Tree::Running(Driver::new(
                 StoppedClock,
                 ConnectionStart::new(layer, role, config.qpack, settings.frame),
@@ -477,111 +437,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// The role of this endpoint.
     pub(crate) const fn role(&self) -> Role {
         self.role
-    }
-
-    /// How the connection ended, if its tree has already been torn down.
-    ///
-    /// Note that if an earlier driver entry panicked and no entry has run since,
-    /// this returns `None` until the next `&mut` probe tears the tree down. For
-    /// handle operations, prefer [`ConnectionHandle::end`](crate::ConnectionHandle::end).
-    #[doc(hidden)]
-    pub const fn end(&self) -> Option<&ConnectionEnd> {
-        match &self.tree {
-            Tree::Running(_) => None,
-            Tree::Ended(outside) => Some(&outside.end),
-        }
-    }
-
-    /// Probes liveness if the tree is still running, tearing it down on an
-    /// earlier panic, and returns how the connection ended if it did.
-    pub(crate) fn end_mut(&mut self) -> Option<&ConnectionEnd> {
-        self.check_liveness();
-        self.end()
-    }
-
-    fn check_liveness(&mut self) {
-        if matches!(self.tree, Tree::Running(_)) {
-            let _ = self.try_enter(|_| ());
-        }
-    }
-
-    /// Enters the live driver with `op`, arming [`UnwindNotice`] so a panic in
-    /// `op` wakes the driving future, and tears down the tree if the driver
-    /// reports an earlier panic or end.
-    fn enter_driver<R>(
-        &mut self,
-        op: impl FnOnce(&mut Driver<T::Driver>) -> Result<R, OperateError>,
-    ) -> Option<R> {
-        let Tree::Running(driver) = &mut self.tree else {
-            return None;
-        };
-        let notice = UnwindNotice(self.outer.as_ref());
-        let out = op(driver);
-        notice.disarm();
-        match out {
-            Ok(value) => Some(value),
-            Err(OperateError::Panicked | OperateError::Ended) => {
-                self.teardown_panicked();
-                None
-            }
-        }
-    }
-
-    /// Drops the live tree after an earlier panic and wakes any tasks waiting
-    /// on the end of the connection. Component `Drop` implementations wake any
-    /// remaining task wakers inside the tree.
-    fn teardown_panicked(&mut self) {
-        if matches!(self.tree, Tree::Ended(_)) {
-            return;
-        }
-        self.outer = None;
-        self.tree = Tree::Ended(EndedOutside::panicked());
-        self.wake_enders();
-    }
-
-    /// Wakes all waiters, extracts the peer summary and per-part kept records,
-    /// and drops the live tree cleanly.
-    fn teardown_clean(&mut self, end: ConnectionEnd) {
-        if !matches!(self.tree, Tree::Running(_)) {
-            return;
-        }
-        let Some(peer) = self.try_enter(|core| {
-            core.incoming.wake_all();
-            core.tables.wake_blocked();
-            core.peer.take_summary()
-        }) else {
-            return;
-        };
-        self.wake_enders();
-        if Self::TRACKS {
-            <T::Protocol as TrackRequestStreams<T>>::connection_ended(self);
-        }
-        if !matches!(self.tree, Tree::Running(_)) {
-            return;
-        }
-        let parts = <T::Protocol as PartListKeeps<T>>::take_kept_list(self);
-        if !matches!(self.tree, Tree::Running(_)) {
-            return;
-        }
-        self.outer = None;
-        self.tree = Tree::Ended(EndedOutside {
-            end,
-            peer,
-            parts,
-            unit: (),
-        });
-    }
-
-    /// Ensures the tree has been torn down and returns mutable access to the
-    /// outside state retained after ending.
-    pub(crate) fn ended_outside_mut(&mut self) -> &mut EndedOutside<T> {
-        if matches!(self.tree, Tree::Running(_)) {
-            self.teardown_panicked();
-        }
-        match &mut self.tree {
-            Tree::Ended(outside) => outside,
-            Tree::Running(_) => unreachable!("teardown_panicked sets Tree::Ended"),
-        }
     }
 
     /// Runs `op` on the components of the connection node the driver's own
@@ -975,7 +830,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             if let Some(goaway) = core.peer.goaway {
                 return Err(RequestLayerError::Goaway { goaway });
             }
-            Ok(core.quic.layer.clone())
+            Ok(core.quic.layer().clone())
         }) {
             return result;
         }
@@ -1021,10 +876,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return;
         }
         let closed = self.try_enter(|core| {
-            core.quic.layer.close(ErrorCode::H3_INTERNAL_ERROR);
+            core.quic.layer().close(ErrorCode::H3_INTERNAL_ERROR);
         });
         if closed.is_some() {
-            self.teardown_clean(ConnectionEnd::DriverDropped);
+            let _ = self.teardown_clean(ConnectionEnd::DriverDropped);
         }
     }
 }
@@ -1111,9 +966,9 @@ impl<T: ConnectionComposition> Future for ConnectionDriver<T> {
             }
             Poll::Pending => match this.take_end() {
                 Some(end) => {
-                    this.teardown_clean(end.clone());
+                    let actual = this.teardown_clean(end);
                     this.completed = true;
-                    Poll::Ready(end)
+                    Poll::Ready(actual)
                 }
                 None => Poll::Pending,
             },

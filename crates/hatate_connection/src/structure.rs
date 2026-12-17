@@ -49,24 +49,34 @@ impl<T> Numbered for Connection<T> {
 /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
 pub struct ConnectionStart<T: ConnectionComposition> {
     pub(crate) layer: Option<LayerOf<T::Choices>>,
+    layer_for_parts: LayerOf<T::Choices>,
     pub(crate) role: Role,
     pub(crate) settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     pub(crate) qpack: Option<QpackConfig<crate::EncoderPolicyOf<T::Choices>>>,
 }
 
 impl<T: ConnectionComposition> ConnectionStart<T> {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         layer: LayerOf<T::Choices>,
         role: Role,
         qpack: QpackConfig<crate::EncoderPolicyOf<T::Choices>>,
         settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     ) -> Self {
+        let layer_for_parts = layer.clone();
         Self {
             layer: Some(layer),
+            layer_for_parts,
             role,
             qpack: Some(qpack),
             settings,
         }
+    }
+
+    /// Clones the QUIC layer for root component constructors of extension
+    /// driver parts; not stable.
+    #[doc(hidden)]
+    pub fn layer_clone(&self) -> LayerOf<T::Choices> {
+        self.layer_for_parts.clone()
     }
 }
 

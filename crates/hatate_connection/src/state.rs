@@ -23,6 +23,27 @@ use crate::{
 pub struct QuicTag;
 
 /// The layer of QUIC the connection runs on, and the role of this endpoint.
+///
+/// External callers cannot access the underlying QUIC layer via `Ref<Quic<Y>>`:
+///
+/// ```compile_fail,E0624
+/// use std::{cell::RefCell, rc::Rc};
+/// use hatate_connection::{
+///     ConnectionDriver, ConnectionHandle, LayerChoices,
+///     driver_declarations::Quic,
+///     test_support::MemoryLayer,
+/// };
+/// use nitori_driver::need::Ref;
+///
+/// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+/// fn leak(handle: &ConnectionHandle<Shared>) {
+///     handle.lend_connection::<Ref<Quic<MemoryLayer>>, (), _>(|loan| {
+///         if let hatate_connection::ConnectionLoan::Live(quic) = loan {
+///             let _ = quic.layer();
+///         }
+///     });
+/// }
+/// ```
 pub struct Quic<Y> {
     pub(crate) layer: Y,
     pub(crate) role: Role,
@@ -37,12 +58,15 @@ impl<Y> Quic<Y> {
         Self { layer, role }
     }
 
-    /// The layer of QUIC the connection runs on. For the driver parts of
-    /// extensions; not stable.
-    ///
-    /// A layer is cloned to be used after the borrow of the component ends.
+    /// The layer of QUIC the connection runs on, for crate-internal operations.
+    pub(crate) const fn layer(&self) -> &Y {
+        &self.layer
+    }
+
+    /// The layer of QUIC the connection runs on, for driver-internal calls of
+    /// extension parts that hold `Mut<Quic<Y>>`; not stable.
     #[doc(hidden)]
-    pub const fn layer(&self) -> &Y {
+    pub const fn layer_mut(&mut self) -> &Y {
         &self.layer
     }
 
@@ -51,6 +75,26 @@ impl<Y> Quic<Y> {
     #[doc(hidden)]
     pub const fn role(&self) -> Role {
         self.role
+    }
+
+    /// Read-only datagram frame limits advertised by the layer. For extensions;
+    /// not stable.
+    #[doc(hidden)]
+    pub fn datagram_frame_limits(&self) -> crate::quic::DatagramFrameLimits
+    where
+        Y: crate::quic::DatagramLayer,
+    {
+        self.layer.datagram_frame_limits()
+    }
+
+    /// Whether the peer advertised `reset_stream_at`. For extensions; not
+    /// stable.
+    #[doc(hidden)]
+    pub fn peer_advertises_reset_stream_at(&self) -> bool
+    where
+        Y: crate::quic::ResetStreamAtLayer,
+    {
+        self.layer.peer_advertises_reset_stream_at()
     }
 }
 
@@ -160,9 +204,10 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
     }
 
     /// Extracts the peer's settings and identifiers to keep outside the tree
-    /// after it ends, and wakes every task waiting for the peer's SETTINGS.
-    pub(crate) fn take_summary(&mut self) -> PeerSummary<T> {
-        self.wake_settings_waiters();
+    /// after it ends, and moves every waiting task's waker into `out` to be
+    /// woken once `Tree::Ended` is settled.
+    pub(crate) fn take_summary_and_wakers(&mut self, out: &mut Vec<Waker>) -> PeerSummary<T> {
+        out.append(&mut self.settings_wakers);
         PeerSummary {
             settings: self.settings.take(),
             goaway: self.goaway,
@@ -512,6 +557,12 @@ impl<Y: QuicLayer> Incoming<Y> {
         for waker in self.wakers.drain(..) {
             waker.wake();
         }
+    }
+
+    /// Moves all waiting task wakers into `out` to be woken once `Tree::Ended`
+    /// is settled.
+    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
+        out.append(&mut self.wakers);
     }
 
     /// Whether the request stream `stream` waits in the queue for the

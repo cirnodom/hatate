@@ -231,6 +231,8 @@ pub struct RequestStreamReader<S: SharedConnection> {
     /// A field section is being read: set while a read waits in one, so that
     /// a read dropped there is found.
     reading_section: bool,
+    /// The final response status code read on this stream (client only), if any.
+    final_response: Option<iku_semantics::status::StatusCode>,
     /// Tells the peer's QPACK encoder, when dropped, that the stream is no
     /// longer read; disarmed when the stream ended or the connection fails.
     cancellation: CancelOnDrop<S>,
@@ -293,6 +295,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             request_method: None,
             method_slot: None,
             reading_section: false,
+            final_response: None,
         }
     }
 
@@ -324,6 +327,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     #[doc(hidden)]
     pub const fn past_head(&self) -> bool {
         !matches!(self.stage, Stage::Head)
+    }
+
+    /// The final response status code read on this stream, if a client reader
+    /// has already read one. For extensions; not stable.
+    #[doc(hidden)]
+    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        self.final_response
     }
 
     /// The next frame of the message, or `None` when the stream ended at a

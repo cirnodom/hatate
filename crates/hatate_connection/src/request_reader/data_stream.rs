@@ -143,6 +143,13 @@ impl<S: SharedConnection> DataStreamReader<S> {
         self.reader.connection_handle()
     }
 
+    /// The final response status code read on this stream, if a client reader
+    /// has already read one. For extensions; not stable.
+    #[doc(hidden)]
+    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        self.reader.final_response_status()
+    }
+
     /// The data stream: the DATA frames of the message as one stream, to the
     /// end of the content (see [the type](Self)). It borrows this reader,
     /// and allocates nothing.

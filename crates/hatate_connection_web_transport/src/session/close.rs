@@ -16,7 +16,10 @@ use nitori_codec::{EncodeOn, Widen};
 use nitori_io::{Combine, KnownLen, Write};
 use snafu::{ResultExt as _, Snafu};
 
-use super::{ConnectWriter, InactiveSessionError, Parts, SendErrorOf, Session, terminate};
+use super::{
+    ConnectWriter, InactiveSessionError, Parts, SendErrorOf, Session, SessionState, panicked_state,
+    terminate,
+};
 use crate::connection::WebTransportConnection;
 
 /// A WT_CLOSE_SESSION capsule, written whole as the payload of one DATA
@@ -221,7 +224,7 @@ impl<S: WebTransportConnection> Session<S> {
         let parts = self.parts();
         // [draft §6]: sending the capsule terminates the session; the close
         // does, from its start.
-        terminate(parts.reading, &parts.reader);
+        terminate(parts.reading, &parts.reader, SessionState::Established);
         let mut write = CapsuleWrite::new(parts);
         write
             .writer()
@@ -313,9 +316,10 @@ impl<'a, S: WebTransportConnection> CapsuleWrite<'a, S> {
 impl<S: WebTransportConnection> Drop for CapsuleWrite<'_, S> {
     fn drop(&mut self) {
         if let Some(mut parts) = self.parts.take() {
+            let fallback = panicked_state(&parts.reader, parts.writer);
             parts.writer.reset(WT_SESSION_GONE);
             parts.reader.as_mut().stop_sending(WT_SESSION_GONE);
-            terminate(parts.reading, &parts.reader);
+            terminate(parts.reading, &parts.reader, fallback);
         }
     }
 }

@@ -56,9 +56,10 @@
 ///
 /// # What a protocol part provides
 ///
-/// Besides the type of the part, which implements
+/// Besides the type of the part, which implements `#[derive(Numbered)]`,
 /// [`protocol::Part`](crate::protocol::Part),
-/// [`PartStart`](crate::protocol::PartStart) and
+/// [`PartStart`](crate::protocol::PartStart),
+/// [`PartKeeps`](crate::protocol::PartKeeps) and
 /// [`Selection`](crate::protocol::Selection), a hidden macro of the same name
 /// at the same path (`pub use __my_part_entry as Part;`): it is called with
 /// `[next] [state]` and calls `next! { state [ext { decls } [driver]] }`,

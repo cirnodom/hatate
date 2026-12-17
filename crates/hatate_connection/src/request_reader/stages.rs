@@ -184,6 +184,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                     .unwrap_or(MethodClass::Other);
                 self.content = response_content(method, status, section.length);
                 self.stage = Stage::Content;
+                self.final_response = Some(status);
                 // The final response, which the parts that track the
                 // request streams learn with its status: a request without
                 // datagram semantics that has datagrams is aborted ([RFC
