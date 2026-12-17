@@ -69,7 +69,7 @@ enum SendEndState {
 /// read or wrote a stream that failed: the stream failed because of that.
 pub(crate) fn connection_ended<S: SharedConnection>(shared: &S) -> Option<ConnectionEndedError> {
     shared
-        .with(|driver| driver.end().cloned())
+        .with(|driver| driver.end_mut().cloned())
         .map(|end| ConnectionEndedError { end })
 }
 

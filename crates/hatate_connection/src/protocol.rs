@@ -21,7 +21,13 @@ use hatate_wire::{
     },
 };
 use iku_semantics::status::StatusCode;
-use nitori_driver::nitori_hetero::list::{FullList, List, NonEmpty, for_list_shapes};
+use nitori_driver::{
+    id::{False, NumberEq, Numbered, True},
+    nitori_hetero::{
+        list::{At, FullList, List, List0, NonEmpty, for_list_shapes},
+        position::{In, Next},
+    },
+};
 use nitori_io::Value;
 
 /// A choice of implementations and a list of protocol parts.
@@ -38,11 +44,11 @@ pub trait ConnectionComposition: Sized + 'static {
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
                        + 'static,
         > + TrackRequestStreams<Self>
+        + PartListKeeps<Self>
         + 'static;
     /// The composition of the driver: the driver parts of HTTP/3 and those
     /// the protocol parts bring, which [`composition!`](crate::composition!)
     /// writes.
-    #[doc(hidden)]
     type Driver: crate::composition::DriverComposition<Self>;
 }
 
@@ -421,6 +427,181 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
 
 /// HTTP/3 itself keeps nothing of the request streams beyond the core.
 impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
+
+/// What a protocol part keeps outside the connection's tree once the
+/// connection ends (`PartKeeps`).
+///
+/// Parts that need no state outside the tree once it is dropped rely on the
+/// default `Kept = ()` and empty [`take_kept`](Self::take_kept). Parts that
+/// retain per-part records outside the tree (such as queued datagrams for
+/// active receivers) specify a `Kept` type implementing
+/// [`RemainsOfPart`](crate::RemainsOfPart) and extract it just before the live
+/// tree is dropped.
+pub trait PartKeeps<T: ConnectionComposition> {
+    /// The record this part keeps outside the tree once the connection ends.
+    type Kept: Default + 'static = ();
+
+    /// Extracts the record to keep outside the tree just before the live tree
+    /// is dropped.
+    fn take_kept(_driver: &mut ConnectionDriver<T>) -> Self::Kept {
+        Default::default()
+    }
+}
+
+/// HTTP/3 itself keeps no extension record outside the tree; the core's peer
+/// summary is kept directly by the connection driver.
+impl<T: ConnectionComposition> PartKeeps<T> for Http {}
+
+/// What the protocol parts of a list keep outside the connection's tree once
+/// the connection ends, in protocol order (`PartListKeeps`).
+#[doc(hidden)]
+pub trait PartListKeeps<T: ConnectionComposition>: List {
+    /// The per-part kept records in protocol order.
+    type KeptList: List + 'static;
+
+    /// Extracts each part's kept record just before the live tree is dropped.
+    fn take_kept_list(driver: &mut ConnectionDriver<T>) -> Self::KeptList;
+
+    /// Builds default kept records for every part after a panic dropped the
+    /// tree before extraction could run.
+    fn empty_kept_list() -> Self::KeptList;
+}
+
+impl<T: ConnectionComposition> PartListKeeps<T> for List0 {
+    type KeptList = List0;
+
+    fn take_kept_list(_driver: &mut ConnectionDriver<T>) -> Self::KeptList {
+        List0
+    }
+
+    fn empty_kept_list() -> Self::KeptList {
+        List0
+    }
+}
+
+macro_rules! part_list_keeps {
+    (empty $empty:path) => {};
+    (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
+     ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
+        impl<
+            T: ConnectionComposition,
+            $head: PartKeeps<T>,
+            $($ty: PartKeeps<T>,)*
+            $r: FullList + PartListKeeps<T>,
+        > PartListKeeps<T> for $krate::list::$shape<$head, $($ty,)* $r>
+        where
+            $r::KeptList: FullList,
+            $krate::list::$shape<$head::Kept, $($ty::Kept,)* $r::KeptList>: List + 'static,
+        {
+            type KeptList = $krate::list::$shape<$head::Kept, $($ty::Kept,)* $r::KeptList>;
+
+            fn take_kept_list(driver: &mut ConnectionDriver<T>) -> Self::KeptList {
+                $krate::list::$shape(
+                    $head::take_kept(driver),
+                    $($ty::take_kept(driver),)*
+                    $r::take_kept_list(driver),
+                )
+            }
+
+            fn empty_kept_list() -> Self::KeptList {
+                $krate::list::$shape(
+                    Default::default(),
+                    $(<$ty::Kept as Default>::default(),)*
+                    $r::empty_kept_list(),
+                )
+            }
+        }
+    };
+}
+for_list_shapes!(part_list_keeps);
+
+/// The position of the protocol part `O` in a list of parts.
+#[doc(hidden)]
+pub trait PartPosition<O> {
+    /// The part's index in the list and in lists lined up with it.
+    type Index;
+}
+
+#[doc(hidden)]
+pub trait SegmentPosition<O> {
+    type Index;
+}
+
+#[doc(hidden)]
+pub struct NextSegment<R>(core::marker::PhantomData<R>);
+
+impl<O, R: PartPosition<O>> SegmentPosition<O> for NextSegment<R> {
+    type Index = Next<R::Index>;
+}
+
+impl<O, H, I, Tail> SegmentPosition<O> for (H, I, Tail)
+where
+    O: Numbered,
+    H: Numbered<Number: NumberEq<O::Number>>,
+    <H::Number as NumberEq<O::Number>>::Out: MatchPosition<O, I, Tail>,
+{
+    type Index = <<H::Number as NumberEq<O::Number>>::Out as MatchPosition<O, I, Tail>>::Index;
+}
+
+#[doc(hidden)]
+pub trait MatchPosition<O, I, Tail> {
+    type Index;
+}
+
+impl<O, I, Tail> MatchPosition<O, I, Tail> for True {
+    type Index = I;
+}
+
+impl<O, I, Tail: SegmentPosition<O>> MatchPosition<O, I, Tail> for False {
+    type Index = Tail::Index;
+}
+
+macro_rules! part_position {
+    (empty $list:path) => {};
+    (segment $krate:ident::list::$list:ident; $rest:ident $tail:ident; $(($part:ident $value:ident))+) => {
+        impl<O, $($part,)+ $rest: FullList> PartPosition<O>
+            for $krate::list::$list<$($part,)+ $rest>
+        where
+            part_position!(@positions $rest [0 1 2 3 4 5 6]; $($part),+): SegmentPosition<O>,
+        {
+            type Index = <part_position!(
+                @positions $rest [0 1 2 3 4 5 6]; $($part),+
+            ) as SegmentPosition<O>>::Index;
+        }
+    };
+    (@positions $rest:ident [$($unused:literal)*];) => { NextSegment<$rest> };
+    (@positions $rest:ident [$index:literal $($remaining:literal)*]; $head:ident $(, $part:ident)*) => {
+        ($head, In<$index>,
+            part_position!(@positions $rest [$($remaining)*]; $($part),*))
+    };
+}
+for_list_shapes!(part_position);
+
+/// Locates the kept record of protocol part `P` inside `Self::KeptList` at
+/// compile time (`FindPartKept`).
+#[doc(hidden)]
+pub trait FindPartKept<T: ConnectionComposition, P: PartKeeps<T>>: PartListKeeps<T> {
+    /// Borrows `P::Kept` from `list`.
+    fn get(list: &Self::KeptList) -> &P::Kept;
+    /// Mutably borrows `P::Kept` from `list`.
+    fn get_mut(list: &mut Self::KeptList) -> &mut P::Kept;
+}
+
+impl<T, P, L> FindPartKept<T, P> for L
+where
+    T: ConnectionComposition,
+    P: PartKeeps<T>,
+    L: PartListKeeps<T> + PartPosition<P>,
+    L::KeptList: At<L::Index, Item = P::Kept>,
+{
+    fn get(list: &Self::KeptList) -> &P::Kept {
+        list.at()
+    }
+
+    fn get_mut(list: &mut Self::KeptList) -> &mut P::Kept {
+        list.at_mut()
+    }
+}
 
 macro_rules! track_request_streams {
     (empty $empty:path) => {

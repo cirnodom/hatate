@@ -35,7 +35,7 @@ use super::{
     RequestStreamReader, Stage, fault::Fault, frame::Payload, input::known_head,
 };
 use crate::{
-    HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
+    ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
     codeless::{Codeless, StoppedOnDrop},
     error::StreamReadError,
     protocol::{ReadRequest, Selected, WireParts},
@@ -138,11 +138,9 @@ impl<S: SharedConnection> DataStreamReader<S> {
         self.reader.id()
     }
 
-    /// The connection of the stream, for a protocol part to reach its
-    /// driver part from the reader. Not stable.
-    #[doc(hidden)]
-    pub const fn shared_connection(&self) -> &S {
-        self.reader.shared_connection()
+    /// The connection handle of this request stream.
+    pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
+        self.reader.connection_handle()
     }
 
     /// The data stream: the DATA frames of the message as one stream, to the

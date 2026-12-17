@@ -209,11 +209,6 @@ impl<S: WebTransportConnection> Session<S> {
     /// be finished after it; the session is terminated by all but the
     /// first.
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
     #[doc(alias = "WT_CLOSE_SESSION")]
@@ -256,11 +251,6 @@ impl<S: WebTransportConnection> Session<S> {
     /// [`RequestDrainError`]: the session is not established or was
     /// terminated, or the capsule could not be written, which terminates
     /// the session.
-    ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
     ///
     /// [draft §4.7]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.7
     /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame

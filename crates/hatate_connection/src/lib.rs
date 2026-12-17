@@ -18,6 +18,7 @@ mod clock;
 mod codeless;
 mod composition;
 mod config;
+mod entry;
 pub mod error;
 mod handle;
 mod head;
@@ -54,18 +55,19 @@ pub mod test_support;
 /// What [`composition!`] writes for [`Http`].
 #[doc(hidden)]
 pub use crate::__http_part_entry as Http;
-pub use composition::ConnectionDriver;
+pub use composition::{ConnectionDriver, DriverComposition, Http3};
 pub use config::{
     ConnectionChoices, ConnectionConfig, EncoderPolicyOf, EncoderTableStorageOf, LayerChoices,
     LayerOf, QpackConfig,
 };
+pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,
     RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
 pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
-pub use protocol::ConnectionComposition;
+pub use protocol::{ConnectionComposition, PartKeeps};
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
     BuildHeaders, Data, DataFrames, DataFramesSource, DataPayload, DataStream, DataStreamReader,

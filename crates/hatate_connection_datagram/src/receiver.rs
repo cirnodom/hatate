@@ -2,11 +2,12 @@
 use core::future::{Future, poll_fn};
 
 use hatate_connection::{
-    LayerOf, RequestStreamReader,
+    ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamReader,
     quic::{DatagramLayer, StreamId},
 };
+use nitori_driver::nitori_hetero::list_pat;
 
-use crate::connection::{DatagramConnection, NoDatagramSemanticsError, declare, with_datagrams};
+use crate::connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams};
 
 /// Takes the receiver of HTTP datagrams of a request stream from its reader.
 pub trait DatagramReceiveExt<S: DatagramConnection> {
@@ -19,22 +20,28 @@ pub trait DatagramReceiveExt<S: DatagramConnection> {
     /// [`NoDatagramSemanticsError`]: the request reached its final response
     /// without them.
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     fn datagram_receiver(&self) -> Result<DatagramReceiver<S>, NoDatagramSemanticsError>;
 }
 
 impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
     fn datagram_receiver(&self) -> Result<DatagramReceiver<S>, NoDatagramSemanticsError> {
-        let shared = self.shared_connection();
+        let connection = self.connection_handle();
         let stream = self.id();
-        declare(shared, stream, |loan| loan.datagrams.receiver_held(stream))?;
+        lend_datagrams(connection, |loan| match loan {
+            ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+                datagrams.declare(stream)?;
+                datagrams.receiver_held(stream);
+                Ok(())
+            }
+            ConnectionLoan::Ended(ended) => {
+                ended.kept.declare(stream)?;
+                ended.kept.receiver_held(stream);
+                Ok(())
+            }
+        })?;
         Ok(DatagramReceiver {
-            shared: shared.clone(),
+            connection: connection.clone(),
             stream,
         })
     }
@@ -53,16 +60,23 @@ impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
 ///
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub struct DatagramReceiver<S: DatagramConnection> {
-    shared: S,
+    connection: ConnectionHandle<S>,
     stream: StreamId,
 }
 
 impl<S: DatagramConnection> Clone for DatagramReceiver<S> {
     fn clone(&self) -> Self {
         let stream = self.stream;
-        with_datagrams(&self.shared, |_, loan| loan.datagrams.receiver_held(stream));
+        lend_datagrams(&self.connection, |loan| match loan {
+            ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+                datagrams.receiver_held(stream);
+            }
+            ConnectionLoan::Ended(ended) => {
+                ended.kept.receiver_held(stream);
+            }
+        });
         Self {
-            shared: self.shared.clone(),
+            connection: self.connection.clone(),
             stream,
         }
     }
@@ -74,9 +88,13 @@ impl<S: DatagramConnection> Clone for DatagramReceiver<S> {
 impl<S: DatagramConnection> Drop for DatagramReceiver<S> {
     fn drop(&mut self) {
         let stream = self.stream;
-        self.shared.with(|driver| {
-            // A driver that cannot be entered is not used any more.
-            S::lend_datagrams(driver, |loan| loan.datagrams.receiver_dropped(stream))
+        lend_datagrams(&self.connection, |loan| match loan {
+            ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+                datagrams.receiver_dropped(stream);
+            }
+            ConnectionLoan::Ended(ended) => {
+                ended.kept.receiver_dropped(stream);
+            }
         });
     }
 }
@@ -89,19 +107,17 @@ impl<S: DatagramConnection> DatagramReceiver<S> {
     ///
     /// The future is cancel safe: one dropped before it completed takes no
     /// datagram.
-    ///
-    /// # Panics
-    ///
-    /// When polled after an earlier entry of the driver of the connection
-    /// panicked, as every operation of its handles does.
     pub fn receive(
         &self,
     ) -> impl Future<Output = Option<<LayerOf<S::Choices> as DatagramLayer>::ReceivedDatagram>> + '_
     {
         poll_fn(move |cx| {
-            with_datagrams(&self.shared, |state, loan| {
-                loan.datagrams
-                    .poll_receive(self.stream, state.end.is_some(), cx.waker())
+            let stream = self.stream;
+            lend_datagrams(&self.connection, |loan| match loan {
+                ConnectionLoan::Live(list_pat![datagrams, _, _, _]) => {
+                    datagrams.poll_receive(stream, false, cx.waker())
+                }
+                ConnectionLoan::Ended(ended) => ended.kept.poll_receive(stream),
             })
         })
     }

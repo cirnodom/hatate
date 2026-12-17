@@ -74,8 +74,9 @@
 /// `use $crate::declarations::*;` of a module that holds only those
 /// re-exports, not of the root module of its package. A handle reaches the components of its driver part
 /// by borrowing them from the connection node: a handle does it with
-/// `ConnectionHandle::with_driver`, which gives it the driver, and
-/// `ConnectionDriver::lend` on that.
+/// [`ConnectionHandle::lend_connection`](crate::ConnectionHandle::lend_connection)
+/// and
+/// [`ConnectionHandle::lend_connection_with`](crate::ConnectionHandle::lend_connection_with).
 ///
 /// # Mistakes the compiler reports
 ///

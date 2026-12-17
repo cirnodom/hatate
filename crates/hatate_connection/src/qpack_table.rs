@@ -351,6 +351,12 @@ impl<P, S: EncoderStore> QpackTables<P, S> {
     }
 }
 
+impl<P, S> Drop for QpackTables<P, S> {
+    fn drop(&mut self) {
+        self.blocked.wake_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;

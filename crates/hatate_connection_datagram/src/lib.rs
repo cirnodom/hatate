@@ -150,19 +150,50 @@ use hatate_wire::{
     },
 };
 use hatate_wire_datagram::H3Datagram;
+use nitori_driver::id::Numbered;
 
 pub use connection::NoDatagramSemanticsError;
 #[doc(hidden)]
-pub use connection::{DatagramConnection, DatagramLoan};
+pub use connection::{DatagramConnection, DatagramNeeds};
 #[doc(hidden)]
 pub use driver::DatagramDriverArgs;
 pub use receiver::{DatagramReceiveExt, DatagramReceiver};
 pub use sender::{DatagramLimits, DatagramSendExt, DatagramSender, SendHttpDatagramError};
+#[doc(hidden)]
+pub use streams::{DatagramAuthority, StreamDatagramsRemains};
 
 /// The connection part of HTTP Datagrams: SETTINGS_H3_DATAGRAM, and the
 /// datagrams of the request streams. It brings a driver part, which receives
 /// the datagrams. It adds no request form: it may follow any part.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// External callers cannot forge [`DatagramAuthority`] to borrow
+/// [`StreamDatagrams`](driver_declarations::StreamDatagrams) or
+/// [`StreamDatagramsRemains`] mutably via
+/// [`ConnectionHandle::lend_connection_with`](hatate_connection::ConnectionHandle::lend_connection_with):
+///
+/// ```compile_fail,E0423
+/// use std::{cell::RefCell, rc::Rc};
+/// use hatate_connection::{
+///     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+/// };
+/// use hatate_connection_datagram::{
+///     DatagramAuthority, Part, StreamDatagramsRemains, driver_declarations::StreamDatagrams,
+/// };
+/// use nitori_driver::need::Mut;
+///
+/// struct Mine;
+/// hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+/// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
+///
+/// fn forge(handle: &ConnectionHandle<Shared>) {
+///     handle.lend_connection_with::<Mut<StreamDatagrams<MemoryLayer>>, StreamDatagramsRemains<MemoryLayer>, _>(
+///         DatagramAuthority(()),
+///         DatagramAuthority(()),
+///         |_| (),
+///     );
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Numbered)]
 pub struct Part;
 
 /// What `hatate_connection::composition!` writes for HTTP Datagrams: the

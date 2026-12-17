@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Connection, ConnectionStart},
-    protocol::{StreamSide, TrackRequestStreams},
+    protocol::{PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
 use hatate_connection_datagram::driver_declarations::StreamDatagrams;
@@ -117,3 +117,5 @@ impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part {
         false
     }
 }
+
+impl<T: ConnectionComposition> PartKeeps<T> for crate::Part {}

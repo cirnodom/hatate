@@ -29,10 +29,11 @@
 #![warn(missing_docs)]
 
 use hatate_wire_extended_connect::EnableConnectProtocol;
+use nitori_driver::id::Numbered;
 
 /// The connection part that contributes the extended CONNECT request form
 /// and SETTINGS_ENABLE_CONNECT_PROTOCOL. It brings no driver part.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Numbered)]
 pub struct Part;
 
 /// What `hatate_connection::composition!` writes for extended CONNECT: the
@@ -71,7 +72,7 @@ pub use control::*;
 use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
     ConnectionComposition, ConnectionHandle, Http, SharedConnection,
-    protocol::{Fold, PartStart, Selection},
+    protocol::{Fold, PartKeeps, PartStart, Selection},
 };
 use hatate_wire::{
     Role,
@@ -89,6 +90,9 @@ impl<T: hatate_connection::ConnectionComposition>
     hatate_connection::protocol::TrackRequestStreams<T> for Part
 {
 }
+
+/// Extended CONNECT keeps no record outside the connection tree once ended.
+impl<T: ConnectionComposition> PartKeeps<T> for Part {}
 
 /// A server fills the slot of SETTINGS_ENABLE_CONNECT_PROTOCOL from
 /// [`Settings`]; a client leaves it empty, for a client's setting has no

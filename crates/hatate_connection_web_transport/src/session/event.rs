@@ -554,11 +554,6 @@ impl<S: WebTransportConnection> Session<S> {
     /// stream failed, or the stream is malformed, for which the session
     /// resets it.
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
     /// [draft §5.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.4
     /// [draft §5.6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.6

@@ -150,6 +150,26 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
         }
     }
 
+    /// Borrows the peer's recorded settings and identifiers as a [`PeerView`].
+    pub(crate) const fn view(&self) -> PeerView<'_, T> {
+        PeerView {
+            settings: self.settings.as_ref(),
+            goaway: self.goaway,
+            max_push_id: self.max_push_id,
+        }
+    }
+
+    /// Extracts the peer's settings and identifiers to keep outside the tree
+    /// after it ends, and wakes every task waiting for the peer's SETTINGS.
+    pub(crate) fn take_summary(&mut self) -> PeerSummary<T> {
+        self.wake_settings_waiters();
+        PeerSummary {
+            settings: self.settings.take(),
+            goaway: self.goaway,
+            max_push_id: self.max_push_id,
+        }
+    }
+
     /// Notes that the task of `waker` waits for the peer's SETTINGS frame,
     /// unless it is noted already.
     pub(crate) fn keep_settings_waker(&mut self, waker: &Waker) {
@@ -170,6 +190,48 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
     pub(crate) fn wake_settings_waiters(&mut self) {
         for waker in self.settings_wakers.drain(..) {
             waker.wake();
+        }
+    }
+}
+
+impl<T: crate::ConnectionComposition> Drop for PeerSide<T> {
+    fn drop(&mut self) {
+        self.wake_settings_waiters();
+    }
+}
+
+/// A borrowed read-only view of the peer's recorded settings and identifiers,
+/// whether from [`PeerSide`] while live or from [`PeerSummary`] once ended.
+pub(crate) struct PeerView<'a, T: crate::ConnectionComposition> {
+    pub(crate) settings: Option<&'a Settings<SettingList<T>>>,
+    pub(crate) goaway: Option<GoawayId>,
+    pub(crate) max_push_id: Option<PushId>,
+}
+
+/// The peer's settings and control-stream identifiers kept outside the
+/// connection tree once the connection has ended.
+pub(crate) struct PeerSummary<T: crate::ConnectionComposition> {
+    settings: Option<Settings<SettingList<T>>>,
+    goaway: Option<GoawayId>,
+    max_push_id: Option<PushId>,
+}
+
+impl<T: crate::ConnectionComposition> PeerSummary<T> {
+    /// An empty summary for a connection whose tree was lost to a panic.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            settings: None,
+            goaway: None,
+            max_push_id: None,
+        }
+    }
+
+    /// Borrows the retained settings and identifiers as a [`PeerView`].
+    pub(crate) const fn view(&self) -> PeerView<'_, T> {
+        PeerView {
+            settings: self.settings.as_ref(),
+            goaway: self.goaway,
+            max_push_id: self.max_push_id,
         }
     }
 }
@@ -472,5 +534,11 @@ impl<Y: QuicLayer> Incoming<Y> {
                 Poll::Pending
             }
         }
+    }
+}
+
+impl<Y: QuicLayer> Drop for Incoming<Y> {
+    fn drop(&mut self) {
+        self.wake_all();
     }
 }

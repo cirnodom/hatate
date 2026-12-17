@@ -31,9 +31,11 @@ use iku_semantics::{
     target::MissingAuthorityError,
 };
 use iku_uri::Authority;
+use nitori_driver::id::Numbered;
 use snafu::Snafu;
 
 /// HTTP's three request forms, with the policies needed for forwarding.
+#[derive(Numbered)]
 pub struct Http;
 /// The corresponding semantic heads after removing indexing policies.
 pub struct PlainHttp;

@@ -12,7 +12,7 @@ use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
     error::ConnectionError,
-    protocol::{StreamSide, TrackRequestStreams},
+    protocol::{PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
 use iku_semantics::status::StatusCode;
@@ -28,7 +28,10 @@ use nitori_driver::{
     part,
 };
 
-use crate::{QueueBounds, streams::StreamDatagrams};
+use crate::{
+    QueueBounds,
+    streams::{StreamDatagrams, StreamDatagramsRemains},
+};
 
 #[cfg(test)]
 mod tests;
@@ -191,6 +194,18 @@ impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part {
 
     fn connection_ended(driver: &mut ConnectionDriver<T>) {
         with_datagrams(driver, |datagrams| datagrams.connection_ended());
+    }
+}
+
+impl<T: LendsStreamDatagrams> PartKeeps<T> for crate::Part {
+    type Kept = StreamDatagramsRemains<LayerOf<T::Choices>>;
+
+    fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
+        with_datagrams(driver, |datagrams| {
+            datagrams.connection_ended();
+            datagrams.take_remains()
+        })
+        .unwrap_or_default()
     }
 }
 

@@ -11,13 +11,25 @@ use core::task::{Poll, Waker};
 
 use bytes::Buf;
 use hatate_connection::{
+    RemainsOfPart,
     protocol::StreamSide,
     quic::{DatagramLayer, StreamId},
 };
 use hatate_wire_datagram::{ReadDatagramError, read_datagram};
-use nitori_driver::id::Numbered;
+use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds};
+
+/// Authority proof granting external mutable access to [`StreamDatagrams`] and
+/// [`StreamDatagramsRemains`].
+#[derive(Clone, Copy)]
+pub struct DatagramAuthority(());
+
+impl DatagramAuthority {
+    pub(crate) const fn grant() -> Self {
+        Self(())
+    }
+}
 
 #[derive(Numbered)]
 pub struct StreamDatagramsTag;
@@ -56,6 +68,102 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
 
 impl<Y: DatagramLayer> Numbered for StreamDatagrams<Y> {
     type Number = <StreamDatagramsTag as Numbered>::Number;
+}
+
+impl<Y: DatagramLayer> ExternalAuthority for StreamDatagrams<Y> {
+    type Authority = DatagramAuthority;
+}
+
+impl<Y: DatagramLayer> Drop for StreamDatagrams<Y> {
+    fn drop(&mut self) {
+        self.connection_ended();
+    }
+}
+
+/// What [`StreamDatagrams`] keeps outside the connection tree once the
+/// connection ends: queued datagrams for streams that still have active
+/// [`DatagramReceiver`](crate::DatagramReceiver) handles, and records of streams
+/// judged without datagram semantics.
+pub struct StreamDatagramsRemains<Y: DatagramLayer> {
+    streams: BTreeMap<StreamId, KeptStream<Y::ReceivedDatagram>>,
+}
+
+struct KeptStream<D> {
+    queue: Queue<D>,
+    receivers: usize,
+    without_semantics: bool,
+}
+
+impl<D> KeptStream<D> {
+    fn done(&self) -> bool {
+        !self.without_semantics && (self.queue.is_empty() || self.receivers == 0)
+    }
+}
+
+impl<Y: DatagramLayer> Default for StreamDatagramsRemains<Y> {
+    fn default() -> Self {
+        Self {
+            streams: BTreeMap::new(),
+        }
+    }
+}
+
+impl<Y: DatagramLayer> ExternalAuthority for StreamDatagramsRemains<Y> {
+    type Authority = DatagramAuthority;
+}
+
+impl<Y: DatagramLayer> RemainsOfPart for StreamDatagramsRemains<Y> {
+    type Part = crate::Part;
+}
+
+impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
+    /// Checks whether the stream was already judged without datagram semantics
+    /// before the connection ended.
+    pub(crate) fn declare(&self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
+        if self
+            .streams
+            .get(&stream)
+            .is_some_and(|kept| kept.without_semantics)
+        {
+            Err(NoDatagramSemanticsError)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Increments the active receiver count for `stream` if retained outside
+    /// the tree.
+    pub(crate) fn receiver_held(&mut self, stream: StreamId) {
+        if let Some(kept) = self.streams.get_mut(&stream) {
+            kept.receivers += 1;
+        }
+    }
+
+    /// Decrements the active receiver count for `stream` and forgets its
+    /// retained queue once no receiver remains.
+    pub(crate) fn receiver_dropped(&mut self, stream: StreamId) {
+        if let Some(kept) = self.streams.get_mut(&stream) {
+            kept.receivers = kept.receivers.saturating_sub(1);
+            if kept.done() {
+                self.streams.remove(&stream);
+            }
+        }
+    }
+
+    /// Drains the next queued datagram retained for `stream`, returning `None`
+    /// once its queue is empty.
+    pub(crate) fn poll_receive(&mut self, stream: StreamId) -> Poll<Option<Y::ReceivedDatagram>> {
+        let Some(kept) = self.streams.get_mut(&stream) else {
+            return Poll::Ready(None);
+        };
+        if let Some(payload) = kept.queue.pop_front() {
+            if kept.done() {
+                self.streams.remove(&stream);
+            }
+            return Poll::Ready(Some(payload));
+        }
+        Poll::Ready(None)
+    }
 }
 
 /// What the connection keeps of one request stream the application took
@@ -528,6 +636,33 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         for tracked in self.streams.values_mut() {
             tracked.wake_receivers();
         }
+    }
+
+    /// Extracts streams with active receivers and queued datagrams (or recorded
+    /// without-semantics judgements) into [`StreamDatagramsRemains`] just
+    /// before the connection tree is dropped.
+    pub(crate) fn take_remains(&mut self) -> StreamDatagramsRemains<Y> {
+        let mut streams = BTreeMap::new();
+        for (stream, mut tracked) in core::mem::take(&mut self.streams) {
+            tracked.wake_receivers();
+            let without_semantics = tracked.semantics == Semantics::Without;
+            let keep_queue = tracked.receivers > 0 && !tracked.queue.is_empty();
+            if keep_queue || without_semantics {
+                streams.insert(
+                    stream,
+                    KeptStream {
+                        queue: if keep_queue {
+                            tracked.queue
+                        } else {
+                            Queue::new()
+                        },
+                        receivers: tracked.receivers,
+                        without_semantics,
+                    },
+                );
+            }
+        }
+        StreamDatagramsRemains { streams }
     }
 
     fn forget_if_done(&mut self, stream: StreamId) {

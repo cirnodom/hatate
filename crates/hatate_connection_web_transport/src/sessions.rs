@@ -2,9 +2,19 @@
 //! on the connection node ([`WebTransportSessions`]).
 use hatate_connection::{protocol::StreamSide, quic::StreamId};
 use iku_semantics::status::{StatusClass, StatusCode};
-use nitori_driver::id::Numbered;
+use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use crate::SessionState;
+
+/// Authority proof granting external mutable access to [`WebTransportSessions`].
+#[derive(Clone, Copy)]
+pub struct WebTransportAuthority(());
+
+impl WebTransportAuthority {
+    pub(crate) const fn grant() -> Self {
+        Self(())
+    }
+}
 
 /// The WebTransport session of a connection, as the driver part of
 /// WebTransport keeps it on the connection node: at most one, for flow
@@ -20,6 +30,10 @@ use crate::SessionState;
 pub struct WebTransportSessions {
     /// The session of the connection, if there is one.
     session: Option<KeptSession>,
+}
+
+impl ExternalAuthority for WebTransportSessions {
+    type Authority = WebTransportAuthority;
 }
 
 /// A session that was declared, and not rejected.

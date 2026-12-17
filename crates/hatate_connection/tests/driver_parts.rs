@@ -18,7 +18,7 @@ use std::{
 };
 
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, ConnectionLoan, Http, LayerChoices,
     driver_declarations::{PeerSide, Quic},
     error::{ConnectionEnd, ConnectionError},
     test_support::{MemoryLayer, memory_layers},
@@ -64,6 +64,7 @@ mod probe {
     };
 
     /// A protocol part that adds nothing to HTTP/3 but a driver part.
+    #[derive(Numbered)]
     pub struct Probe;
 
     /// The settings the probe claims: none.
@@ -78,6 +79,8 @@ mod probe {
     }
 
     impl<T: ConnectionComposition> hatate_connection::protocol::TrackRequestStreams<T> for Probe {}
+
+    impl<T: ConnectionComposition> hatate_connection::protocol::PartKeeps<T> for Probe {}
 
     /// What the host gives the probe: a value for its driver part, and
     /// nothing for its settings.
@@ -268,8 +271,9 @@ type Shared = Rc<RefCell<ConnectionDriver<Probed>>>;
 
 /// What the handle reads of the probe's component.
 fn probe(handle: &ConnectionHandle<Shared>) -> Option<(u32, bool)> {
-    handle.with_driver(|driver| {
-        driver.lend::<Ref<ProbeState>, _>(|state| (state.value, state.started))
+    handle.lend_connection::<Ref<ProbeState>, (), _>(|loan| match loan {
+        ConnectionLoan::Live(state) => Some((state.value, state.started)),
+        ConnectionLoan::Ended(_) => None,
     })
 }
 
@@ -336,7 +340,7 @@ fn run_with_settings(local: ProbeLocal) -> (ConnectionDriver<Probed>, Option<Con
     );
     let (mut end, mut client_end) = (None, None);
     for round in 0..12 {
-        if round == 10 {
+        if round == 10 && end.is_none() {
             // The probe has no event of its own to wake a call that waits.
             let waker = server
                 .lend::<Mut<ProbeState>, _>(|state| state.waker.take())

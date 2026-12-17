@@ -3,8 +3,8 @@
 use core::{fmt, pin::Pin};
 
 use hatate_connection::{
-    DataStreamReader, FinishRequestStreamError, LayerOf, RequestStreamReader, RequestStreamWriter,
-    SharedConnection,
+    ConnectionLoan, DataStreamReader, FinishRequestStreamError, LayerOf, RequestStreamReader,
+    RequestStreamWriter, SharedConnection,
     error::ConnectionEndedError,
     quic::{
         BidirectionalStream, DatagramLayer as _, ReceiveError, ResetStreamAtLayer as _, SendError,
@@ -19,9 +19,10 @@ use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
 use hatate_wire_web_transport::{WT_SESSION_GONE, WtEnabled};
 use iku_web_transport::{CloseSession, CloseSessionHeader};
+use nitori_driver::nitori_hetero::list_pat;
 use snafu::{IntoError as _, ResultExt as _, Snafu};
 
-use crate::connection::{WebTransportConnection, with_sessions};
+use crate::connection::{WebTransportConnection, lend_sessions};
 
 mod close;
 mod event;
@@ -352,11 +353,6 @@ impl<S: WebTransportConnection> Session<S> {
     /// stops the client from sending on it, with H3_MESSAGE_ERROR
     /// ([draft §3.1]) or with H3_REQUEST_REJECTED ([draft §5.1]).
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
@@ -374,29 +370,28 @@ impl<S: WebTransportConnection> Session<S> {
             reader: request.receive.past_head(),
             writer: request.send.past_head(),
         };
-        let shared = request.send.shared_connection().clone();
-        let checked = shared.with(|driver| {
-            if let Some(end) = driver.end() {
-                return Err(Refusal::ConnectionEnded(ConnectionEndedError {
-                    end: end.clone(),
-                }));
-            }
-            let sent_h3_datagram = driver
-                .local_settings()
+        let connection = request.send.connection_handle().clone();
+        let sent_h3_datagram = connection.with_local_settings(|settings| {
+            settings
                 .find::<H3Datagram>()
-                .is_some_and(|setting| setting.enabled());
-            S::lend_sessions(driver, |loan| {
-                let role = loan.quic.role();
+                .is_some_and(|setting| setting.enabled())
+        });
+        let checked = lend_sessions(&connection, |loan| match loan {
+            ConnectionLoan::Ended(ended) => Err(Refusal::ConnectionEnded(ConnectionEndedError {
+                end: ended.end,
+            })),
+            ConnectionLoan::Live(list_pat![sessions, peer, quic]) => {
+                let role = quic.role();
                 if !extended_connect {
                     return Err(Refusal::NotExtendedConnect);
                 }
                 if past_head.final_response(role) {
                     return Err(Refusal::FinalResponseReached);
                 }
-                let Some(peer) = loan.peer.settings() else {
+                let Some(peer) = peer.settings() else {
                     return Err(Refusal::SettingsPending);
                 };
-                let layer = loan.quic.layer();
+                let layer = quic.layer();
                 let wt_enabled = peer.find::<WtEnabled>().is_some_and(|s| s.enabled());
                 let h3_datagram = peer.find::<H3Datagram>().is_some_and(|s| s.enabled());
                 let max_datagram_frame_size = layer.datagram_frame_limits().peer > 0;
@@ -445,13 +440,10 @@ impl<S: WebTransportConnection> Session<S> {
                         }
                     }
                 }
-                loan.sessions
+                sessions
                     .declare(stream)
                     .map_err(|_| Refusal::AnotherSession(role))
-            })
-            // invariant: the driver can be entered unless an earlier entry
-            // panicked, which the handles leave the host to heed.
-            .expect("the connection panicked earlier")
+            }
         });
         if let Err(refusal) = checked {
             return Err(match refusal {
@@ -506,7 +498,11 @@ impl<S: WebTransportConnection> Session<S> {
                 .map(|receiver| (sender, receiver))
         });
         let Ok((datagram_sender, datagram_receiver)) = datagrams else {
-            with_sessions(&shared, |loan| loan.sessions.withdraw(stream));
+            lend_sessions(&connection, |loan| {
+                if let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan {
+                    sessions.withdraw(stream);
+                }
+            });
             return error::FinalResponseReachedSnafu {
                 request: BidirectionalStream {
                     receive: reader,
@@ -535,19 +531,16 @@ impl<S: WebTransportConnection> Session<S> {
     /// terminated stays where it was: established, or still declared or
     /// rejected when the application finished or aborted its CONNECT stream
     /// before or after a rejection ([`finish`](Self::finish),
-    /// [`abort`](Self::abort)).
-    ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
+    /// [`abort`](Self::abort)). Once the connection tree ends, an
+    /// unterminated session reports [`SessionState::Rejected`].
     pub fn state(&self) -> SessionState {
         if let Some(state) = self.reading.terminated() {
             return state;
         }
         let stream = self.id();
-        with_sessions(self.reader.shared_connection(), |loan| {
-            loan.sessions.state(stream)
+        lend_sessions(self.reader.connection_handle(), |loan| match loan {
+            ConnectionLoan::Live(list_pat![sessions, _, _]) => sessions.state(stream),
+            ConnectionLoan::Ended(_) => SessionState::Rejected,
         })
     }
 
@@ -564,11 +557,6 @@ impl<S: WebTransportConnection> Session<S> {
     /// [`close`](Self::close), [`request_drain`](Self::request_drain)), so
     /// that their boundaries and the rules of their ending
     /// ([draft §6]) hold. `None` as well once the session is terminated.
-    ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub fn connect_stream(self: Pin<&mut Self>) -> Option<ConnectStream<'_, S>> {
@@ -605,11 +593,6 @@ impl<S: WebTransportConnection> Session<S> {
     /// [`RequestStreamWriter::finish`] does (a server that wrote no final
     /// response included); the session is terminated all the same.
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub fn finish(self: Pin<&mut Self>) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
         self.check_not_terminated()?;
@@ -640,11 +623,6 @@ impl<S: WebTransportConnection> Session<S> {
     ///
     /// [`TerminatedSessionError`]: the session was terminated, and its
     /// stream was ended already.
-    ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
     ///
     /// [draft §3.3]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.3
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
@@ -735,10 +713,13 @@ fn forget<S: WebTransportConnection>(
         return state;
     }
     let stream = reader.id();
-    with_sessions(reader.shared_connection(), |loan| {
-        let state = loan.sessions.state(stream);
-        loan.sessions.terminated(stream);
-        state
+    lend_sessions(reader.connection_handle(), |loan| match loan {
+        ConnectionLoan::Live(list_pat![sessions, _, _]) => {
+            let state = sessions.state(stream);
+            sessions.terminated(stream);
+            state
+        }
+        ConnectionLoan::Ended(_) => SessionState::Rejected,
     })
 }
 

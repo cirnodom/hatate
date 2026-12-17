@@ -52,7 +52,7 @@ pub use data_frame_writer::{DataFrameWriter, DataFramesSink, WriteDataFrame};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
-    ConnectionDriver, Headers, LayerOf, PseudoHeaders, SharedConnection,
+    ConnectionDriver, ConnectionHandle, Headers, LayerOf, PseudoHeaders, SharedConnection,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
     message::{SendEnd, SendFailure},
@@ -260,7 +260,7 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 pub struct RequestStreamWriter<S: SharedConnection> {
-    shared: S,
+    connection: ConnectionHandle<S>,
     id: StreamId,
     role: Role,
     /// The sending end of the stream, until the stream is given up.
@@ -289,7 +289,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         let id = send.stream_id();
         Self {
             send: SendEnd::new(send, &shared),
-            shared,
+            connection: ConnectionHandle::new(shared),
             id,
             role,
             checks: Checks::new(role),
@@ -305,11 +305,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         self.id
     }
 
-    /// The connection of the stream, for a protocol part to reach its
-    /// driver part from the writer. Not stable.
-    #[doc(hidden)]
-    pub const fn shared_connection(&self) -> &S {
-        &self.shared
+    /// The connection handle of this request stream.
+    pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
+        &self.connection
     }
 
     /// Whether the writer is past the head of its message: a server's
@@ -346,7 +344,8 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         let id = self.id;
         if ConnectionDriver::<S::Composition>::TRACKS
             && self
-                .shared
+                .connection
+                .shared()
                 .with(|driver| driver.take_stream_abort(id, StreamSide::Send))
         {
             self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
@@ -408,7 +407,11 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         }
         // Do not consume an application's one-shot source after the
         // connection has ended. The driver checks again before encoding.
-        if let Some(end) = self.shared.with(|driver| driver.end().cloned()) {
+        if let Some(end) = self
+            .connection
+            .shared()
+            .with(|driver| driver.end_mut().cloned())
+        {
             return Err(ConnectionEndedError { end }.into());
         }
         // Finish reading the source before checking the whole section.
@@ -439,7 +442,8 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             let id = self.id;
             if ConnectionDriver::<S::Composition>::TRACKS
                 && self
-                    .shared
+                    .connection
+                    .shared()
                     .with(|driver| driver.final_response(id, StreamSide::Send, response.value))
             {
                 self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
@@ -451,7 +455,8 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             _ => None,
         };
         let (frame, token) = self
-            .shared
+            .connection
+            .shared()
             .with(|driver| driver.encode_headers(self.id, headers))
             .map_err(|error| match error {
                 EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
@@ -463,11 +468,10 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                     WriteRequestStreamError::PayloadTooLong { length }
                 }
             })?;
-        let mut rollback = RollbackHeadersOnDrop::new(&self.shared, self.id, token);
-        let stream = self
-            .send
-            .begin()
-            .map_err(|failure| failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))?;
+        let mut rollback = RollbackHeadersOnDrop::new(self.connection.shared(), self.id, token);
+        let stream = self.send.begin().map_err(|failure| {
+            failure.into_error::<_, WriteRequestStreamError<_>>(self.connection.shared())
+        })?;
         if let (Role::Client, Some(class), Some(slot)) = (self.role, class, &self.method) {
             // The reader of the response needs it as soon as the response
             // comes, which may be before this write completes.
@@ -489,7 +493,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                 if !matches!(failure, SendFailure::Abandoned) {
                     self.send.complete();
                 }
-                Err(failure.into_error::<_, WriteRequestStreamError<_>>(&self.shared))
+                Err(failure.into_error::<_, WriteRequestStreamError<_>>(self.connection.shared()))
             }
         }
     }
@@ -581,7 +585,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                 }
             })?;
         let stream = self.send.begin().map_err(|failure| {
-            failure.into_error::<_, WriteRequestStreamError<_, _, E>>(&self.shared)
+            failure.into_error::<_, WriteRequestStreamError<_, _, E>>(self.connection.shared())
         })?;
         match stream.encode_unpin(frame).await {
             Ok(_) => {
@@ -592,7 +596,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                 // The stream cannot be written any more.
                 self.send.complete();
                 Err(var_int_failure(source)
-                    .into_error::<_, WriteRequestStreamError<_, _, E>>(&self.shared))
+                    .into_error::<_, WriteRequestStreamError<_, _, E>>(self.connection.shared()))
             }
             Err(EncodeFrameError::ShortPayload { source }) => {
                 Err(WriteRequestStreamError::PayloadLength { source })
@@ -628,7 +632,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             return Err(FinishRequestStreamError::DatagramWithoutSemantics);
         }
         let Self {
-            shared,
+            connection,
             send,
             stage,
             ..
@@ -639,7 +643,8 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         if stage == Stage::Head {
             return Err(FinishRequestStreamError::Incomplete);
         }
-        send.finish().map_err(|failure| failure.into_error(&shared))
+        send.finish()
+            .map_err(|failure| failure.into_error(connection.shared()))
     }
 
     /// Abandons the sending end of the stream with `code` ([RFC 9000 §3.5]),

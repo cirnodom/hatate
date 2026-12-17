@@ -55,7 +55,7 @@ pub use frame::{
 pub use released::ReleasedReceiveStream;
 
 use crate::{
-    ConnectionDriver, LayerOf, SharedConnection,
+    ConnectionDriver, ConnectionHandle, LayerOf, SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::StreamReadError,
     head::MalformedMessageError,
@@ -211,7 +211,7 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 pub struct RequestStreamReader<S: SharedConnection> {
-    shared: S,
+    connection: ConnectionHandle<S>,
     id: StreamId,
     role: Role,
     /// What the reader has of the stream.
@@ -283,7 +283,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     fn with_input(shared: S, id: StreamId, role: Role, input: Input<LayerOf<S::Choices>>) -> Self {
         Self {
             cancellation: CancelOnDrop::new(shared.clone(), id),
-            shared,
+            connection: ConnectionHandle::new(shared),
             id,
             role,
             input,
@@ -312,11 +312,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         self.id
     }
 
-    /// The connection of the stream, for a protocol part to reach its
-    /// driver part from the reader. Not stable.
-    #[doc(hidden)]
-    pub const fn shared_connection(&self) -> &S {
-        &self.shared
+    /// The connection handle of this request stream.
+    pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
+        &self.connection
     }
 
     /// Whether the reader is past the head of its message: a client's
@@ -504,7 +502,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             io.done();
         }
         let error = breach.connection_error();
-        self.shared.with(|driver| driver.fail(error));
+        self.connection.shared().with(|driver| driver.fail(error));
         breach.into_error()
     }
 
@@ -536,7 +534,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         //
         // [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
         self.cancellation.cancel_now();
-        match (connection_ended(&self.shared), source) {
+        match (connection_ended(self.connection.shared()), source) {
             (Some(ended), _) => ended.into(),
             (None, Some(source)) => source.into(),
             // The failure was reported by an earlier read.
@@ -554,7 +552,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         let id = self.id;
         if ConnectionDriver::<S::Composition>::TRACKS
             && self
-                .shared
+                .connection
+                .shared()
                 .with(|driver| driver.take_stream_abort(id, StreamSide::Receive))
         {
             self.stop(hatate_wire_datagram::H3_DATAGRAM_ERROR);

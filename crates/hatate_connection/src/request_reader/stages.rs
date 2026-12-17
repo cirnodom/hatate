@@ -193,7 +193,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                 let id = self.id;
                 if ConnectionDriver::<S::Composition>::TRACKS
                     && self
-                        .shared
+                        .connection
+                        .shared()
                         .with(|driver| driver.final_response(id, StreamSide::Receive, status))
                 {
                     self.stop_sending(hatate_wire_datagram::H3_DATAGRAM_ERROR);
@@ -265,7 +266,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             return Err(ReadRequestStreamError::Failed);
         };
         self.reading_section = true;
-        let read = read_section(&self.shared, self.id, frames, decode).await;
+        let read = read_section(self.connection.shared(), self.id, frames, decode).await;
         self.reading_section = false;
         read.map_err(|fault| self.section_failed(fault))
     }

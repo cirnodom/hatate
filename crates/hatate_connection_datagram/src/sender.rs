@@ -2,15 +2,16 @@
 //! why one could not be sent ([`SendHttpDatagramError`]).
 use bytes::{Bytes, BytesMut};
 use hatate_connection::{
-    LayerOf, RequestStreamWriter,
-    error::ConnectionEndedError,
+    ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamWriter,
+    error::{ConnectionEnd, ConnectionEndedError},
     quic::{DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError, StreamId},
 };
 use hatate_wire_datagram::{Datagram, QuarterStreamId, write_datagram};
+use nitori_driver::nitori_hetero::list_pat;
 use sakuya_var_int::VarIntField;
 use snafu::{ResultExt as _, Snafu};
 
-use crate::connection::{DatagramConnection, NoDatagramSemanticsError, declare, with_datagrams};
+use crate::connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams};
 
 /// Takes the sender of HTTP datagrams of a request stream from its writer.
 pub trait DatagramSendExt<S: DatagramConnection> {
@@ -23,22 +24,26 @@ pub trait DatagramSendExt<S: DatagramConnection> {
     /// [`NoDatagramSemanticsError`]: the request reached its final response
     /// without them.
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError>;
 }
 
 impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
     fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError> {
-        let shared = self.shared_connection();
+        let connection = self.connection_handle();
         let stream = self.id();
-        let layer = declare(shared, stream, |loan| loan.quic.layer().clone())?;
+        let layer = lend_datagrams(connection, |loan| match loan {
+            ConnectionLoan::Live(list_pat![datagrams, _, quic, _]) => {
+                datagrams.declare(stream)?;
+                Ok(Some(quic.layer().clone()))
+            }
+            ConnectionLoan::Ended(ended) => {
+                ended.kept.declare(stream)?;
+                Ok(None)
+            }
+        })?;
         Ok(DatagramSender {
-            shared: shared.clone(),
+            connection: connection.clone(),
             stream,
             quarter_stream_id: VarIntField::shortest(
                 QuarterStreamId::of_stream_id(stream.get())
@@ -63,18 +68,18 @@ impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
 ///
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub struct DatagramSender<S: DatagramConnection> {
-    shared: S,
+    connection: ConnectionHandle<S>,
     stream: StreamId,
     /// The Quarter Stream ID of the stream, in its shortest encoding, which
     /// begins each datagram.
     quarter_stream_id: VarIntField<QuarterStreamId>,
-    layer: LayerOf<S::Choices>,
+    layer: Option<LayerOf<S::Choices>>,
 }
 
 impl<S: DatagramConnection> Clone for DatagramSender<S> {
     fn clone(&self) -> Self {
         Self {
-            shared: self.shared.clone(),
+            connection: self.connection.clone(),
             stream: self.stream,
             quarter_stream_id: self.quarter_stream_id,
             layer: self.layer.clone(),
@@ -101,11 +106,6 @@ impl<S: DatagramConnection> DatagramSender<S> {
     /// failure ([`SendDatagramError::NotSupportedByPeer`]), whatever the
     /// size of the payload.
     ///
-    /// # Panics
-    ///
-    /// When an earlier entry of the driver of the connection panicked, as
-    /// every operation of its handles does.
-    ///
     /// [RFC 9221 §5.4]: https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4
     /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
     pub fn send(
@@ -113,29 +113,36 @@ impl<S: DatagramConnection> DatagramSender<S> {
         payload: Bytes,
     ) -> Result<(), SendHttpDatagramError<<LayerOf<S::Choices> as QuicLayer>::Error>> {
         let stream = self.stream;
-        with_datagrams(&self.shared, |state, loan| {
-            if let Some(end) = state.end {
-                return Err(ConnectionEndedError { end }.into());
+        lend_datagrams(&self.connection, |loan| match loan {
+            ConnectionLoan::Ended(ended) => Err(ConnectionEndedError { end: ended.end }.into()),
+            ConnectionLoan::Live(list_pat![datagrams, peer, _, local]) => {
+                // [RFC 9297 §2.1.1]: an endpoint sends HTTP datagrams only once
+                // it has both sent and received the setting with the value 1.
+                //
+                // [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
+                let Some(peer) = peer.settings().filter(|_| local.settings_sent()) else {
+                    return Err(SendHttpDatagramError::SettingsPending);
+                };
+                let peer_sent = peer
+                    .find::<hatate_wire_datagram::H3Datagram>()
+                    .is_some_and(|setting| setting.enabled());
+                if !(datagrams.sent_h3_datagram() && peer_sent) {
+                    return Err(SendHttpDatagramError::NotNegotiated);
+                }
+                if !datagrams.send_side_open(stream) {
+                    return Err(SendHttpDatagramError::SendSideClosed);
+                }
+                Ok(())
             }
-            // [RFC 9297 §2.1.1]: an endpoint sends HTTP datagrams only once
-            // it has both sent and received the setting with the value 1.
-            //
-            // [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
-            let Some(peer) = loan.peer.settings().filter(|_| loan.local.settings_sent()) else {
-                return Err(SendHttpDatagramError::SettingsPending);
-            };
-            let peer_sent = peer
-                .find::<hatate_wire_datagram::H3Datagram>()
-                .is_some_and(|setting| setting.enabled());
-            if !(loan.datagrams.sent_h3_datagram() && peer_sent) {
-                return Err(SendHttpDatagramError::NotNegotiated);
-            }
-            if !loan.datagrams.send_side_open(stream) {
-                return Err(SendHttpDatagramError::SendSideClosed);
-            }
-            Ok(())
         })?;
-        let peer = self.layer.datagram_frame_limits().peer;
+        let Some(layer) = &self.layer else {
+            let end = self
+                .connection
+                .end()
+                .unwrap_or(ConnectionEnd::DriverDropped);
+            return Err(ConnectionEndedError { end }.into());
+        };
+        let peer = layer.datagram_frame_limits().peer;
         if peer == 0 {
             // No datagram is taken, whatever its size: the layer's own
             // failure, reported as it does ([RFC 9221 §3]).
@@ -156,16 +163,23 @@ impl<S: DatagramConnection> DatagramSender<S> {
             &mut datagram,
             Datagram::new(self.quarter_stream_id, payload),
         );
-        self.layer
+        layer
             .send_datagram(datagram.freeze())
             .context(send_http_datagram_error::LayerSnafu)
     }
 
     /// How large the payload of an HTTP datagram of this stream may be: the
     /// limits of the layer ([`DatagramFrameLimits`]), less the Quarter Stream
-    /// ID that begins each datagram.
+    /// ID that begins each datagram. Returns zero limits if taken after the
+    /// connection had already ended.
     pub fn limits(&self) -> DatagramLimits {
-        let DatagramFrameLimits { guaranteed, peer } = self.layer.datagram_frame_limits();
+        let Some(layer) = &self.layer else {
+            return DatagramLimits {
+                guaranteed: 0,
+                peer: 0,
+            };
+        };
+        let DatagramFrameLimits { guaranteed, peer } = layer.datagram_frame_limits();
         let prefix = self.quarter_stream_id.encoded_len();
         DatagramLimits {
             guaranteed: guaranteed.saturating_sub(prefix),

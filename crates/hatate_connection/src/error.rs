@@ -329,6 +329,10 @@ pub enum ConnectionEnd {
     /// [`SharedConnectionDriver`]: crate::SharedConnectionDriver
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     DriverDropped,
+    /// An earlier poll of the driver or operation on a handle panicked: the
+    /// live connection tree was dropped, and what waits on the connection
+    /// ends with this.
+    Panicked,
 }
 
 /// The connection has ended: what an operation of the application asked of

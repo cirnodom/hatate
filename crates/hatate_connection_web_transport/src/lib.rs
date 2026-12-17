@@ -122,20 +122,56 @@ use hatate_wire::{
     },
 };
 use hatate_wire_web_transport::WtEnabled;
+use nitori_driver::id::Numbered;
 
 #[doc(hidden)]
-pub use connection::{SessionLoan, WebTransportConnection};
+pub use connection::{SessionNeeds, WebTransportConnection};
 pub use session::{
     CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, DeclareSessionError,
     FinishSessionError, InactiveSessionError, NextEventError, RequestDrainError, ServerRequirement,
     Session, SessionEvent, SessionState, TerminatedSessionError, UninterpretedCapsule,
     WriteCloseSessionCapsuleError,
 };
+#[doc(hidden)]
+pub use sessions::WebTransportAuthority;
 
 /// The connection part of WebTransport over HTTP/3: SETTINGS_WT_ENABLED,
 /// and the session of the connection. It brings a driver part, which keeps
 /// the session. It adds no request form, and follows extended CONNECT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// External callers cannot forge [`WebTransportAuthority`] to borrow
+/// [`WebTransportSessions`](driver_declarations::WebTransportSessions) mutably
+/// via
+/// [`ConnectionHandle::lend_connection_with`](hatate_connection::ConnectionHandle::lend_connection_with):
+///
+/// ```compile_fail,E0423
+/// use std::{cell::RefCell, rc::Rc};
+/// use hatate_connection::{
+///     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+/// };
+/// use hatate_connection_datagram as dg;
+/// use hatate_connection_extended_connect as ext;
+/// use hatate_connection_web_transport::{
+///     Part, WebTransportAuthority, driver_declarations::WebTransportSessions,
+/// };
+/// use nitori_driver::need::Mut;
+///
+/// struct Mine;
+/// hatate_connection::composition!(
+///     impl for Mine: LayerChoices<MemoryLayer>,
+///     [Http, ext::Part, dg::Part, Part]
+/// );
+/// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
+///
+/// fn forge(handle: &ConnectionHandle<Shared>) {
+///     handle.lend_connection_with::<Mut<WebTransportSessions>, (), _>(
+///         WebTransportAuthority(()),
+///         (),
+///         |_| (),
+///     );
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Numbered)]
 pub struct Part;
 
 /// What `hatate_connection::composition!` writes for WebTransport: the

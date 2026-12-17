@@ -5,10 +5,15 @@ use core::future::poll_fn;
 
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
+use nitori_driver::{
+    call::RootOf,
+    driver::{AuthorizedNeed, Lend, PublicNeed},
+};
 use snafu::Snafu;
 
 use crate::{
-    RequestStreamReader, RequestStreamWriter, SharedConnection,
+    ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, RequestStreamReader,
+    RequestStreamWriter, SharedConnection,
     composition::RequestLayerError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
     method_slot::MethodSlot,
@@ -94,12 +99,11 @@ pub enum CloseError {
 /// task that waits to open a stream waits on the layer of QUIC, with a waker
 /// of its own.
 ///
-/// # Panics
-///
-/// Every operation of a handle, and the observation of the connection, panics
-/// (with "the connection panicked earlier") once an entry of the connection
-/// panicked, in the future that drives it or in an operation: the connection
-/// is not used after that, and nothing waits quietly on it.
+/// Once an operation or driver poll panics, the live connection tree is torn
+/// down on the next entry (or driving poll, woken via the unwind notice) and
+/// the connection ends with
+/// [`ConnectionEnd::Panicked`](crate::error::ConnectionEnd::Panicked); later
+/// handle operations report that end instead of panicking again.
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 pub struct ConnectionHandle<S: SharedConnection> {
@@ -118,6 +122,12 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// A handle on the connection in `shared`.
     pub const fn new(shared: S) -> Self {
         Self { shared }
+    }
+
+    /// Borrows the underlying shared connection wrapper for crate-internal
+    /// operations.
+    pub(crate) const fn shared(&self) -> &S {
+        &self.shared
     }
 
     /// Waits for the next request stream of a client ([RFC 9114 §4.1]) that
@@ -312,7 +322,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
 
     /// How the connection ended, once it did.
     pub fn end(&self) -> Option<ConnectionEnd> {
-        self.shared.with(|driver| driver.end().cloned())
+        self.shared.with(|driver| driver.end_mut().cloned())
     }
 
     /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
@@ -390,15 +400,147 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         self.shared.with(|driver| driver.peer_settings_received())
     }
 
-    /// Runs `op` on the driver of the connection, borrowed for as long as it
-    /// runs, for an extension to reach the components of its driver part
-    /// (`ConnectionDriver::lend`). `op` must not reenter this connection.
-    #[doc(hidden)]
-    pub fn with_driver<R>(
+    /// Borrows the connection once with public needs `N` at the root node, or
+    /// lends how the connection ended and a shared reference to the outside
+    /// record `K` (`()` for none) once the tree has ended.
+    ///
+    /// Evaluates [`PublicNeed::public_proof`] before locking the shared
+    /// connection, so a panicking capability proof never borrows or poisons the
+    /// driver.
+    ///
+    /// Mutable component needs (`Mut<...>`) are rejected without an authority
+    /// proof:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::{cell::RefCell, rc::Rc};
+    /// use hatate_connection::{
+    ///     ConnectionDriver, ConnectionHandle, LayerChoices,
+    ///     driver_declarations::LocalSide,
+    ///     test_support::MemoryLayer,
+    /// };
+    /// use nitori_driver::need::Mut;
+    ///
+    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// fn mutate(handle: &ConnectionHandle<Shared>) {
+    ///     handle.lend_connection::<Mut<LocalSide>, (), _>(|_| ());
+    /// }
+    /// ```
+    ///
+    /// The legacy `with_driver` and `shared_connection` escape hatches are no
+    /// longer exposed:
+    ///
+    /// ```compile_fail,E0599
+    /// use std::{cell::RefCell, rc::Rc};
+    /// use hatate_connection::{ConnectionDriver, ConnectionHandle, LayerChoices, test_support::MemoryLayer};
+    ///
+    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// fn bypass(handle: &ConnectionHandle<Shared>) {
+    ///     handle.with_driver(|_| ());
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// use std::{cell::RefCell, rc::Rc};
+    /// use hatate_connection::{ConnectionDriver, LayerChoices, RequestStreamReader, test_support::MemoryLayer};
+    ///
+    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// fn bypass(reader: &RequestStreamReader<Shared>) {
+    ///     let _ = reader.shared_connection();
+    /// }
+    /// ```
+    pub fn lend_connection<N, K, R>(
         &self,
-        op: impl FnOnce(&mut crate::ConnectionDriver<S::Composition>) -> R,
+        op: impl for<'a> FnOnce(ConnectionLoan<'a, S::Composition, N, &'a K>) -> R,
+    ) -> R
+    where
+        N: PublicNeed,
+        <S::Composition as ConnectionComposition>::Driver:
+            Lend<RootOf<<S::Composition as ConnectionComposition>::Driver>, N>,
+        K: KeptOutside<S::Composition>,
+    {
+        N::authorize(N::public_proof());
+        self.shared.with(|driver| {
+            let mut op = Some(op);
+            if let Some(done) =
+                driver.lend::<N, _>(|needs| op.take().map(|op| op(ConnectionLoan::Live(needs))))
+            {
+                return done.expect("the connection loan runs once");
+            }
+            let op = op.take().expect("the connection node was not lent");
+            let outside = driver.ended_outside_mut();
+            op(ConnectionLoan::Ended(ConnectionEnded {
+                end: outside.end.clone(),
+                kept: crate::entry::get_kept(outside),
+            }))
+        })
+    }
+
+    /// Borrows the connection once with authorized needs `N` at the root node
+    /// using `proof`, or lends how the connection ended and a mutable reference
+    /// to the outside record `K` (`()` for none) gated by `kept_proof`.
+    ///
+    /// Evaluates [`AuthorizedNeed::authorize`] on `proof` before locking the
+    /// shared connection, so a panicking proof never borrows or poisons the
+    /// driver.
+    ///
+    /// Components without an [`ExternalAuthority`](nitori_driver::driver::ExternalAuthority)
+    /// implementation cannot be borrowed mutably even via
+    /// `lend_connection_with`:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::{cell::RefCell, rc::Rc};
+    /// use hatate_connection::{
+    ///     ConnectionDriver, ConnectionHandle, LayerChoices,
+    ///     driver_declarations::LocalSide,
+    ///     test_support::MemoryLayer,
+    /// };
+    /// use nitori_driver::need::Mut;
+    ///
+    /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
+    /// fn mutate(handle: &ConnectionHandle<Shared>) {
+    ///     handle.lend_connection_with::<Mut<LocalSide>, (), _>((), (), |_| ());
+    /// }
+    /// ```
+    pub fn lend_connection_with<N, K, R>(
+        &self,
+        proof: N::Proof,
+        kept_proof: K::Authority,
+        op: impl for<'a> FnOnce(ConnectionLoan<'a, S::Composition, N, &'a mut K>) -> R,
+    ) -> R
+    where
+        N: AuthorizedNeed,
+        <S::Composition as ConnectionComposition>::Driver:
+            Lend<RootOf<<S::Composition as ConnectionComposition>::Driver>, N>,
+        K: KeptOutside<S::Composition>,
+    {
+        let _ = kept_proof;
+        N::authorize(proof);
+        self.shared.with(|driver| {
+            let mut op = Some(op);
+            if let Some(done) =
+                driver.lend::<N, _>(|needs| op.take().map(|op| op(ConnectionLoan::Live(needs))))
+            {
+                return done.expect("the connection loan runs once");
+            }
+            let op = op.take().expect("the connection node was not lent");
+            let outside = driver.ended_outside_mut();
+            op(ConnectionLoan::Ended(ConnectionEnded {
+                end: outside.end.clone(),
+                kept: crate::entry::get_kept_mut(outside),
+            }))
+        })
+    }
+
+    /// Inspects the immutable settings filled by this endpoint's protocol
+    /// parts when the connection started. For extensions; not stable.
+    #[doc(hidden)]
+    pub fn with_local_settings<R>(
+        &self,
+        read: impl FnOnce(
+            &hatate_wire::settings::set::Settings<crate::protocol::SettingList<S::Composition>>,
+        ) -> R,
     ) -> R {
-        self.shared.with(op)
+        self.shared.with(|driver| read(driver.local_settings()))
     }
 
     /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame

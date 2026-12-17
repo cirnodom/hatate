@@ -249,9 +249,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         let (encoded, length_len) = VarIntField::shortest(encoded_length).to_encoding();
         head[..type_len].copy_from_slice(&r#type[..type_len]);
         head[type_len..type_len + length_len].copy_from_slice(&encoded[..length_len]);
-        self.send
-            .begin()
-            .map_err(|failure| failure.into_error::<_, DataFrameError<S>>(&self.shared))?;
+        self.send.begin().map_err(|failure| {
+            failure.into_error::<_, DataFrameError<S>>(self.connection.shared())
+        })?;
         Ok(DataFrameProgress {
             head,
             head_len: type_len + length_len,
@@ -302,7 +302,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                 if frame.head_written == 0 {
                     self.send.complete();
                 }
-                SendFailure::Stream(source).into_error(&self.shared)
+                SendFailure::Stream(source).into_error(self.connection.shared())
             }
         }))
     }
