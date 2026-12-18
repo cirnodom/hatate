@@ -90,11 +90,15 @@ pub trait WriteFrame<S: SharedConnection>: private::Sealed + Sized {
     /// The writer error with this frame's payload errors, if any.
     type Error;
 
+    /// The future of one [`write_to`](Self::write_to); it owns the frame and
+    /// borrows the writer.
     #[doc(hidden)]
-    fn write_to(
-        self,
-        writer: &mut RequestStreamWriter<S>,
-    ) -> impl Future<Output = Result<(), Self::Error>>;
+    type WriteTo<'a>: Future<Output = Result<(), Self::Error>>
+    where
+        S: 'a;
+
+    #[doc(hidden)]
+    fn write_to(self, writer: &mut RequestStreamWriter<S>) -> Self::WriteTo<'_>;
 }
 
 impl<S: SharedConnection, H: IntoHeaders> WriteFrame<S> for Headers<H>
@@ -103,8 +107,13 @@ where
 {
     type Error = WriteRequestStreamError<SendError<LayerOf<S::Choices>>>;
 
-    async fn write_to(self, writer: &mut RequestStreamWriter<S>) -> Result<(), Self::Error> {
-        writer.send_headers(self.0).await
+    type WriteTo<'a>
+        = impl Future<Output = Result<(), Self::Error>>
+    where
+        S: 'a;
+
+    fn write_to(self, writer: &mut RequestStreamWriter<S>) -> Self::WriteTo<'_> {
+        async move { writer.send_headers(self.0).await }
     }
 }
 
@@ -121,7 +130,12 @@ where
         E,
     >;
 
-    async fn write_to(self, writer: &mut RequestStreamWriter<S>) -> Result<(), Self::Error> {
-        writer.send_data(self.0.into_receiver_access()).await
+    type WriteTo<'a>
+        = impl Future<Output = Result<(), Self::Error>>
+    where
+        S: 'a;
+
+    fn write_to(self, writer: &mut RequestStreamWriter<S>) -> Self::WriteTo<'_> {
+        async move { writer.send_data(self.0.into_receiver_access()).await }
     }
 }
