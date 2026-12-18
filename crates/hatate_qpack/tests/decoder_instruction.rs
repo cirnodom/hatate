@@ -313,7 +313,7 @@ struct Fragmented<'a> {
 nitori_call::family_receiver!(impl ['a] for Fragmented<'a>);
 
 impl nitori_io::Read for Fragmented<'_> {
-    type Error = core::convert::Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: bytes::BufMut + ?Sized>(
         host: core::pin::Pin<&mut Self::ReceiverView<'visit>>,

@@ -16,7 +16,7 @@
 //! [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use crate::registry::ClaimedValues;
-use core::{convert::Infallible, error::Error};
+use core::error::Error;
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
 use snafu::Snafu;
@@ -265,10 +265,10 @@ impl MaxFieldSectionSize {
 }
 
 impl KeyedSetting for MaxFieldSectionSize {
-    type ValueError = Infallible;
+    type ValueError = !;
     const IDENTIFIER: VarInt = VarInt::from_u32(0x06);
 
-    fn from_value(value: VarIntField<VarInt>) -> Result<Self, Infallible> {
+    fn from_value(value: VarIntField<VarInt>) -> Result<Self, !> {
         Ok(Self::new(value))
     }
 
@@ -280,10 +280,10 @@ impl KeyedSetting for MaxFieldSectionSize {
 /// QPACK's setting, which the part of RFC 9114 takes in. Every value is
 /// valid.
 impl KeyedSetting for QpackMaxTableCapacity {
-    type ValueError = Infallible;
+    type ValueError = !;
     const IDENTIFIER: VarInt = QpackMaxTableCapacity::IDENTIFIER;
 
-    fn from_value(value: VarIntField<VarInt>) -> Result<Self, Infallible> {
+    fn from_value(value: VarIntField<VarInt>) -> Result<Self, !> {
         Ok(Self::new(value))
     }
 
@@ -295,10 +295,10 @@ impl KeyedSetting for QpackMaxTableCapacity {
 /// QPACK's setting, which the part of RFC 9114 takes in. Every value is
 /// valid.
 impl KeyedSetting for QpackBlockedStreams {
-    type ValueError = Infallible;
+    type ValueError = !;
     const IDENTIFIER: VarInt = QpackBlockedStreams::IDENTIFIER;
 
-    fn from_value(value: VarIntField<VarInt>) -> Result<Self, Infallible> {
+    fn from_value(value: VarIntField<VarInt>) -> Result<Self, !> {
         Ok(Self::new(value))
     }
 

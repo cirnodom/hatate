@@ -8,7 +8,7 @@
 //! [RFC 9114 §8.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use crate::registry;
-use core::{convert::Infallible, fmt};
+use core::fmt;
 use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire_qpack::QpackErrorCode;
 use sakuya_var_int::VarInt;
@@ -114,7 +114,7 @@ pub trait ErrorCodeOf<C> {
     fn error_code(&self) -> Option<C>;
 }
 
-impl<C> ErrorCodeOf<C> for Infallible {
+impl<C> ErrorCodeOf<C> for ! {
     fn error_code(&self) -> Option<C> {
         match *self {}
     }

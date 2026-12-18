@@ -91,7 +91,6 @@ pub enum Role {
 /// (the setup is hidden). Two that claim the same frame type fail to build:
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -111,9 +110,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -133,7 +132,6 @@ pub enum Role {
 /// A frame type of the form 0x1f × N + 0x21, which the registry reserves, does not pass:
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -153,9 +151,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -175,7 +173,6 @@ pub enum Role {
 /// Nor does a frame type of HTTP/2 that HTTP/3 left behind (0x02):
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -195,9 +192,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -217,7 +214,6 @@ pub enum Role {
 /// Setting identifiers have reserved values too: 0x00,
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -237,9 +233,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -259,7 +255,6 @@ pub enum Role {
 /// the identifiers of HTTP/2 (0x02 to 0x05),
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -279,9 +274,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -301,7 +296,6 @@ pub enum Role {
 /// and an identifier that another part claims, such as SETTINGS_QPACK_BLOCKED_STREAMS (0x07) of [`Part`]:
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -321,9 +315,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -343,7 +337,6 @@ pub enum Role {
 /// A stream type that another part claims, such as the QPACK encoder stream (0x02) of [`Part`], does not pass:
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -363,9 +356,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -385,7 +378,6 @@ pub enum Role {
 /// Nor does a reserved stream type (0x21):
 ///
 /// ```compile_fail,E0080
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -405,9 +397,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
@@ -427,7 +419,6 @@ pub enum Role {
 /// The same parts pass when their claims are disjoint and unreserved:
 ///
 /// ```
-/// # use core::convert::Infallible;
 /// # use frunk_core::{HList, coproduct::CNil};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
@@ -447,9 +438,9 @@ pub enum Role {
 /// # #[derive(Clone, Copy)]
 /// # struct Claimed<const SETTING: u32>;
 /// # impl<const SETTING: u32> KeyedSetting for Claimed<SETTING> {
-/// #     type ValueError = Infallible;
+/// #     type ValueError = !;
 /// #     const IDENTIFIER: VarInt = VarInt::from_u32(SETTING);
-/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, Infallible> { Ok(Self) }
+/// #     fn from_value(_value: VarIntField<VarInt>) -> Result<Self, !> { Ok(Self) }
 /// #     fn value(&self) -> VarIntField<VarInt> { VarIntField::shortest(VarInt::ZERO) }
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart

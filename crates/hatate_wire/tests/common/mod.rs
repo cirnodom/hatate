@@ -6,7 +6,6 @@ pub mod receiver_layer;
 
 use bytes::{Buf, BufMut};
 use core::{
-    convert::Infallible,
     future::Future,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
@@ -59,7 +58,7 @@ impl<'a> Liar<'a> {
 nitori_call::family_receiver!(impl ['a] for Liar<'a>);
 
 impl nitori_io::Read for Liar<'_> {
-    type Error = Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -267,7 +266,7 @@ impl<'a> ReadOnly<'a> {
 nitori_call::family_receiver!(impl ['a] for ReadOnly<'a>);
 
 impl nitori_io::Read for ReadOnly<'_> {
-    type Error = Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,
@@ -336,7 +335,7 @@ impl<'a> Overskip<'a> {
 nitori_call::family_receiver!(impl ['a] for Overskip<'a>);
 
 impl nitori_io::Read for Overskip<'_> {
-    type Error = Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'visit, B: BufMut + ?Sized>(
         host: Pin<&mut Self::ReceiverView<'visit>>,

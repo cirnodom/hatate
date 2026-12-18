@@ -96,7 +96,7 @@ impl Trickle<'_> {
 }
 
 impl nitori_io::Read for Trickle<'_> {
-    type Error = core::convert::Infallible;
+    type Error = !;
     type Metadata = ();
     fn poll_read<'v, B: bytes::BufMut + ?Sized>(
         host: core::pin::Pin<&mut Self::ReceiverView<'v>>,
