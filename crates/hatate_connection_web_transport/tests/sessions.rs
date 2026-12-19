@@ -434,6 +434,60 @@ fn a_session_is_declared_before_the_final_response() {
     };
 }
 
+#[test]
+fn a_failed_final_response_write_already_rules_out_a_declaration() {
+    use hatate_connection::{WriteRequestStreamError, test_support::MemoryWriteError};
+    use hatate_connection_datagram::DatagramReceiveExt as _;
+
+    for already_receiving in [false, true] {
+        let (client, server) = default_pair();
+        let mut streams = request_streams(&client, &server, connect("/session"));
+        let id = streams.server.send.id();
+        let _receiver =
+            already_receiving.then(|| streams.server.receive.datagram_receiver().unwrap());
+        // The writer takes the final status before it tries to write the
+        // HEADERS frame. STOP_SENDING makes that write fail.
+        let code = ErrorCode::H3_REQUEST_CANCELLED;
+        streams.client.receive.stop_sending(code);
+        let result = complete(
+            &[&client, &server],
+            streams.server.send.write_headers(response(200)),
+        );
+        let Err(WriteRequestStreamError::Stream { source }) = result else {
+            panic!("expected the peer to stop the response");
+        };
+        assert_eq!(source.source, MemoryWriteError::Stopped { code });
+        let Err(DeclareSessionError::FinalResponseReached { request }) =
+            Session::declare(streams.server)
+        else {
+            panic!("the server already took the final response");
+        };
+        assert_eq!(request.send.id(), id);
+        assert_eq!(request.receive.id(), id);
+    }
+}
+
+#[test]
+fn an_informational_response_still_allows_both_roles_to_declare() {
+    let (client, server) = default_pair();
+    let mut streams = request_streams(&client, &server, connect("/session"));
+    complete(
+        &[&client, &server],
+        streams.server.send.write_headers(response(103)),
+    )
+    .unwrap();
+    let read = complete(
+        &[&client, &server],
+        streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+    )
+    .unwrap();
+    assert!(matches!(read, Some(RequestStreamFrame::Headers(_))));
+    let server_session = Session::declare(streams.server).unwrap();
+    let client_session = Session::declare(streams.client).unwrap();
+    assert_eq!(server_session.state(), SessionState::Declared);
+    assert_eq!(client_session.state(), SessionState::Declared);
+}
+
 /// Ambiguous, and so a compile error, for a type that implements
 /// [`WebTransportConnection`].
 trait AmbiguousIfWebTransport<A> {

@@ -66,10 +66,6 @@ impl<S: WebTransportConnection> Session<S> {
 
         let stream = request.send.id();
         let extended_connect = request.send.request_is_extended_connect();
-        let past_head = PastHead {
-            reader: request.receive.past_head(),
-            writer: request.send.past_head(),
-        };
         let connection = request.send.connection_handle().clone();
         let sent_h3_datagram = connection.with_local_settings(|settings| {
             settings
@@ -85,7 +81,14 @@ impl<S: WebTransportConnection> Session<S> {
                 if !extended_connect {
                     return Err(Refusal::NotExtendedConnect);
                 }
-                if past_head.final_response(role) {
+                // A server takes the final status before encoding HEADERS.
+                // A failed or cancelled write leaves the writer at the
+                // head, but the parts have already seen that response.
+                let final_response = match role {
+                    Role::Server => request.send.final_response_status().is_some(),
+                    Role::Client => request.receive.past_head(),
+                };
+                if final_response {
                     return Err(Refusal::FinalResponseReached);
                 }
                 let Some(peer) = peer.settings() else {
@@ -183,10 +186,8 @@ impl<S: WebTransportConnection> Session<S> {
                 }
             });
         }
-        // The final response was not reached, so the request may still be
-        // given HTTP datagram semantics. A server whose writer tried to
-        // write the final response and failed to has judged it, though: the
-        // declaration does not complete.
+        // The declaration needs both ends to have HTTP datagram semantics.
+        // Withdraw the session if either end cannot acquire them.
         let BidirectionalStream {
             receive: reader,
             send: writer,
@@ -229,24 +230,6 @@ fn abort<S: WebTransportConnection>(request: Request<S>, code: ErrorCode) {
     } = request;
     reader.stop_sending(code);
     writer.reset(code);
-}
-
-/// Whether the two ends of a request stream are past the head of their
-/// messages.
-struct PastHead {
-    reader: bool,
-    writer: bool,
-}
-
-impl PastHead {
-    /// Whether the final response was reached, for an endpoint in `role`:
-    /// a server wrote it, or a client read it.
-    const fn final_response(&self, role: Role) -> bool {
-        match role {
-            Role::Server => self.writer,
-            Role::Client => self.reader,
-        }
-    }
 }
 
 /// Why a declaration failed, as the driver finds it.
@@ -344,8 +327,9 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
         /// The two ends of the stream.
         request: Request<S>,
     },
-    /// The final response of the request was reached: a server wrote it, or
-    /// a client read it. A session is declared before.
+    /// A server took the final response for writing, even if the write
+    /// failed or was cancelled, or a client read it. A session is declared
+    /// before the final response.
     #[snafu(display("the final response of the request was reached"))]
     FinalResponseReached {
         /// The two ends of the stream.
