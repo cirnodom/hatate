@@ -250,6 +250,7 @@ fn connection_with_config_and_custom_send_policy_is_send() {
         qpack: QpackConfig {
             encoder_table_capacity: VarInt::from_u32(1024),
             encoder_policy: CustomSendPolicy::default(),
+            decoder_origins: (),
         },
     };
     let mut driver = ConnectionDriver::<LayerChoices<MemoryLayer, CustomSendPolicy>>::with_config(

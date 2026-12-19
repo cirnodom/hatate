@@ -377,6 +377,7 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
     }
 
     let cfg: ConnectionConfig<DefaultPolicyChoices> = ConnectionConfig::default();
+    let _: &() = &cfg.qpack.decoder_origins;
     let cloned = cfg.clone();
     assert_eq!(cfg, cloned);
     assert!(!format!("{cfg:?}").is_empty());
@@ -402,6 +403,7 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
         qpack: QpackConfig {
             encoder_table_capacity: VarInt::from_u32(128),
             encoder_policy: NonClonePolicy,
+            decoder_origins: (),
         },
     };
     let mut driver =
@@ -416,6 +418,64 @@ fn custom_connection_choices_and_non_clone_policy_config_work() {
     let local_encoder = server_layer.accept_unidirectional().expect("encoder");
     // Negotiated capacity = min(220, 128) = 128 -> SetDynamicTableCapacity(128) = [0x3f, 0x61].
     assert_eq!(local_encoder.read_available(), [0x02, 0x3f, 0x61]);
+}
+
+#[test]
+fn each_connection_owns_its_decoder_origins_until_its_tables_are_dropped() {
+    use std::{cell::Cell, rc::Rc};
+
+    use hatate_connection::{
+        ConnectionChoices, ConnectionConfig, ConnectionDriver, DecoderOriginsOf, EncoderEntryMeta,
+        LayerChoices, NameListPolicy, QpackConfig, test_support::MemoryLayer,
+    };
+    use nitori_buffer::record_queue::ring::RingRecordQueue;
+
+    // Construction with explicit state needs none of the configuration's
+    // optional Clone, Default, Debug or comparison implementations.
+    struct Origins(Rc<Cell<bool>>);
+    impl Drop for Origins {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    struct Choices;
+    impl ConnectionChoices for Choices {
+        type Layer = MemoryLayer;
+        type DecoderOrigins = Origins;
+    }
+    type Explicit =
+        LayerChoices<MemoryLayer, NameListPolicy, RingRecordQueue<EncoderEntryMeta>, Origins>;
+
+    fn config<T: ConnectionChoices<DecoderOrigins = Origins>>(
+        dropped: &Rc<Cell<bool>>,
+    ) -> ConnectionConfig<T>
+    where
+        T::EncoderPolicy: Default,
+    {
+        let decoder_origins: DecoderOriginsOf<T> = Origins(dropped.clone());
+        ConnectionConfig {
+            qpack: QpackConfig {
+                encoder_table_capacity: VarInt::ZERO,
+                encoder_policy: T::EncoderPolicy::default(),
+                decoder_origins,
+            },
+        }
+    }
+
+    let (client, server) = memory_layers();
+    let client_dropped = Rc::new(Cell::new(false));
+    let server_dropped = Rc::new(Cell::new(false));
+    let client =
+        ConnectionDriver::<Choices>::with_config(client, Role::Client, config(&client_dropped));
+    let server =
+        ConnectionDriver::<Explicit>::with_config(server, Role::Server, config(&server_dropped));
+    assert!(!client_dropped.get() && !server_dropped.get());
+    drop(client);
+    assert!(client_dropped.get());
+    assert!(!server_dropped.get());
+    drop(server);
+    assert!(server_dropped.get());
 }
 
 #[test]
@@ -461,6 +521,7 @@ fn encoder_table_storage_chosen_by_the_choices_is_built_for_the_negotiated_capac
     let qpack = || QpackConfig {
         encoder_table_capacity: VarInt::from_u32(2048),
         encoder_policy: NameListPolicy::default(),
+        decoder_origins: (),
     };
     // The negotiated capacity is min(220, 2048) = 220, as SetDynamicTableCapacity(220).
     let expected = [0x02, 0x3f, 0xbd, 0x01];
@@ -576,6 +637,7 @@ fn encoder_table_storage_chosen_by_the_choices_holds_the_inserted_entries() {
         qpack: QpackConfig {
             encoder_table_capacity: VarInt::from_u32(4096),
             encoder_policy: NameListPolicy::default(),
+            decoder_origins: (),
         },
     };
     let shared: ClientShared = Rc::new(RefCell::new(ConnectionDriver::with_config(

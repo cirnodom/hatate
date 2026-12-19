@@ -145,7 +145,11 @@ impl<T: ConnectionComposition, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
             .qpack
             .take()
             .expect("the QPACK configuration is taken once");
-        QpackTables::new(qpack.encoder_table_capacity, qpack.encoder_policy)
+        QpackTables::new(
+            qpack.encoder_table_capacity,
+            qpack.encoder_policy,
+            qpack.decoder_origins,
+        )
     }
 }
 
@@ -318,6 +322,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub fn new(layer: LayerOf<T::Choices>, role: Role) -> Self
     where
         crate::EncoderPolicyOf<T::Choices>: Default,
+        crate::DecoderOriginsOf<T::Choices>: Default,
     {
         Self::with_config(layer, role, ConnectionConfig::default())
     }

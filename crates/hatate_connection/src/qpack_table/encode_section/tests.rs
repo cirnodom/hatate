@@ -108,7 +108,7 @@ fn setup_tables(
 ) {
     let cap = VarInt::from_u32(capacity);
     let (policy, seen) = RecordingPolicy::allow_all();
-    let mut tables = QpackTables::new(cap, policy);
+    let mut tables = QpackTables::new(cap, policy, ());
     tables.apply_peer_settings(cap);
     // Simulate encoder stream open & initial SetDynamicTableCapacity written.
     let cx = Context::from_waker(Waker::noop());

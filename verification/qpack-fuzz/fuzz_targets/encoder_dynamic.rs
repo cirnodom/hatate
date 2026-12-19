@@ -293,6 +293,7 @@ fuzz_target!(|data: &[u8]| {
                 CAPACITIES[usize::from(c_cap_sel) % CAPACITIES.len()],
             ),
             encoder_policy: make_policy(policy_sel),
+            decoder_origins: (),
         },
     };
     let server_cfg = ConnectionConfig {
@@ -301,6 +302,7 @@ fuzz_target!(|data: &[u8]| {
                 CAPACITIES[usize::from(s_cap_sel) % CAPACITIES.len()],
             ),
             encoder_policy: make_policy(policy_sel >> 2),
+            decoder_origins: (),
         },
     };
 

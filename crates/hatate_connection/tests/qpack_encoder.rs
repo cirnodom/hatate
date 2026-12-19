@@ -189,6 +189,7 @@ fn section_acknowledgment_releases_reference_so_subsequent_insert_can_evict() {
         qpack: QpackConfig {
             encoder_table_capacity: VarInt::from_u32(82),
             encoder_policy: policy,
+            decoder_origins: (),
         },
     };
     let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, cfg);
@@ -423,6 +424,7 @@ fn sensitive_and_custom_never_roundtrip_and_preserve_existing_dynamic_entries() 
         qpack: QpackConfig {
             encoder_table_capacity: VarInt::from_u32(4096),
             encoder_policy: NameListPolicy::new([Bytes::from_static(b"x-shared")]),
+            decoder_origins: (),
         },
     };
     let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, cfg.clone());

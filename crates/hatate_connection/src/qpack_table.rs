@@ -121,7 +121,9 @@ pub struct QpackTablesTag;
 
 /// The state QPACK keeps for a connection.
 #[derive(Debug)]
-pub struct QpackTables<P, S> {
+pub struct QpackTables<P, S, D = ()> {
+    /// The decoder's state for tracking field origins.
+    _decoder_origins: D,
     /// The decoder's dynamic table.
     pub(crate) decoder: DecoderTable,
     /// The encoder's dynamic table and outstanding section ledger.
@@ -135,18 +137,23 @@ pub struct QpackTables<P, S> {
 }
 
 /// The QPACK state of a connection with the type choices `T`.
-pub type QpackTablesOf<T> = QpackTables<crate::EncoderPolicyOf<T>, crate::EncoderTableStorageOf<T>>;
+pub type QpackTablesOf<T> = QpackTables<
+    crate::EncoderPolicyOf<T>,
+    crate::EncoderTableStorageOf<T>,
+    crate::DecoderOriginsOf<T>,
+>;
 
-impl<P, S> Numbered for QpackTables<P, S> {
+impl<P, S, D> Numbered for QpackTables<P, S, D> {
     type Number = <QpackTablesTag as Numbered>::Number;
 }
 
-impl<P, S: EncoderStore> QpackTables<P, S> {
+impl<P, S: EncoderStore, D> QpackTables<P, S, D> {
     /// The state of a connection that has exchanged no instruction: the
     /// decoder's table is empty, and the encoder's dynamic table starts at 0
     /// up to `encoder_max_capacity` governed by `encoder_policy`.
-    pub(crate) fn new(encoder_max_capacity: VarInt, encoder_policy: P) -> Self {
+    pub(crate) fn new(encoder_max_capacity: VarInt, encoder_policy: P, decoder_origins: D) -> Self {
         Self {
+            _decoder_origins: decoder_origins,
             decoder: DecoderTable::new(crate::MAXIMUM_TABLE_CAPACITY),
             encoder: EncoderTable::new(encoder_max_capacity, encoder_policy),
             blocked: BlockedStreams::new(
@@ -352,7 +359,7 @@ impl<P, S: EncoderStore> QpackTables<P, S> {
     }
 }
 
-impl<P, S> Drop for QpackTables<P, S> {
+impl<P, S, D> Drop for QpackTables<P, S, D> {
     fn drop(&mut self) {
         self.blocked.wake_all();
     }
@@ -398,6 +405,7 @@ mod tests {
         QpackTables::new(
             crate::MAXIMUM_TABLE_CAPACITY,
             crate::NameListPolicy::default(),
+            (),
         )
     }
 

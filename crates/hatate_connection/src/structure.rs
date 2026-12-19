@@ -43,6 +43,8 @@ impl<T> Numbered for Connection<T> {
     type Number = <ConnectionTag as Numbered>::Number;
 }
 
+type QpackConfigOf<C> = QpackConfig<crate::EncoderPolicyOf<C>, crate::DecoderOriginsOf<C>>;
+
 /// What the connection starts from: the layer, the role of this endpoint
 /// ([RFC 9114 §3]), and the QPACK configuration.
 ///
@@ -52,14 +54,14 @@ pub struct ConnectionStart<T: ConnectionComposition> {
     layer_for_parts: LayerOf<T::Choices>,
     pub(crate) role: Role,
     pub(crate) settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
-    pub(crate) qpack: Option<QpackConfig<crate::EncoderPolicyOf<T::Choices>>>,
+    pub(crate) qpack: Option<QpackConfigOf<T::Choices>>,
 }
 
 impl<T: ConnectionComposition> ConnectionStart<T> {
     pub(crate) fn new(
         layer: LayerOf<T::Choices>,
         role: Role,
-        qpack: QpackConfig<crate::EncoderPolicyOf<T::Choices>>,
+        qpack: QpackConfigOf<T::Choices>,
         settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     ) -> Self {
         let layer_for_parts = layer.clone();

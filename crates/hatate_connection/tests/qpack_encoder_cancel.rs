@@ -44,6 +44,7 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
         qpack: QpackConfig {
             encoder_table_capacity: VarInt::from_u32(82),
             encoder_policy: policy,
+            decoder_origins: (),
         },
     };
     let mut client_conn: SpyConn<NameListPolicy> =

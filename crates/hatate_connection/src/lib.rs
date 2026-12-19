@@ -57,8 +57,8 @@ pub mod test_support;
 pub use crate::__http_part_entry as Http;
 pub use composition::{ConnectionDriver, DriverComposition, Http3};
 pub use config::{
-    ConnectionChoices, ConnectionConfig, EncoderPolicyOf, EncoderTableStorageOf, LayerChoices,
-    LayerOf, QpackConfig,
+    ConnectionChoices, ConnectionConfig, DecoderOriginsOf, EncoderPolicyOf, EncoderTableStorageOf,
+    LayerChoices, LayerOf, QpackConfig,
 };
 pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};

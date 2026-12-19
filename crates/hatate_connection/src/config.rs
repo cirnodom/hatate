@@ -20,7 +20,8 @@ use crate::{
 /// Most callers can use [`LayerChoices<Y>`] for the default configuration,
 /// [`LayerChoices<Y, P>`] to plug in a custom [`DynamicTablePolicy`], or
 /// [`LayerChoices<Y, P, S>`] to also choose where the encoder's dynamic table
-/// keeps the names and values of its entries.
+/// keeps the names and values of its entries. A fourth parameter selects
+/// the state the decoder keeps for field origins.
 pub trait ConnectionChoices: 'static {
     /// The underlying QUIC layer. The reader combines metadata within
     /// fields and lends frames while retaining their headers in the stream.
@@ -60,29 +61,35 @@ pub trait ConnectionChoices: 'static {
         + IndexedRecordQueue
         + WithByteCapacity
         + 'static = RingRecordQueue<EncoderEntryMeta>;
+    /// The state the QPACK decoder keeps for field origins. By default the
+    /// decoder keeps no such state.
+    type DecoderOrigins: 'static = ();
 }
 
 /// A [`ConnectionChoices`] implementation pairing a QUIC layer `Y` with an
-/// encoder dynamic table policy `P` (defaulting to [`NameListPolicy`]) and the
+/// encoder dynamic table policy `P` (defaulting to [`NameListPolicy`]), the
 /// storage `S` of the entries of the table (defaulting to a
-/// [`RingRecordQueue`]).
-pub struct LayerChoices<Y, P = NameListPolicy, S = RingRecordQueue<EncoderEntryMeta>>(
-    PhantomData<Choice<Y, P, S>>,
+/// [`RingRecordQueue`]), and the decoder's state `D` for field origins
+/// (defaulting to `()`).
+pub struct LayerChoices<Y, P = NameListPolicy, S = RingRecordQueue<EncoderEntryMeta>, D = ()>(
+    PhantomData<Choice<Y, P, S, D>>,
 );
 
 /// What a [`LayerChoices`] names, without owning any of it.
-type Choice<Y, P, S> = fn() -> (Y, P, S);
+type Choice<Y, P, S, D> = fn() -> (Y, P, S, D);
 
-impl<Y, P, S> ConnectionChoices for LayerChoices<Y, P, S>
+impl<Y, P, S, D> ConnectionChoices for LayerChoices<Y, P, S, D>
 where
     Y: QuicLayer + 'static,
     crate::quic::Metadata<Y>: Combine + Clone + Unpin,
     P: DynamicTablePolicy + 'static,
     S: RecordQueue<Meta = EncoderEntryMeta> + IndexedRecordQueue + WithByteCapacity + 'static,
+    D: 'static,
 {
     type Layer = Y;
     type EncoderPolicy = P;
     type EncoderTableStorage = S;
+    type DecoderOrigins = D;
 }
 
 /// The QUIC layer selected by `T`.
@@ -94,22 +101,29 @@ pub type EncoderPolicyOf<T> = <T as ConnectionChoices>::EncoderPolicy;
 /// The storage of the QPACK encoder dynamic table's entries selected by `T`.
 pub type EncoderTableStorageOf<T> = <T as ConnectionChoices>::EncoderTableStorage;
 
+/// The state selected by `T` for the QPACK decoder to track field origins.
+pub type DecoderOriginsOf<T> = <T as ConnectionChoices>::DecoderOrigins;
+
 /// QPACK configuration for a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QpackConfig<P = NameListPolicy> {
+pub struct QpackConfig<P = NameListPolicy, D = ()> {
     /// Maximum dynamic table capacity the local encoder will negotiate,
     /// bounded further by the peer's `SETTINGS_QPACK_MAX_TABLE_CAPACITY`.
     pub encoder_table_capacity: VarInt,
     /// Policy controlling which fields the encoder inserts into its dynamic
     /// table.
     pub encoder_policy: P,
+    /// State for recording the origins of decoded fields. The connection
+    /// takes ownership of it when it builds its QPACK tables.
+    pub decoder_origins: D,
 }
 
-impl<P: Default> Default for QpackConfig<P> {
+impl<P: Default, D: Default> Default for QpackConfig<P, D> {
     fn default() -> Self {
         Self {
             encoder_table_capacity: crate::MAXIMUM_TABLE_CAPACITY,
             encoder_policy: P::default(),
+            decoder_origins: D::default(),
         }
     }
 }
@@ -117,13 +131,14 @@ impl<P: Default> Default for QpackConfig<P> {
 /// Configuration for a [`ConnectionDriver`](crate::ConnectionDriver) whose
 /// type choices are `T`.
 pub struct ConnectionConfig<T: ConnectionChoices> {
-    /// QPACK encoder configuration.
-    pub qpack: QpackConfig<T::EncoderPolicy>,
+    /// QPACK configuration.
+    pub qpack: QpackConfig<T::EncoderPolicy, T::DecoderOrigins>,
 }
 
 impl<T: ConnectionChoices> Clone for ConnectionConfig<T>
 where
     T::EncoderPolicy: Clone,
+    T::DecoderOrigins: Clone,
 {
     fn clone(&self) -> Self {
         Self {
@@ -135,6 +150,7 @@ where
 impl<T: ConnectionChoices> fmt::Debug for ConnectionConfig<T>
 where
     T::EncoderPolicy: fmt::Debug,
+    T::DecoderOrigins: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionConfig")
@@ -146,17 +162,24 @@ where
 impl<T: ConnectionChoices> PartialEq for ConnectionConfig<T>
 where
     T::EncoderPolicy: PartialEq,
+    T::DecoderOrigins: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
         self.qpack == other.qpack
     }
 }
 
-impl<T: ConnectionChoices> Eq for ConnectionConfig<T> where T::EncoderPolicy: Eq {}
+impl<T: ConnectionChoices> Eq for ConnectionConfig<T>
+where
+    T::EncoderPolicy: Eq,
+    T::DecoderOrigins: Eq,
+{
+}
 
 impl<T: ConnectionChoices> Default for ConnectionConfig<T>
 where
     T::EncoderPolicy: Default,
+    T::DecoderOrigins: Default,
 {
     fn default() -> Self {
         Self {
