@@ -3,7 +3,8 @@
 //!
 //! The extension adds the setting SETTINGS_WT_ENABLED, with which an endpoint
 //! states that it supports WebTransport over HTTP/3, and the error codes
-//! [`WT_ALPN_ERROR`], [`WT_REQUIREMENTS_NOT_MET`] and [`WT_SESSION_GONE`].
+//! [`WT_ALPN_ERROR`], [`WT_REQUIREMENTS_NOT_MET`],
+//! [`WT_BUFFERED_STREAM_REJECTED`] and [`WT_SESSION_GONE`].
 //! Put [`Part`] in a connection's list of parts to read the setting; without
 //! it, the setting is unknown and ignored.
 //!
@@ -64,6 +65,15 @@ pub const WT_ALPN_ERROR: ErrorCode = ErrorCode::new(VarInt::from_u32(0x0817_b3dd
 ///
 /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
 pub const WT_REQUIREMENTS_NOT_MET: ErrorCode = ErrorCode::new(VarInt::from_u32(0x212c_0d48));
+
+/// WT_BUFFERED_STREAM_REJECTED (0x3994bd84). A WebTransport data stream
+/// was rejected because the number of streams waiting for an established
+/// session exceeded the endpoint's limit. Its session is unaffected
+/// ([draft §4.6], [draft §9.5]).
+///
+/// [draft §4.6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.6
+/// [draft §9.5]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-9.5
+pub const WT_BUFFERED_STREAM_REJECTED: ErrorCode = ErrorCode::new(VarInt::from_u32(0x3994_bd84));
 
 /// WT_SESSION_GONE (0x170d7b68): a WebTransport data stream was aborted
 /// because its session has closed. An endpoint that no longer reads the
