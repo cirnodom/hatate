@@ -53,13 +53,19 @@ pub(super) struct References<'t, T> {
     pub(super) base: InsertCount,
 }
 
+/// A table lookup together with the absolute index that addressed it.
+pub(super) struct ReferencedEntry<D> {
+    pub(super) index: AbsoluteIndex,
+    pub(super) entry: DynamicEntry<D>,
+}
+
 impl<T: DynamicTable> References<'_, T> {
     /// The entry that a relative index refers to: absolute index
     /// Base − 1 − `index` (RFC 9204 §3.2.5).
     pub(super) fn relative(
         &self,
         index: PrefixedInt,
-    ) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
+    ) -> Result<ReferencedEntry<T::Bytes>, ReferenceError> {
         let absolute = self
             .base
             .get()
@@ -78,7 +84,7 @@ impl<T: DynamicTable> References<'_, T> {
     pub(super) fn post_base(
         &self,
         index: PrefixedInt,
-    ) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
+    ) -> Result<ReferencedEntry<T::Bytes>, ReferenceError> {
         let absolute = self
             .base
             .get()
@@ -94,7 +100,7 @@ impl<T: DynamicTable> References<'_, T> {
     fn absolute(
         &self,
         absolute_index: AbsoluteIndex,
-    ) -> Result<DynamicEntry<T::Bytes>, ReferenceError> {
+    ) -> Result<ReferencedEntry<T::Bytes>, ReferenceError> {
         if !absolute_index.is_before(self.required_insert_count) {
             return Err(ReferenceError::NotRequired {
                 absolute_index,
@@ -103,6 +109,10 @@ impl<T: DynamicTable> References<'_, T> {
         }
         self.table
             .entry(absolute_index)
+            .map(|entry| ReferencedEntry {
+                index: absolute_index,
+                entry,
+            })
             .ok_or(ReferenceError::Evicted { absolute_index })
     }
 }

@@ -65,7 +65,7 @@ use bytes::Buf;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
 use nitori_bytes::SplitTo;
-use reference::References;
+use reference::{ReferencedEntry, References};
 use snafu::{ResultExt, Snafu};
 
 pub use count::{AbsoluteIndex, InsertCount};
@@ -119,6 +119,21 @@ pub struct Field<S, H, D> {
     pub name: FieldBytes<S, H, D>,
     /// Decoded field value.
     pub value: FieldBytes<S, H, D>,
+}
+
+/// A field and the source of its representation, as read by
+/// [`Fields::next_with_source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldWithSource<S, H, D> {
+    /// The same field that [`Iterator::next`] would give.
+    pub field: Field<S, H, D>,
+    /// Octets occupied by this field line on the wire, including any
+    /// padding of its integers. The section prefix is excluded.
+    pub encoded_len: usize,
+    /// The dynamic entry referenced by the whole field or just its name,
+    /// resolved against the section's Base. Static references and fields
+    /// with literal names have no dynamic index.
+    pub absolute_index: Option<AbsoluteIndex>,
 }
 
 /// Failure while iterating over a section with a valid prefix.
@@ -226,12 +241,62 @@ pub struct Section<'t, S, H, T: DynamicTable> {
     pub fields: Fields<'t, S, H, T>,
 }
 
-/// An ordered sequence of decoded fields. The first error ends iteration.
+/// An ordered sequence of decoded fields. [`Iterator::next`] and
+/// [`Fields::next_with_source`] advance the same sequence and share its
+/// decoded size limit. The first error ends iteration through either method.
 pub struct Fields<'t, S, H, T: DynamicTable> {
     src: Option<S>,
     budget: Budget,
     references: References<'t, T>,
     huffman: PhantomData<fn() -> H>,
+}
+
+type SourcedField<S, H, D> = Result<FieldWithSource<S, H, D>, ReadError>;
+
+impl<S, H, T> Fields<'_, S, H, T>
+where
+    S: Buf + SplitTo + Clone,
+    H: Default + Extend<u8> + Clone,
+    T: DynamicTable,
+{
+    /// Reads the next field, keeping its actual encoded length and the
+    /// absolute index of any dynamic entry it references. Counting the
+    /// octets consumed includes the encoded form of Huffman literals.
+    ///
+    /// # Errors
+    ///
+    /// The same [`ReadError`] as [`Iterator::next`]. After an error or the
+    /// end of the section, both methods return `None`.
+    pub fn next_with_source(&mut self) -> Option<SourcedField<S, H, T::Bytes>> {
+        self.next_read(|src, budget, references| {
+            let before = src.remaining();
+            let mut absolute_index = None;
+            let field = read_one(src, budget, references, |index| {
+                absolute_index = Some(index)
+            })?;
+            Ok(FieldWithSource {
+                field,
+                encoded_len: before - src.remaining(),
+                absolute_index,
+            })
+        })
+    }
+
+    fn next_read<R>(
+        &mut self,
+        read: impl FnOnce(&mut S, &mut Budget, &References<'_, T>) -> Result<R, ReadError>,
+    ) -> Option<Result<R, ReadError>> {
+        let src = self.src.as_mut()?;
+        if !src.has_remaining() {
+            self.src = None;
+            return None;
+        }
+        let field = read(src, &mut self.budget, &self.references);
+        if field.is_err() {
+            self.src = None;
+        }
+        Some(field)
+    }
 }
 
 impl<S, H, T> Iterator for Fields<'_, S, H, T>
@@ -243,16 +308,7 @@ where
     type Item = Result<Field<S, H, T::Bytes>, ReadError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let src = self.src.as_mut()?;
-        if !src.has_remaining() {
-            self.src = None;
-            return None;
-        }
-        let field = read_one(src, &mut self.budget, &self.references);
-        if field.is_err() {
-            self.src = None;
-        }
-        Some(field)
+        self.next_read(|src, budget, references| read_one(src, budget, references, |_| {}))
     }
 }
 
@@ -276,8 +332,9 @@ struct Entry<S, H, D> {
 fn lookup<S, H, T: DynamicTable>(
     references: &References<'_, T>,
     index: TableIndex,
+    on_dynamic: impl FnOnce(AbsoluteIndex),
 ) -> Result<Entry<S, H, T::Bytes>, ReferenceError> {
-    let entry = match index {
+    let ReferencedEntry { index, entry } = match index {
         TableIndex::Static { index } => {
             let (name, value) = index.value().entry();
             return Ok(Entry {
@@ -290,6 +347,7 @@ fn lookup<S, H, T: DynamicTable>(
         TableIndex::Relative { index } => references.relative(index.value())?,
         TableIndex::PostBase { index } => references.post_base(index.value())?,
     };
+    on_dynamic(index);
     Ok(Entry {
         name_len: entry.name.as_ref().len(),
         value_len: entry.value.as_ref().len(),
@@ -302,6 +360,7 @@ fn read_one<S, H, T>(
     src: &mut S,
     budget: &mut Budget,
     references: &References<'_, T>,
+    on_dynamic: impl FnOnce(AbsoluteIndex),
 ) -> Result<Field<S, H, T::Bytes>, ReadError>
 where
     S: Buf + SplitTo + Clone,
@@ -312,7 +371,7 @@ where
     let head = field_line::read_head(src).context(LineSnafu)?;
     match head {
         Head::Indexed(index) => {
-            let entry = lookup(references, index).context(ReferenceSnafu)?;
+            let entry = lookup(references, index, on_dynamic).context(ReferenceSnafu)?;
             budget.charge(entry.name_len)?;
             budget.charge(entry.value_len)?;
             Ok(Field {
@@ -322,7 +381,7 @@ where
             })
         }
         Head::NameReference { name, never_index } => {
-            let entry = lookup(references, name).context(ReferenceSnafu)?;
+            let entry = lookup(references, name, on_dynamic).context(ReferenceSnafu)?;
             budget.charge(entry.name_len)?;
             let value = budget.literal(|limit| field_line::read_value(src, limit))?;
             Ok(Field {

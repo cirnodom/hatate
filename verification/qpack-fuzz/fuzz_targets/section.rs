@@ -127,13 +127,14 @@ struct Resolved<'a> {
     name: &'a [u8],
     value: &'a [u8],
     longest_literal: usize,
+    absolute_index: Option<u64>,
 }
 
 impl Context<'_> {
     /// The octets a line resolves to, or `None` where the section is
     /// invalid: a reference that the rules of RFC 9204 do not allow.
     fn resolve<'a>(&'a self, line: &'a Line<'_>) -> Option<Resolved<'a>> {
-        let dynamic = |index: &TableIndex| -> Option<&'a (Vec<u8>, Vec<u8>)> {
+        let dynamic = |index: &TableIndex| {
             let absolute = match index {
                 TableIndex::Relative { index } => {
                     self.base.checked_sub(index.value().get())?.checked_sub(1)?
@@ -146,7 +147,7 @@ impl Context<'_> {
             if absolute >= self.required {
                 return None;
             }
-            self.table.lookup(absolute)
+            self.table.lookup(absolute).map(|entry| (absolute, entry))
         };
         match line {
             FieldLine::Indexed {
@@ -156,29 +157,36 @@ impl Context<'_> {
                 Some(Resolved {
                     name,
                     value,
+                    absolute_index: None,
                     longest_literal: 0,
                 })
             }
             FieldLine::Indexed { index } => {
-                let (name, value) = dynamic(index)?;
+                let (absolute, (name, value)) = dynamic(index)?;
                 Some(Resolved {
                     name,
                     value,
+                    absolute_index: Some(absolute),
                     longest_literal: 0,
                 })
             }
             FieldLine::LiteralWithNameReference { name, value, .. } => {
-                let name = match name {
-                    TableIndex::Static { index } => index.value().entry().0,
-                    name => &dynamic(name)?.0,
+                let (absolute_index, name) = match name {
+                    TableIndex::Static { index } => (None, index.value().entry().0),
+                    name => {
+                        let (absolute, entry) = dynamic(name)?;
+                        (Some(absolute), entry.0.as_slice())
+                    }
                 };
                 Some(Resolved {
+                    absolute_index,
                     name,
                     value: value.as_ref(),
                     longest_literal: value.as_ref().len(),
                 })
             }
             FieldLine::LiteralWithLiteralName { name, value, .. } => Some(Resolved {
+                absolute_index: None,
                 name: name.as_ref(),
                 value: value.as_ref(),
                 longest_literal: name.as_ref().len().max(value.as_ref().len()),
@@ -225,7 +233,13 @@ fn walk<'a, T: DynamicTable>(
             assert!(fields.next().unwrap().is_err());
             break;
         }
-        let actual = fields.next().unwrap().unwrap();
+        let sourced = fields.next_with_source().unwrap().unwrap();
+        assert_eq!(sourced.encoded_len, body.len() - rest.len() - walk.accepted);
+        assert_eq!(
+            sourced.absolute_index.map(AbsoluteIndex::get),
+            expected.absolute_index
+        );
+        let actual = sourced.field;
         assert_eq!(actual.name.as_ref(), expected.name);
         assert_eq!(actual.value.as_ref(), expected.value);
         assert_eq!(actual.line, line);
