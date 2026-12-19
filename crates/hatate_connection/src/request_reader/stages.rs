@@ -48,18 +48,11 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         if matches!(self.input, Input::Unread(_)) && !self.read_first_frame().await? {
             return self.end();
         }
-        let at_first_frame = matches!(self.input, Input::First(_));
-        let Some(frames) = self.input.frames_mut() else {
-            return Err(ReadRequestStreamError::Failed);
-        };
-        let head = next_head::<LayerOf<S::Choices>>(frames, at_first_frame).await;
-        self.input.looked_at();
-        match head {
-            Ok(Head::Data { length }) => self.data(length),
-            Ok(Head::Headers) => self.headers::<B>().await,
-            Ok(Head::PushPromise) => Err(self.fail_connection(Breach::PushNotAllowed)),
-            Ok(Head::End) => self.end(),
-            Err(fault) => Err(self.read_failed(fault)),
+        match next_head(self).await? {
+            Head::Data { length } => self.data(length),
+            Head::Headers => self.headers::<B>().await,
+            Head::PushPromise => Err(self.fail_connection(Breach::PushNotAllowed)),
+            Head::End => self.end(),
         }
     }
 

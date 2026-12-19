@@ -344,3 +344,47 @@ fn continuing_one_data_payload_does_not_clone_header_metadata() {
         assert_eq!(CLONES.get(), 0);
     });
 }
+
+#[test]
+fn advancing_to_data_clones_only_the_two_fields_the_payload_owns() {
+    with_request(async |mut reader, send| {
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Headers(_))
+        ));
+        send.write(&[0x40, 0, 0x40, 1, b'x']);
+        CLONES.set(0);
+        let Some(RequestStreamFrame::Data(Data(payload))) =
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+        else {
+            panic!("missing DATA")
+        };
+        assert_eq!(payload.header().r#type.metadata.0, [0x40, 0]);
+        assert_eq!(payload.header().length.metadata.0, [0x40, 1]);
+        assert_eq!(CLONES.get(), 2);
+    });
+}
+
+#[test]
+fn advancing_to_trailers_skips_unread_data_and_unknown_frames_without_cloning() {
+    with_request(async |mut reader, send| {
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Headers(_))
+        ));
+        send.write(&[0, 1, b'x']);
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Data(_))
+        ));
+        // Unknown, reserved, then HEADERS with an empty field section.
+        send.write(&[0x2a, 1, b'y', 0x21, 1, b'z', 1, 2, 0, 0]);
+        send.end();
+        CLONES.set(0);
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Headers(_))
+        ));
+        assert_eq!(CLONES.get(), 0);
+    });
+}

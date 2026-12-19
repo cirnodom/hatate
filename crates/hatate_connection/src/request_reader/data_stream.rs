@@ -23,8 +23,9 @@ use hatate_wire::{
     stream::{LendFrameStream, NextFrameError, kind::RequestStreamKind, next_known_frame_lent},
 };
 use nitori_call::{
-    AccessPlan, CallSlot, Emitter, Lent, Operation, ProvideAccess, Receiver, ReceiverAccess,
-    ReceiverFamily, ReceiverSlot, Segmented, Start, ViewLoan, ViewProjection, project_access,
+    AccessOperation, AccessPlan, CallSlot, Emitter, Lent, Operation, ProvideAccess, Receiver,
+    ReceiverAccess, ReceiverFamily, ReceiverSlot, Segmented, Start, ViewLoan, ViewProjection,
+    project_access,
 };
 use nitori_io::{
     AtEnd, ChunkResult, Min, Read, ReadChunk, ReadResult, Skip, adapters::SegmentJoin,
@@ -353,7 +354,9 @@ where
     if !with_view(io, |view| view.reader.before_data_frame()).await? {
         return Ok(());
     }
-    let advanced = next_known_frame_lent(&mut ReaderFramesAccess { io, state: () }).await;
+    let advanced = Advance::<S>(PhantomData)
+        .run_on(ReaderFramesAccess { io, state: () })
+        .await;
     with_view(io, |view| {
         view.reader.after_data_frame(advanced, view.taken_over)
     })
@@ -416,6 +419,44 @@ impl<S: SharedConnection> ReceiverFamily for ReaderFrames<S> {
         = ReaderFramesView<'v, S>
     where
         Self: 'v;
+}
+
+// A frame-by-frame read holds the reader directly. Lend its input to
+// the same operation that advances the data stream through projected views.
+impl<S: SharedConnection> Receiver for ReaderFramesView<'_, S> {
+    type Family = ReaderFrames<S>;
+
+    fn view<'v>(self: Pin<&'v mut Self>) -> ReaderFramesView<'v, S>
+    where
+        Self::Family: 'v,
+    {
+        ReaderFramesView {
+            input: self.get_mut().input,
+        }
+    }
+}
+
+struct Advance<S>(PhantomData<fn(S) -> S>);
+
+impl<S, A> AccessOperation<A> for Advance<S>
+where
+    S: SharedConnection,
+    A: ReceiverAccess<Family = ReaderFrames<S>>,
+{
+    type Output = Option<Result<bool, NextError<S>>>;
+    type RunningOn = impl Future<Output = Self::Output>;
+
+    fn run_on(self, mut io: A) -> Self::RunningOn {
+        async move { next_known_frame_lent(&mut io).await }
+    }
+}
+
+pub(super) async fn advance<S: SharedConnection>(
+    input: &mut Input<LayerOf<S::Choices>>,
+) -> Option<Result<bool, NextError<S>>> {
+    Advance::<S>(PhantomData)
+        .run_on(&mut ReaderFramesView::<S> { input })
+        .await
 }
 
 /// Projects a view of [`DataFramesSource`] to a view of [`ReaderFrames`].
@@ -491,6 +532,28 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         }
     }
 
+    /// Both frame reads and data-stream reads leave the newly read head
+    /// on the frame stream. Only inspect it, borrowing its metadata.
+    pub(super) fn advanced_head(
+        &mut self,
+        advanced: Option<Result<bool, NextError<S>>>,
+    ) -> Result<Head, ReaderError<S>> {
+        match advanced {
+            None => Err(ReadRequestStreamError::Failed),
+            Some(Err(error)) => Err(self.read_failed(Fault::from(error))),
+            Some(Ok(false)) => Ok(Head::End),
+            Some(Ok(true)) => {
+                let frames = self
+                    .input
+                    .frames_mut()
+                    .ok_or(ReadRequestStreamError::Failed)?;
+                // invariant: next_known_frame_lent returns true only after
+                // skipping every reserved and unknown frame.
+                Ok(known_head(&frames.frame_ref()).expect("the read stops at a known frame"))
+            }
+        }
+    }
+
     /// The data stream read the next frame, with what `advanced` says: the
     /// checks of [`step`](Self::step), without reading the field section of
     /// a HEADERS frame, which is left for [`next_frame`](Self::next_frame).
@@ -502,22 +565,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         advanced: Option<Result<bool, NextError<S>>>,
         taken_over: bool,
     ) -> Result<(), ReaderError<S>> {
-        let head = match advanced {
-            // The frames were given up while the frame was read.
-            None => return Err(ReadRequestStreamError::Failed),
-            Some(Ok(false)) => Head::End,
-            Some(Ok(true)) => {
-                let Some(frames) = self.input.frames_mut() else {
-                    return Err(ReadRequestStreamError::Failed);
-                };
-                match known_head(&frames.frame_ref()) {
-                    Some(head) => head,
-                    // invariant: the read stops at a frame of a known type.
-                    None => unreachable!("a known frame has a known type"),
-                }
-            }
-            Some(Err(error)) => return Err(self.read_failed(Fault::from(error))),
-        };
+        let head = self.advanced_head(advanced)?;
         match head {
             Head::Data { .. } if taken_over => {
                 self.input.not_given();

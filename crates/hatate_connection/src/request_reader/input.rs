@@ -5,14 +5,9 @@ use hatate_wire::{
     frame::{Frame, FrameType, RequestFrameType},
     poisonable::Poisonable,
 };
-use nitori_call::OnReceiver;
 
-use super::fault::StreamFault;
-use crate::{
-    codeless::StoppedOnDrop,
-    quic::{Metadata, QuicLayer},
-    state::RequestFrames,
-};
+use super::{ReaderError, RequestStreamReader, data_stream::advance};
+use crate::{SharedConnection, codeless::StoppedOnDrop, quic::QuicLayer, state::RequestFrames};
 
 /// What a reader has of its stream.
 pub(super) enum Input<Y: QuicLayer> {
@@ -81,34 +76,20 @@ pub(super) enum Head {
     End,
 }
 
-/// Reads the head of the next frame of a type this endpoint knows, skipping
-/// the reserved and unknown frames. With `current`, the frame the stream is
-/// at is the one if it is of a type this endpoint knows.
-///
-/// # Errors
-///
-/// A [`Fault`](super::fault::Fault): the stream ended inside a frame, the head
-/// of a frame is not of a type allowed, or the stream failed.
-pub(super) async fn next_head<Y: QuicLayer>(
-    frames: &mut RequestFrames<Y>,
-    current: bool,
-) -> Result<Head, StreamFault<Y>>
-where
-    Metadata<Y>: nitori_io::Combine + Clone + Unpin,
-{
-    if current && let Some(head) = known_head(&frames.frame_ref()) {
+/// Give the first frame if it has not been looked at and is known.
+/// Otherwise skip the unread payload and any reserved or unknown frames.
+pub(super) async fn next_head<S: SharedConnection>(
+    reader: &mut RequestStreamReader<S>,
+) -> Result<Head, ReaderError<S>> {
+    if let Input::First(frames) = &mut reader.input
+        && let Some(head) = known_head(&frames.frame_ref())
+    {
+        reader.input.looked_at();
         return Ok(head);
     }
-    let frame = match frames.next_known_frame::<OnReceiver, _>().await {
-        Ok(Some(frame)) => frame,
-        Ok(None) => return Ok(Head::End),
-        Err(error) => return Err(error.into()),
-    };
-    match known_head(&frame) {
-        Some(head) => Ok(head),
-        // invariant: the frame is one of a type the parts know.
-        None => unreachable!("a known frame has a known type"),
-    }
+    let advanced = advance::<S>(&mut reader.input).await;
+    reader.input.looked_at();
+    reader.advanced_head(advanced)
 }
 
 /// The head of the frame the stream is at, if it is of a type this endpoint
