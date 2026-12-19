@@ -23,8 +23,8 @@ use hatate_connection_extended_connect::{
     RequestStreamFrame, headers_from_request, headers_from_response, into_request, into_response,
 };
 use hatate_connection_web_transport::{
-    CloseSessionError, FinishSessionError, InactiveSessionError, NextEventError, RequestDrainError,
-    Session, SessionEvent, SessionState, TerminatedSessionError,
+    CloseSessionError, FinishSessionError, InactiveSessionError, NextEventError, ReceivedClose,
+    RequestDrainError, Session, SessionEvent, SessionState, TerminatedSessionError,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::field::{ReadField as _, SetField as _};
@@ -46,11 +46,10 @@ fn close_session(code: u32, message: &str) -> CloseSession {
     )
 }
 
-/// The next event of `session`, which must be [`SessionEvent::Closed`]: its
-/// value.
+/// The next event must carry a WT_CLOSE_SESSION capsule. Return its value.
 fn expect_closed(ends: &[&End<Wt>], session: Pin<&mut WtSession>) -> CloseSession {
     match complete(ends, session.next_event()) {
-        Ok(SessionEvent::Closed(close)) => close,
+        Ok(SessionEvent::Closed(ReceivedClose::Capsule { value, .. })) => value,
         other => panic!("expected the session to be closed, got {other:?}"),
     }
 }
@@ -315,12 +314,12 @@ fn drain_is_requested_both_ways_and_the_session_goes_on() {
     let ends = [&pair.client, &pair.server];
     complete(&ends, pair.client_session.as_mut().request_drain()).unwrap();
     let event = complete(&ends, pair.server_session.as_mut().next_event()).unwrap();
-    assert!(matches!(event, SessionEvent::DrainRequested));
+    assert!(matches!(event, SessionEvent::DrainRequested(_)));
     complete(&ends, pair.server_session.as_mut().request_drain()).unwrap();
     complete(&ends, pair.server_session.as_mut().request_drain()).unwrap();
     for _ in 0..2 {
         let event = complete(&ends, pair.client_session.as_mut().next_event()).unwrap();
-        assert!(matches!(event, SessionEvent::DrainRequested));
+        assert!(matches!(event, SessionEvent::DrainRequested(_)));
     }
 
     // The session goes on: datagrams, then a close.

@@ -18,13 +18,16 @@ use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{PeerStream, code_or_closed};
 use crate::{
-    ConnectionComposition,
+    ConnectionComposition, LayerOf,
     codeless::CodelessReceiveStream,
     error::ConnectionError,
     protocol::{SettingList, WireParts},
-    quic::QuicLayer,
+    quic::{Metadata, QuicLayer},
     structure::{PeerUnidirectional, WakePriority},
 };
+
+type PeerControlStream<Y> =
+    ControlStream<WireParts, CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>, Metadata<Y>>;
 
 /// Reads the control stream: the SETTINGS frame it starts with, and then the
 /// frames after it, until it fails.
@@ -36,11 +39,7 @@ use crate::{
 pub(super) async fn read<T, W>(
     role: Role,
     host: &mut impl LentAccess<Family = W>,
-    mut stream: ControlStream<
-        WireParts,
-        CodelessReceiveStream<<crate::LayerOf<T::Choices> as QuicLayer>::ReceiveStream>,
-        (),
-    >,
+    mut stream: PeerControlStream<LayerOf<T::Choices>>,
 ) -> Result<(), ConnectionError>
 where
     T: ConnectionComposition,
@@ -55,7 +54,7 @@ where
         let mut payload = stream.frame().into_payload();
         while payload.remaining() > 0 {
             let parameter = payload
-                .decode::<SettingParameter, OnReceiver>()
+                .decode::<SettingParameter<_>, OnReceiver>()
                 .await
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),
@@ -91,7 +90,7 @@ where
         let mut payload = frame.into_payload();
         if frame_type == Http3FrameType::Goaway.value() {
             let id = payload
-                .decode_to_end::<Value<VarIntField<GoawayId>, ()>, OnReceiver>()
+                .decode_to_end::<Value<VarIntField<GoawayId>, _>, OnReceiver>()
                 .await
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),
@@ -116,7 +115,7 @@ where
             })?;
         } else if frame_type == Http3FrameType::MaxPushId.value() {
             let id = payload
-                .decode_to_end::<Value<VarIntField<PushId>, ()>, OnReceiver>()
+                .decode_to_end::<Value<VarIntField<PushId>, _>, OnReceiver>()
                 .await
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),
@@ -139,7 +138,7 @@ where
             // the framing's failure, and with a valid one there is still no
             // push to cancel.
             payload
-                .decode_to_end::<Value<VarIntField<PushId>, ()>, OnReceiver>()
+                .decode_to_end::<Value<VarIntField<PushId>, _>, OnReceiver>()
                 .await
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),

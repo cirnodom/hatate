@@ -28,7 +28,7 @@ use crate::{
     error::{ConnectionError, FrameOrderError},
     protocol::WireParts,
     qpack_table::QpackTablesOf,
-    quic::{QuicLayer, ReceiveStream, SendStream},
+    quic::{Metadata, QuicLayer, ReceiveStream, SendStream},
     request_reader::stop_on_drop,
     state::{Closing, DispatchedRequest, Incoming, LocalSide, RequestFrames},
     structure::{Connection, RequestAsk, RequestStart, RequestStream, WakePriority},
@@ -75,14 +75,19 @@ impl Refusal {
 /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
 async fn read_stream_start<Y: QuicLayer>(
     receive: Y::ReceiveStream,
-) -> Result<RequestFrames<Y>, Refusal> {
+) -> Result<RequestFrames<Y>, Refusal>
+where
+    Metadata<Y>: nitori_io::Combine + Clone + Unpin,
+{
     type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
     let start = <ReceivedBidirectionalStream<
         WireParts,
         ClientInitiatedBidirectional,
         Stream<Y>,
-        (),
-    > as DecodeFrom<Stream<Y>, OnReceiver>>::decode_from(CodelessReceiveStream::new(receive))
+        Metadata<Y>,
+    > as DecodeFrom<Stream<Y>, OnReceiver>>::decode_from(
+        CodelessReceiveStream::new(receive)
+    )
     .await;
     let start = match start {
         Ok(start) => start,
@@ -115,7 +120,7 @@ async fn read_stream_start<Y: QuicLayer>(
             Coproduct::Inl(frames) => {
                 let mut frames =
                     frames.map_io(|stream| StoppedOnDrop::new(stream, stop_on_drop(Role::Server)));
-                if frames.frame().frame_type()
+                if frames.frame_ref().frame_type()
                     == FrameType::Known(Coproduct::Inl(RequestFrameType::Data))
                 {
                     // The connection closes, and with it the stream.

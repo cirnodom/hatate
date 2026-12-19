@@ -16,7 +16,7 @@ use crate::{
     codeless::StoppedOnDrop,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
     protocol::{SettingList, WireParts},
-    quic::{QuicLayer, SendStream as _, StreamId},
+    quic::{Metadata, QuicLayer, SendStream as _, StreamId},
 };
 
 #[derive(Numbered)]
@@ -473,8 +473,12 @@ impl LocalSide {
 /// The frames of a request stream, at the first frame that the dispatch of the
 /// stream read: its type and its Length, not its payload. The receiving end
 /// stops the peer when it is dropped.
-pub(crate) type RequestFrames<Y> =
-    FrameStream<WireParts, RequestStreamKind, StoppedOnDrop<<Y as QuicLayer>::ReceiveStream>, ()>;
+pub(crate) type RequestFrames<Y> = FrameStream<
+    WireParts,
+    RequestStreamKind,
+    StoppedOnDrop<<Y as QuicLayer>::ReceiveStream>,
+    Metadata<Y>,
+>;
 
 /// A request stream the connection dispatched: what the application takes
 /// over, or what is turned away.

@@ -69,7 +69,7 @@ fn a_client_session_reads_the_capsules_of_the_server() {
     };
     assert_eq!(capsule.header.capsule_type().get().get(), 0x1234);
     let event = complete(&[client], bare.session.as_mut().next_event());
-    assert!(matches!(event, Ok(SessionEvent::DrainRequested)));
+    assert!(matches!(event, Ok(SessionEvent::DrainRequested(_))));
     assert_eq!(
         expect_closed(&[client], bare.session.as_mut()),
         close_session(9, "done")

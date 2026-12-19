@@ -4,6 +4,8 @@ use core::{fmt, marker::PhantomData};
 use nitori_buffer::record_queue::{
     IndexedRecordQueue, RecordQueue, WithByteCapacity, ring::RingRecordQueue,
 };
+use nitori_call::Receiver;
+use nitori_io::{Combine, Read};
 use sakuya_var_int::VarInt;
 
 use crate::{
@@ -20,8 +22,10 @@ use crate::{
 /// [`LayerChoices<Y, P, S>`] to also choose where the encoder's dynamic table
 /// keeps the names and values of its entries.
 pub trait ConnectionChoices: 'static {
-    /// The underlying QUIC layer.
-    type Layer: QuicLayer + 'static;
+    /// The underlying QUIC layer. The reader combines metadata within
+    /// fields and lends frames while retaining their headers in the stream.
+    type Layer: QuicLayer<ReceiveStream: Receiver<Family: Read<Metadata: Combine + Clone + Unpin>>>
+        + 'static;
     /// The QPACK encoder dynamic table insertion policy.
     type EncoderPolicy: DynamicTablePolicy + 'static = NameListPolicy;
     /// Where the QPACK encoder dynamic table keeps its entries.
@@ -72,6 +76,7 @@ type Choice<Y, P, S> = fn() -> (Y, P, S);
 impl<Y, P, S> ConnectionChoices for LayerChoices<Y, P, S>
 where
     Y: QuicLayer + 'static,
+    crate::quic::Metadata<Y>: Combine + Clone + Unpin,
     P: DynamicTablePolicy + 'static,
     S: RecordQueue<Meta = EncoderEntryMeta> + IndexedRecordQueue + WithByteCapacity + 'static,
 {

@@ -6,7 +6,7 @@ use hatate_connection::{
     ConnectionLoan, DataStreamReader, FinishRequestStreamError, LayerOf, RequestStreamReader,
     RequestStreamWriter, SharedConnection,
     error::ConnectionEnd,
-    quic::{BidirectionalStream, ReceiveError, SendError, StreamId},
+    quic::{BidirectionalStream, Metadata, ReceiveError, SendError, StreamId},
 };
 use hatate_connection_datagram::{DatagramReceiver, DatagramSender};
 use hatate_wire::error_code::ErrorCode;
@@ -24,7 +24,7 @@ mod event;
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
 pub use declare::{ClientRequirement, DeclareSessionError, ServerRequirement};
-pub use event::{CapsuleValue, NextEventError, SessionEvent, UninterpretedCapsule};
+pub use event::{CapsuleValue, NextEventError, ReceivedClose, SessionEvent, UninterpretedCapsule};
 
 /// The two ends of a request stream, as the connection hands them out.
 type Request<S> = BidirectionalStream<RequestStreamReader<S>, RequestStreamWriter<S>>;
@@ -118,7 +118,7 @@ pin_project_lite::pin_project! {
         #[pin]
         reader: DataStreamReader<S>,
         writer: ConnectWriter<S>,
-        reading: Reading,
+        reading: Reading<MetadataOf<S>>,
         datagram_sender: DatagramSender<S>,
         datagram_receiver: DatagramReceiver<S>,
     }
@@ -177,7 +177,7 @@ impl<S: WebTransportConnection> ConnectWriter<S> {
 ///
 /// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
 #[derive(Debug)]
-enum Reading {
+enum Reading<M> {
     /// Before the header of a capsule: `quota` is [`u64::MAX`] less what a
     /// read of the header that was dropped took of it, so the header is
     /// read from its start while `quota` is [`u64::MAX`].
@@ -188,17 +188,18 @@ enum Reading {
     /// In the value of the peer's WT_CLOSE_SESSION capsule, whose header is
     /// `header`, `left` bytes of which were not read.
     CloseValue {
-        header: CloseSessionHeader,
+        header: CloseSessionHeader<M>,
         left: u64,
     },
-    /// After the peer's WT_CLOSE_SESSION capsule, which said `close`: the
-    /// session is terminated, finished its side of the stream, and waits
-    /// for the end of the peer's side to give `close`, which nothing may
-    /// come before ([draft §6]). Kept across reads of an event that are
-    /// dropped, as waiting takes nothing from the stream.
+    /// The peer sent WT_CLOSE_SESSION. The session is terminated and has
+    /// finished its side of the stream. Keep the header and value until
+    /// the peer finishes its side ([draft §6]), even across cancelled reads.
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-    AfterClose { close: CloseSession },
+    AfterClose {
+        header: CloseSessionHeader<M>,
+        value: CloseSession<M>,
+    },
     /// A read of an event was dropped in the middle of a capsule header or
     /// of the value of a WT_CLOSE_SESSION capsule, whose bytes are gone:
     /// the session reads no more events.
@@ -210,7 +211,7 @@ enum Reading {
     Terminated { state: SessionState },
 }
 
-impl Reading {
+impl<M> Reading<M> {
     /// Before the header of the next capsule, of which nothing was read.
     const NEXT_HEADER: Self = Self::Header { quota: u64::MAX };
 
@@ -506,7 +507,7 @@ impl<S: WebTransportConnection> Session<S> {
 struct Parts<'a, S: WebTransportConnection> {
     reader: Pin<&'a mut DataStreamReader<S>>,
     writer: &'a mut ConnectWriter<S>,
-    reading: &'a mut Reading,
+    reading: &'a mut Reading<MetadataOf<S>>,
 }
 
 /// Determines the fallback [`SessionState`] after `ConnectionEnd::Panicked`
@@ -528,7 +529,7 @@ fn panicked_state<S: WebTransportConnection>(
 ///
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 fn terminate<S: WebTransportConnection>(
-    reading: &mut Reading,
+    reading: &mut Reading<MetadataOf<S>>,
     reader: &DataStreamReader<S>,
     panicked_fallback: SessionState,
 ) {
@@ -540,7 +541,7 @@ fn terminate<S: WebTransportConnection>(
 /// that `reader` reads, which the connection no longer keeps after this:
 /// one that was terminated was forgotten already.
 fn forget<S: WebTransportConnection>(
-    reading: &Reading,
+    reading: &Reading<MetadataOf<S>>,
     reader: &DataStreamReader<S>,
     panicked_fallback: SessionState,
 ) -> SessionState {
@@ -571,3 +572,6 @@ type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
 
 /// The failure of the receiving end of a stream of the connection `S`.
 type ReceiveErrorOf<S> = ReceiveError<LayerOf<<S as SharedConnection>::Choices>>;
+
+/// The metadata of bytes read from the CONNECT stream.
+type MetadataOf<S> = Metadata<LayerOf<<S as SharedConnection>::Choices>>;

@@ -50,7 +50,7 @@ where
     stream.set_max_table_capacity(QpackMaxTableCapacity::new(VarIntField::shortest(maximum)));
     loop {
         let instruction = stream
-            .next_instruction::<EntryBytes, Vec<u8>, (), OnReceiver>()
+            .next_instruction::<EntryBytes, Vec<u8>, _, OnReceiver>()
             .await
             .map_err(|error| ConnectionError::QpackEncoderStream {
                 code: code_or_closed(&error),
@@ -83,7 +83,7 @@ where
 {
     loop {
         let instruction = stream
-            .next_instruction::<(), OnReceiver>()
+            .next_instruction::<_, OnReceiver>()
             .await
             .map_err(|error| ConnectionError::QpackDecoderStream {
                 code: code_or_closed(&error),

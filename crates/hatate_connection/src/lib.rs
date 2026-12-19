@@ -71,7 +71,7 @@ pub use protocol::{ConnectionComposition, PartKeeps};
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
     BuildHeaders, Data, DataFrames, DataFramesSource, DataPayload, DataStream, DataStreamReader,
-    NextDataFrame, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
+    FrameHeader, NextDataFrame, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
     ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,
 };
 pub use request_writer::{

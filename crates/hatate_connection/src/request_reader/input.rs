@@ -1,14 +1,18 @@
 //! The stream a reader reads: what it has of it, and reading the head of
 //! the next frame from it.
-use frunk_core::coproduct::Coproduct;
+use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire::{
-    frame::{FrameType, RequestFrameType},
+    frame::{Frame, FrameType, RequestFrameType},
     poisonable::Poisonable,
 };
 use nitori_call::OnReceiver;
 
 use super::fault::StreamFault;
-use crate::{codeless::StoppedOnDrop, quic::QuicLayer, state::RequestFrames};
+use crate::{
+    codeless::StoppedOnDrop,
+    quic::{Metadata, QuicLayer},
+    state::RequestFrames,
+};
 
 /// What a reader has of its stream.
 pub(super) enum Input<Y: QuicLayer> {
@@ -88,16 +92,19 @@ pub(super) enum Head {
 pub(super) async fn next_head<Y: QuicLayer>(
     frames: &mut RequestFrames<Y>,
     current: bool,
-) -> Result<Head, StreamFault<Y>> {
-    if current && let Some(head) = known_head::<Y>(frames) {
+) -> Result<Head, StreamFault<Y>>
+where
+    Metadata<Y>: nitori_io::Combine + Clone + Unpin,
+{
+    if current && let Some(head) = known_head(&frames.frame_ref()) {
         return Ok(head);
     }
-    match frames.next_known_frame::<OnReceiver, _>().await {
-        Ok(Some(_)) => {}
+    let frame = match frames.next_known_frame::<OnReceiver, _>().await {
+        Ok(Some(frame)) => frame,
         Ok(None) => return Ok(Head::End),
         Err(error) => return Err(error.into()),
-    }
-    match known_head::<Y>(frames) {
+    };
+    match known_head(&frame) {
         Some(head) => Ok(head),
         // invariant: the frame is one of a type the parts know.
         None => unreachable!("a known frame has a known type"),
@@ -106,8 +113,9 @@ pub(super) async fn next_head<Y: QuicLayer>(
 
 /// The head of the frame the stream is at, if it is of a type this endpoint
 /// knows.
-pub(super) fn known_head<Y: QuicLayer>(frames: &mut RequestFrames<Y>) -> Option<Head> {
-    let frame = frames.frame();
+pub(super) fn known_head<P, M>(
+    frame: &Frame<FrameType<Coproduct<RequestFrameType, CNil>>, P, M>,
+) -> Option<Head> {
     let (frame_type, length) = match frame.frame_type() {
         FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
         FrameType::Reserved(_) | FrameType::Unknown(_) => return None,

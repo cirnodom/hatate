@@ -9,7 +9,10 @@ use bytes::Bytes;
 use hatate_qpack::section::{DecodeSectionPrefixError, SectionPrefix};
 use hatate_wire::frame::{codec::DecodeToEndError, payload::PayloadError};
 use nitori_call::OnReceiver;
-use nitori_io::calls::{ReadArrayError, ReadToEndError};
+use nitori_io::{
+    Value,
+    calls::{ReadArrayError, ReadToEndError},
+};
 
 use super::fault::{Breach, Fault};
 use crate::{
@@ -119,7 +122,7 @@ pub(super) async fn read_section<S: SharedConnection, T>(
     frames: &mut RequestFrames<LayerOf<S::Choices>>,
     decode: impl Fn(SectionPrefix, Bytes, &DecoderTable, bool) -> Result<Decoded<T>, DecodeHeadError>,
 ) -> Result<T, SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>> {
-    let mut payload = frames.frame().into_payload();
+    let mut payload = frames.frame_ref().into_payload();
     // A payload longer than the limit holds a section over the size limit
     // whatever it holds, and is not read ([RFC 9114 §4.2.2]).
     //
@@ -131,8 +134,11 @@ pub(super) async fn read_section<S: SharedConnection, T>(
             },
         ));
     }
-    let prefix = match payload.decode::<SectionPrefix, OnReceiver>().await {
-        Ok(prefix) => prefix,
+    let prefix = match payload
+        .decode::<Value<SectionPrefix, _>, OnReceiver>()
+        .await
+    {
+        Ok(prefix) => prefix.value,
         Err(error) => {
             return Err(match without_source(error) {
                 Ok(source) => SectionFault::Read(Fault::Breach(Breach::Decompression(
@@ -150,10 +156,13 @@ pub(super) async fn read_section<S: SharedConnection, T>(
         Err(_) => return Err(SectionFault::Ended),
     }
     let lines = match payload
-        .decode_to_end::<FieldSectionBytes, OnReceiver>()
+        .decode_to_end::<Value<FieldSectionBytes, _>, OnReceiver>()
         .await
     {
-        Ok(FieldSectionBytes(lines)) => lines.freeze(),
+        Ok(Value {
+            value: FieldSectionBytes(lines),
+            ..
+        }) => lines.freeze(),
         Err(error) => return Err(SectionFault::Read(bytes_fault(error))),
     };
     match decode_section(shared, stream, |table, advertised| {

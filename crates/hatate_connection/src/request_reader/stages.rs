@@ -104,7 +104,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     pub(super) fn payload_truncated(&mut self) -> bool {
         self.input
             .frames_mut()
-            .is_some_and(|frames| frames.frame().into_payload().truncated())
+            .is_some_and(|frames| frames.frame_ref().into_payload().truncated())
     }
 
     /// A DATA frame of `length` octets came.
@@ -138,7 +138,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                     );
                 }
                 self.received = received;
-                Ok(Step::Data { length })
+                Ok(Step::Data)
             }
         }
     }

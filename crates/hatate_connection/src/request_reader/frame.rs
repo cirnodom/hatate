@@ -1,8 +1,13 @@
 //! The frames a [`RequestStreamReader`](crate::RequestStreamReader) gives.
 use core::pin::Pin;
 
-use hatate_wire::frame::payload::{FramePayload, PayloadLimit, PayloadSource};
+use hatate_wire::frame::{
+    DataFrameType, Frame,
+    payload::{FramePayload, PayloadLimit, PayloadSource},
+};
 use nitori_call::{Receiver, ReceiverFamily};
+use nitori_io::Value;
+use sakuya_var_int::{VarInt, VarIntField};
 
 use iku_semantics::field::{FieldLine, FieldSection, WithIndexing};
 use iku_uri::Authority;
@@ -10,7 +15,7 @@ use iku_uri::Authority;
 use crate::{
     Headers, LayerOf, PseudoHeaders, SharedConnection,
     codeless::{Codeless, StoppedOnDrop},
-    quic::QuicLayer,
+    quic::{Metadata, QuicLayer},
 };
 
 /// Builds one received head or trailer section from its typed pseudo-headers
@@ -152,6 +157,16 @@ pub(super) type Payload<'a, S> = FramePayload<
     &'a mut PayloadLimit,
 >;
 
+/// The two fields of a received frame header, each with its original
+/// encoding width and the combined metadata of its own bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameHeader<T, M = ()> {
+    /// The type of the frame.
+    pub r#type: Value<VarIntField<T>, M>,
+    /// The length of its payload in bytes.
+    pub length: Value<VarIntField<VarInt>, M>,
+}
+
 /// The payload of a DATA frame: the bytes of the frame that are not read yet,
 /// read from the receiving end of the request stream, limited to the frame.
 ///
@@ -184,17 +199,41 @@ pub(super) type Payload<'a, S> = FramePayload<
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 pub struct DataPayload<'a, S: SharedConnection> {
     payload: Payload<'a, S>,
-    length: u64,
+    header: FrameHeader<DataFrameType, Metadata<LayerOf<S::Choices>>>,
 }
 
 impl<'a, S: SharedConnection> DataPayload<'a, S> {
-    pub(super) const fn new(payload: Payload<'a, S>, length: u64) -> Self {
-        Self { payload, length }
+    /// The reader has classified the current frame as DATA.
+    pub(super) fn new<T: Copy>(
+        frame: Frame<T, Payload<'a, S>, &Metadata<LayerOf<S::Choices>>>,
+    ) -> Self {
+        let header = FrameHeader {
+            r#type: Value {
+                // DATA has type zero and fits every encoding width.
+                value: VarIntField::new(DataFrameType, frame.r#type().width())
+                    .expect("DATA fits every width"),
+                metadata: (*frame.type_metadata()).clone(),
+            },
+            length: Value {
+                value: frame.length(),
+                metadata: (*frame.length_metadata()).clone(),
+            },
+        };
+        Self {
+            payload: frame.into_payload(),
+            header,
+        }
+    }
+
+    /// The original DATA header. Its metadata is separate from that of
+    /// every segment read from the payload.
+    pub const fn header(&self) -> &FrameHeader<DataFrameType, Metadata<LayerOf<S::Choices>>> {
+        &self.header
     }
 
     /// The length of the payload as the frame gave it, whatever was read.
     pub const fn frame_length(&self) -> u64 {
-        self.length
+        self.header.length.value.get().get()
     }
 
     /// The bytes of the payload that are not read or skipped yet.
@@ -206,7 +245,7 @@ impl<'a, S: SharedConnection> DataPayload<'a, S> {
 impl<S: SharedConnection> core::fmt::Debug for DataPayload<'_, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DataPayload")
-            .field("frame_length", &self.length)
+            .field("frame_length", &self.frame_length())
             .field("remaining", &self.remaining())
             .finish_non_exhaustive()
     }

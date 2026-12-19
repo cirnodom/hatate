@@ -39,7 +39,7 @@ use crate::{
     codeless::{Codeless, StoppedOnDrop},
     error::StreamReadError,
     protocol::{ReadRequest, Selected, WireParts},
-    quic::{QuicLayer, ReceiveError, StreamId},
+    quic::{Metadata, QuicLayer, ReceiveError, StreamId},
     state::RequestFrames,
 };
 
@@ -445,7 +445,7 @@ impl<S: SharedConnection> LendFrameStream for ReaderFrames<S> {
     type Parts = WireParts;
     type Kind = RequestStreamKind;
     type Io = StoppedOnDrop<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>;
-    type Metadata = ();
+    type Metadata = Metadata<LayerOf<S::Choices>>;
 
     fn frame_stream<'a, 'v>(
         view: Pin<&'a mut ReaderFramesView<'v, S>>,
@@ -510,7 +510,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                 let Some(frames) = self.input.frames_mut() else {
                     return Err(ReadRequestStreamError::Failed);
                 };
-                match known_head::<LayerOf<S::Choices>>(frames) {
+                match known_head(&frames.frame_ref()) {
                     Some(head) => head,
                     // invariant: the read stops at a frame of a known type.
                     None => unreachable!("a known frame has a known type"),
@@ -554,11 +554,11 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             return Err(self.fail_connection(super::Breach::Truncated));
         }
         match &mut self.input {
-            Input::Frames(frames) => Ok(matches!(
-                known_head::<LayerOf<S::Choices>>(frames),
-                Some(Head::Data { .. })
-            )
-            .then(|| frames.frame().into_payload())),
+            Input::Frames(frames) => {
+                let frame = frames.frame_ref();
+                Ok(matches!(known_head(&frame), Some(Head::Data { .. }))
+                    .then(|| frame.into_payload()))
+            }
             Input::First(_) => Ok(None),
             Input::Unread(_) | Input::Gone => Err(ReadRequestStreamError::Failed),
         }

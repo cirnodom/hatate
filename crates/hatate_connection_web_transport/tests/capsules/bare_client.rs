@@ -11,10 +11,10 @@ use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_io::prelude::*;
 
 use super::{
-    CloseSessionError, End, ErrorCode, NextEventError, RequestDrainError, RequestStreamFrame, Role,
-    Session, SessionEvent, SessionState, TERMINATED, TerminatedSessionError, Wt, WtSession, bytes,
-    close_session, complete, expect_closed, response, sends_no_datagrams, terminated,
-    write_response,
+    CloseSessionError, End, ErrorCode, NextEventError, ReceivedClose, RequestDrainError,
+    RequestStreamFrame, Role, Session, SessionEvent, SessionState, TERMINATED,
+    TerminatedSessionError, Wt, WtSession, bytes, close_session, complete, expect_closed, response,
+    sends_no_datagrams, terminated, write_response,
 };
 use crate::common::{
     self, CLIENT_CONTROL, Locals, capsule, close_capsule, data_after_head, data_frame,
@@ -164,10 +164,14 @@ fn the_end_of_the_stream_between_capsules_closes_with_code_0() {
     bare.stream.send.end();
     assert!(matches!(
         bare.next_event(),
-        Ok(SessionEvent::DrainRequested)
+        Ok(SessionEvent::DrainRequested(_))
     ));
-    let close = expect_closed(&[&bare.server], bare.session.as_mut());
-    assert_eq!(close, close_session(0, ""));
+    let Ok(SessionEvent::Closed(close)) = bare.next_event() else {
+        panic!("expected the session to end with FIN");
+    };
+    assert!(matches!(close, ReceivedClose::Fin));
+    assert_eq!(close.application_error_code(), 0);
+    assert_eq!(close.application_error_message(), "");
     assert!(bare.stream.receive.finished());
 }
 
@@ -218,7 +222,7 @@ fn capsules_the_session_does_not_interpret_are_given_with_their_value() {
     assert_eq!(read_value(6), (0x4242, 6, b"across".to_vec()));
     assert!(matches!(
         bare.next_event(),
-        Ok(SessionEvent::DrainRequested)
+        Ok(SessionEvent::DrainRequested(_))
     ));
 }
 
@@ -242,7 +246,7 @@ fn flow_control_capsules_are_skipped_with_their_values() {
     bare.send(&wire);
     assert!(matches!(
         bare.next_event(),
-        Ok(SessionEvent::DrainRequested)
+        Ok(SessionEvent::DrainRequested(_))
     ));
 
     // A read dropped in the value of one goes on skipping it.
@@ -253,7 +257,7 @@ fn flow_control_capsules_are_skipped_with_their_values() {
     bare.send(&drain_capsule());
     assert!(matches!(
         bare.next_event(),
-        Ok(SessionEvent::DrainRequested)
+        Ok(SessionEvent::DrainRequested(_))
     ));
 
     // A close after them comes as ever.
@@ -309,7 +313,7 @@ fn a_capsule_value_reads_as_ended_at_its_end() {
     );
     assert!(matches!(
         bare.next_event(),
-        Ok(SessionEvent::DrainRequested)
+        Ok(SessionEvent::DrainRequested(_))
     ));
 }
 
@@ -453,7 +457,7 @@ fn a_dropped_read_goes_on_where_it_stopped() {
     bare.send(&rest);
     assert!(matches!(
         bare.next_event(),
-        Ok(SessionEvent::DrainRequested)
+        Ok(SessionEvent::DrainRequested(_))
     ));
 }
 

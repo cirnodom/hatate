@@ -177,7 +177,7 @@ macro_rules! read_class {
                 <LayerOf<<T as ConnectionComposition>::Choices> as QuicLayer>::ReceiveStream,
             >;
             let start =
-                <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, ()> as DecodeFrom<
+                <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, _> as DecodeFrom<
                     Stream<T>,
                     OnReceiver,
                 >>::decode_from(CodelessReceiveStream::new(stream))

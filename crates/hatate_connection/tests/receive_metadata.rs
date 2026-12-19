@@ -1,0 +1,346 @@
+//! Read one byte per segment so even the fields of a frame header can span
+//! segments. Only this test layer marks those bytes.
+#![feature(impl_trait_in_assoc_type)]
+mod common;
+
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    rc::Rc,
+    task::{Context, Poll},
+};
+
+use bytes::{BufMut, Bytes};
+use common::{CONTROL_WITH_SETTINGS, poll_once, qpack::static_get};
+use hatate_connection::{
+    ConnectionDriver, ConnectionHandle, Data, LayerChoices, ReleasedReceiveStream,
+    RequestStreamFrame, RequestStreamReader, SharedConnectionDriver,
+    quic::{BidirectionalStream, QuicLayer, ReceiveStream, StreamId},
+    test_support::{
+        MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
+    },
+};
+use hatate_wire::{Role, error_code::ErrorCode};
+use nitori_call::{Receiver, family_receiver};
+use nitori_io::{
+    ChunkResult, ChunkSegment, Combine, Min, Read, ReadChunk, ReadChunkHostExt as _, ReadResult,
+    ReadSegment, Skip, calls::ReadToEndHostExt as _,
+};
+use sakuya_var_int::VarIntWidth;
+
+thread_local! {
+    static CLONES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Default)]
+struct Marks(Vec<u8>);
+
+impl Clone for Marks {
+    fn clone(&self) -> Self {
+        CLONES.set(CLONES.get() + 1);
+        Self(self.0.clone())
+    }
+}
+
+impl Combine for Marks {
+    fn combine(mut self, next: Self) -> Self {
+        self.0.extend(next.0);
+        self
+    }
+}
+
+struct Marked(MemoryReceiveStream);
+family_receiver!(impl [] for Marked);
+
+impl Read for Marked {
+    type Error = MemoryReadError;
+    type Metadata = Marks;
+    fn poll_read<'v, B: BufMut + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        out: &mut B,
+    ) -> Poll<ReadResult<Self>>
+    where
+        Self: 'v,
+    {
+        if !out.has_remaining_mut() {
+            return Poll::Ready(Ok(None));
+        }
+        Self::poll_read_chunk(host, cx, NonZeroUsize::MIN).map_ok(|chunk| {
+            chunk.map(|segment| {
+                out.put_slice(&segment.chunk);
+                ReadSegment {
+                    count: NonZeroUsize::MIN,
+                    metadata: segment.metadata,
+                }
+            })
+        })
+    }
+}
+
+impl ReadChunk for Marked {
+    type Chunk = Bytes;
+    fn poll_read_chunk<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        _: NonZeroUsize,
+    ) -> Poll<ChunkResult<Self>>
+    where
+        Self: 'v,
+    {
+        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        MemoryReceiveStream::poll_read_chunk(Pin::new(&mut view), cx, NonZeroUsize::MIN).map_ok(
+            |chunk| {
+                chunk.map(|segment| ChunkSegment {
+                    metadata: Marks(segment.chunk.to_vec()),
+                    chunk: segment.chunk,
+                })
+            },
+        )
+    }
+}
+
+impl Skip for Marked {
+    type Count = usize;
+    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        maximum: M,
+    ) -> Poll<Result<Option<usize>, MemoryReadError>>
+    where
+        Self: 'v,
+    {
+        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        MemoryReceiveStream::poll_skip(Pin::new(&mut view), cx, maximum)
+    }
+}
+
+impl ReceiveStream for Marked {
+    fn stream_id(&self) -> StreamId {
+        self.0.stream_id()
+    }
+    fn stop_sending(&mut self, code: ErrorCode) {
+        self.0.stop_sending(code)
+    }
+}
+
+#[derive(Clone)]
+struct MarkedLayer(MemoryLayer);
+
+type Bidi = BidirectionalStream<Marked, MemorySendStream>;
+
+impl QuicLayer for MarkedLayer {
+    type Error = <MemoryLayer as QuicLayer>::Error;
+    type SendStream = MemorySendStream;
+    type ReceiveStream = Marked;
+    type AcceptUnidirectional<'a> = impl Future<Output = Result<Marked, Self::Error>> + 'a;
+    type OpenUnidirectional<'a> = <MemoryLayer as QuicLayer>::OpenUnidirectional<'a>;
+    type AcceptBidirectional<'a> = impl Future<Output = Result<Bidi, Self::Error>> + 'a;
+    type OpenBidirectional<'a> = impl Future<Output = Result<Bidi, Self::Error>> + 'a;
+    type Ended<'a> = <MemoryLayer as QuicLayer>::Ended<'a>;
+
+    fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
+        async { QuicLayer::accept_unidirectional(&self.0).await.map(Marked) }
+    }
+
+    fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
+        QuicLayer::open_unidirectional(&self.0)
+    }
+
+    fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
+        async {
+            let stream = QuicLayer::accept_bidirectional(&self.0).await?;
+            Ok(Bidi {
+                receive: Marked(stream.receive),
+                send: stream.send,
+            })
+        }
+    }
+
+    fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
+        async {
+            let stream = QuicLayer::open_bidirectional(&self.0).await?;
+            Ok(Bidi {
+                receive: Marked(stream.receive),
+                send: stream.send,
+            })
+        }
+    }
+
+    fn close(&self, code: ErrorCode) {
+        self.0.close(code)
+    }
+    fn ended(&self) -> Self::Ended<'_> {
+        self.0.ended()
+    }
+}
+
+type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MarkedLayer>>>>;
+
+fn with_request(test: impl AsyncFnOnce(RequestStreamReader<Shared>, MemorySendStream)) {
+    let (peer, server) = memory_layers();
+    let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::new(
+        MarkedLayer(server),
+        Role::Server,
+    )));
+    let handle = ConnectionHandle::new(shared.clone());
+    let mut driver = SharedConnectionDriver::new(shared);
+    let control = peer.open_unidirectional();
+    control.write(&CONTROL_WITH_SETTINGS);
+    let raw = peer.open_bidirectional();
+    let request = static_get();
+    raw.send.write(&[0x40, 1, 0x80, 0, 0, request[1]]);
+    raw.send.write(&request[2..]);
+    let mut task = pin!(async {
+        let request = handle.accept_request().await.unwrap();
+        test(request.receive, raw.send).await;
+    });
+    for _ in 0..100 {
+        assert!(poll_once(&mut driver).is_pending());
+        if poll_once(&mut task).is_ready() {
+            return;
+        }
+    }
+    panic!("request did not complete");
+}
+
+#[test]
+fn separate_header_fields_and_payload_segments() {
+    with_request(async |mut reader, send| {
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Headers(_))
+        ));
+        send.write(&[0x40, 0, 0x80, 0, 0, 0]);
+        {
+            let Some(RequestStreamFrame::Data(Data(payload))) =
+                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            else {
+                panic!("missing empty DATA")
+            };
+            assert_eq!(payload.frame_length(), 0);
+            assert_eq!(payload.header().r#type.metadata.0, [0x40, 0]);
+            assert_eq!(payload.header().r#type.value.width(), VarIntWidth::Two);
+            assert_eq!(payload.header().length.metadata.0, [0x80, 0, 0, 0]);
+            assert_eq!(payload.header().length.value.width(), VarIntWidth::Four);
+        }
+        // Only the header has arrived. The payload must not be read yet.
+        send.write(&[0x40, 0, 0x40, 2]);
+        {
+            let Some(RequestStreamFrame::Data(Data(mut payload))) =
+                reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
+            else {
+                panic!("missing DATA")
+            };
+            assert_eq!(payload.frame_length(), 2);
+            assert_eq!(payload.header().length.metadata.0, [0x40, 2]);
+            send.write(b"ax");
+            let first = payload
+                .read_chunk_unpin(NonZeroUsize::MIN)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&first.chunk[..], b"a");
+            assert_eq!(first.metadata.0, b"a");
+            assert_eq!(payload.remaining(), 1);
+            assert_eq!(payload.frame_length(), 2);
+        }
+        // Continue the first payload, skip unknown, reserved and empty frames.
+        send.write(&[0x2a, 1, b'y', 0x21, 0, 0, 0, 0, 2, b'b', b'c', 0, 1, b'd']);
+        send.end();
+        let mut reader = pin!(reader.into_data_stream_reader());
+        let mut stream = reader.as_mut().data_stream();
+        let mut rest = Vec::new();
+        let read = Pin::new(&mut stream).read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"xbcd");
+        assert_eq!(read.metadata.0, b"xbcd");
+    });
+}
+
+#[test]
+fn release_retains_the_original_fields() {
+    with_request(async |reader, _send| {
+        let Some(ReleasedReceiveStream::Frames(mut frames)) = reader.into_stream() else {
+            panic!("missing frame stream")
+        };
+        let mut frame = frames.frame();
+        assert_eq!(frame.r#type().width(), VarIntWidth::Two);
+        assert_eq!(frame.length().width(), VarIntWidth::Four);
+        assert_eq!(frame.type_metadata().0, [0x40, 1]);
+        assert_eq!(frame.length_metadata().0, [0x80, 0, 0, static_get()[1]]);
+        let first = frame
+            .payload()
+            .read_chunk_unpin(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.metadata.0, [0]);
+    });
+}
+
+#[test]
+fn next_frame_finishes_a_cancelled_data_stream_header() {
+    with_request(async |mut reader, send| {
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Headers(_))
+        ));
+        let mut reader = pin!(reader.into_data_stream_reader());
+        send.write(&[0x40, 0, 0x40]);
+        {
+            let mut stream = reader.as_mut().data_stream();
+            let mut read = pin!(stream.read_chunk_unpin(NonZeroUsize::MIN));
+            assert!(poll_once(&mut read).is_pending());
+        }
+        send.write(&[1, b'z']);
+        send.end();
+        let Some(RequestStreamFrame::Data(Data(mut payload))) = reader
+            .as_mut()
+            .next_frame::<RequestStreamFrame<_>>()
+            .await
+            .unwrap()
+        else {
+            panic!("missing resumed DATA")
+        };
+        assert_eq!(payload.header().r#type.metadata.0, [0x40, 0]);
+        assert_eq!(payload.header().length.metadata.0, [0x40, 1]);
+        let byte = payload
+            .read_chunk_unpin(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(byte.metadata.0, b"z");
+    });
+}
+
+#[test]
+fn continuing_one_data_payload_does_not_clone_header_metadata() {
+    with_request(async |mut reader, send| {
+        assert!(matches!(
+            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap(),
+            Some(RequestStreamFrame::Headers(_))
+        ));
+        send.write(&[0, 61]);
+        send.write(&[b'a'; 61]);
+        let mut reader = pin!(reader.into_data_stream_reader());
+        let mut stream = reader.as_mut().data_stream();
+        // The first read advances to DATA. Count only reads within that frame.
+        let first = stream
+            .read_chunk_unpin(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.metadata.0, b"a");
+        CLONES.set(0);
+        for _ in 0..60 {
+            let segment = stream
+                .read_chunk_unpin(NonZeroUsize::MIN)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(segment.metadata.0, b"a");
+        }
+        assert_eq!(CLONES.get(), 0);
+    });
+}

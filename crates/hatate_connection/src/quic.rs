@@ -56,6 +56,9 @@ pub enum LayerEnd {
     ConnectionClosed,
 }
 
+/// The metadata of bytes read from a receiving end of the layer `Y`.
+pub type Metadata<Y> = <<<Y as QuicLayer>::ReceiveStream as Receiver>::Family as Read>::Metadata;
+
 /// The chunks the receiving ends of the layer `Y` give ([`ReadChunk`]).
 pub type Chunk<Y> = <<<Y as QuicLayer>::ReceiveStream as Receiver>::Family as ReadChunk>::Chunk;
 
@@ -249,10 +252,8 @@ pub trait QuicLayer: Clone + 'static {
 /// [RFC 9204 §4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.2
 pub trait ReceiveStream:
     Receiver<
-        Family: Read<
-            Metadata = (),
-            Error: ErrorCodeOf<ErrorCode> + core::error::Error + 'static,
-        > + ReadChunk
+        Family: Read<Error: ErrorCodeOf<ErrorCode> + core::error::Error + 'static>
+                    + ReadChunk
                     + Skip<Count = usize>,
     > + Unpin
 {

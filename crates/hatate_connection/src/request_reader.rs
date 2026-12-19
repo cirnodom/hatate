@@ -50,7 +50,8 @@ use nitori_codec::staged::MapIo;
 pub use data_stream::{DataFrames, DataFramesSource, DataStream, DataStreamReader, NextDataFrame};
 pub use error::ReadRequestStreamError;
 pub use frame::{
-    BuildHeaders, Data, DataPayload, ReceiveFrame, ReceivedRequestFrame, RequestStreamFrame,
+    BuildHeaders, Data, DataPayload, FrameHeader, ReceiveFrame, ReceivedRequestFrame,
+    RequestStreamFrame,
 };
 pub use released::ReleasedReceiveStream;
 
@@ -93,7 +94,7 @@ enum Stage {
 /// What reading one step of the stream gave.
 enum Step<T> {
     Headers(T),
-    Data { length: u64 },
+    Data,
     End,
 }
 
@@ -378,15 +379,14 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     {
         match self.step::<B>().await? {
             Step::Headers(result) => Ok(Some(F::headers(result))),
-            Step::Data { length } => {
+            Step::Data => {
                 let frames = self
                     .input
                     .frames_mut()
                     // invariant: a DATA frame was just given, which only a
                     // reader that has its frames does.
                     .expect("a reader that read a DATA frame has its frames");
-                let payload = frames.frame().into_payload();
-                Ok(Some(F::data(Data(DataPayload::new(payload, length)))))
+                Ok(Some(F::data(Data(DataPayload::new(frames.frame_ref())))))
             }
             Step::End => Ok(None),
         }
