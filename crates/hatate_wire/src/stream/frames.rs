@@ -270,9 +270,9 @@ impl<L: FrameSetOn<K>, K: StreamKind, M> FrameStreamState<L, K, M> {
 type BorrowedPayload<'s, I> = FramePayload<&'s mut I, &'s mut PayloadLimit>;
 
 impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
-    /// The current frame, with the metadata of the bytes of its head. Its
-    /// payload lends the stream limited to what is left of the payload,
-    /// which ends at the end of the payload.
+    /// The current frame, with cloned metadata for its Type and Length.
+    /// To borrow both instead, use [`frame_ref`](Self::frame_ref). The
+    /// payload lends the stream limited to what is left of the payload.
     ///
     /// The payload reads the IO itself, not through the poison state of the
     /// heads: a payload exists only while no head is being read, and when a
@@ -281,14 +281,37 @@ impl<L: FrameSetOn<K>, K: StreamKind, I, M: Clone> FrameStream<L, K, I, M> {
     /// those of the IO, and the values read from it have a poison state of
     /// their own.
     pub fn frame(&mut self) -> Frame<FrameType<L::FrameType>, BorrowedPayload<'_, I>, M> {
-        self.state
-            .head
-            .clone()
-            .map_payload(|()| FramePayload::borrowing(self.io.get_mut(), &mut self.state.limit))
+        self.frame_with(Clone::clone)
     }
 }
 
 impl<L: FrameSetOn<K>, K: StreamKind, I, M> FrameStream<L, K, I, M> {
+    /// The current frame, borrowing the metadata of its Type and Length.
+    /// The fields retain their original encoding widths. The payload borrows
+    /// the same stream and limit as [`frame`](Self::frame), so reading or
+    /// skipping bytes advances the same cursor.
+    pub fn frame_ref(&mut self) -> Frame<FrameType<L::FrameType>, BorrowedPayload<'_, I>, &M> {
+        self.frame_with(core::convert::identity)
+    }
+
+    fn frame_with<'a, N>(
+        &'a mut self,
+        metadata: impl Fn(&'a M) -> N,
+    ) -> Frame<FrameType<L::FrameType>, BorrowedPayload<'a, I>, N> {
+        let head = &self.state.head;
+        Frame::from_parts(
+            Value {
+                value: head.r#type(),
+                metadata: metadata(head.type_metadata()),
+            },
+            Value {
+                value: head.length(),
+                metadata: metadata(head.length_metadata()),
+            },
+            FramePayload::borrowing(self.io.get_mut(), &mut self.state.limit),
+        )
+    }
+
     pub(super) fn frame_type(&self) -> FrameType<L::FrameType> {
         self.state.frame_type()
     }

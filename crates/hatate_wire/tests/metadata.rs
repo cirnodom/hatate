@@ -16,22 +16,24 @@ use hatate_wire::{
         Frame, GoawayFrameType, Http3FrameType, SettingsFrameType, control::GoawayFrame,
         payload::FramePayload,
     },
+    poisonable::Poisonable,
     settings::{
         Setting, UnknownSetting,
         codec::{SettingParameter, SettingsPayload},
         set::{Settings, SettingsOf},
     },
     stream::{
-        ReceivedStream, class::ServerInitiatedUnidirectional, codec::ReceivedUnidirectionalStream,
-        http3::Http3UnidirectionalStream, kind::RequestStreamKind,
+        FrameStream, FrameStreamParts, ReceivedStream, class::ServerInitiatedUnidirectional,
+        codec::ReceivedUnidirectionalStream, http3::Http3UnidirectionalStream,
+        kind::RequestStreamKind,
     },
 };
-use nitori_call::{ReceiverAccess, call, family_receiver};
+use nitori_call::{OnReceiver, ReceiverAccess, call, family_receiver};
 use nitori_codec::{DecodeOn, prelude::*};
 use nitori_io::{
     Combine, Read, ReadSegment, Value, Write, WriteSegment, calls::ReadArrayError, prelude::*,
 };
-use sakuya_var_int::{VarInt, VarIntField};
+use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
 type Parts = HList![Part];
 
@@ -86,6 +88,45 @@ async fn read_goaway<A: ReceiverAccess<Family: Read<Metadata = Early, Error = Pa
     io: &mut A,
 ) -> Result<GoawayFrame<Early>, GoawayError> {
     GoawayFrame::<Early>::decode_from(io).await
+}
+
+#[test]
+fn a_frame_borrows_non_clone_metadata_and_resumes_the_payload() {
+    #[derive(Default)]
+    struct Positions(Vec<usize>);
+
+    impl Combine for Positions {
+        fn combine(mut self, next: Self) -> Self {
+            self.0.extend(next.0);
+            self
+        }
+    }
+
+    let wire = [0x40, 0, 0x80, 0, 0, 2, 5, 6];
+    let mut io = Poisonable::new(PacedSlice::new(&wire).with_metadata(|i| Positions(vec![i])));
+    let state = run(
+        FrameStream::<Parts, RequestStreamKind, _, Positions>::read::<OnReceiver, _>(
+            &mut io,
+            Role::Server,
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    let mut frames = FrameStream::from_parts(FrameStreamParts { io, state });
+    for (position, expected) in [(6, 5), (7, 6)] {
+        let mut frame = frames.frame_ref();
+        assert_eq!(frame.r#type().width(), VarIntWidth::Two);
+        assert_eq!(frame.length().width(), VarIntWidth::Four);
+        assert_eq!(frame.type_metadata().0, [0, 1]);
+        assert_eq!(frame.length_metadata().0, [2, 3, 4, 5]);
+        let next = run(frame
+            .payload()
+            .decode::<Value<VarInt, Positions>, OnReceiver>())
+        .unwrap();
+        assert_eq!(next.value.get(), expected);
+        assert_eq!(next.metadata.0, [position]);
+    }
+    assert_eq!(frames.payload_remaining(), 0);
 }
 
 #[test]
