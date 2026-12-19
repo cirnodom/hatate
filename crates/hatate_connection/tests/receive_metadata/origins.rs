@@ -1,4 +1,7 @@
 //! Follow QPACK references from application fields back to both streams.
+#[path = "origins/eviction.rs"]
+mod eviction;
+
 use super::{CLONES, LIMIT, MarkedLayer, Marks, drive};
 use crate::common::{
     CONTROL_WITH_SETTINGS, poll_once,
