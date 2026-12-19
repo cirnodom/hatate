@@ -8,7 +8,6 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use hatate_qpack::section::SectionPrefix;
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
 
 use nitori_driver::{
@@ -29,16 +28,12 @@ use crate::{
     clock::StoppedClock,
     config::ConnectionConfig,
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
-    head::{DecodeHeadError, Decoded},
-    headers::Headers,
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartListStart, PartLocals, Selected, Selection, SettingList, StartedParts,
-        StreamSide, TrackRequestStreams, start_parts,
+        PartDriverArgs, PartListStart, PartLocals, SettingList, StartedParts, StreamSide,
+        TrackRequestStreams, start_parts,
     },
-    qpack_table::{
-        DecodeFailure, DecoderTable, HeadersFrame, QpackTables, QpackTablesOf, SectionToken,
-    },
+    qpack_table::{QpackTables, QpackTablesOf},
     quic::{QuicLayer, StreamId},
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
     session::{
@@ -47,7 +42,7 @@ use crate::{
         __nitori_CallKind_SendEncoderInstructions, Accept, AcceptRequests, Closer, LocalStreams,
         SendDecoderInstructions, SendEncoderInstructions,
     },
-    state::{Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, PeerView, Quic},
+    state::{Closing, DispatchedRequest, Incoming, LocalSide, PeerSide, Quic},
     structure::{
         __nitori_HandleRequest_ConnectionHandler, __nitori_HandleRequest_PeerHandler,
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
@@ -56,7 +51,12 @@ use crate::{
 };
 
 pub(crate) mod host;
+mod peer;
+mod qpack;
 mod teardown;
+#[cfg(test)]
+mod tests;
+pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
 use teardown::Tree;
 
@@ -480,139 +480,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             .flatten()
     }
 
-    /// Reads the peer summary, whether from the live `PeerSide` component or
-    /// from the `PeerSummary` retained outside the tree after ending.
-    fn read_peer<R>(&mut self, read: impl FnOnce(PeerView<'_, T>) -> R) -> R {
-        let mut read = Some(read);
-        if let Some(res) = self.try_enter(|core| read.take().map(|f| f(core.peer.view()))) {
-            return res.expect("read runs once");
-        }
-        let read = read.take().expect("read runs once");
-        let Tree::Ended(outside) = &self.tree else {
-            unreachable!("try_enter failed only by ending the tree");
-        };
-        read(outside.peer.view())
-    }
-
-    pub(crate) fn connect_advertised(&mut self) -> bool {
-        // The table is read first: a client, and a server that does not
-        // advertise, do not enter the driver.
-        Selected::<T>::advertises_extended_connect(&self.local_settings)
-            && self
-                .try_enter(|core| core.local.settings_sent())
-                .unwrap_or(false)
-    }
-
-    pub(crate) fn with_settings_received<R>(
-        &mut self,
-        read: impl FnOnce(Option<&hatate_wire::settings::set::Settings<SettingList<T>>>) -> R,
-    ) -> R {
-        self.read_peer(|peer| read(peer.settings))
-    }
-
-    /// Runs `read` on the peer's settings, for a task of the application, once
-    /// its SETTINGS frame has arrived; until then the waker of `cx` is woken
-    /// when it arrives or the connection ends. `read` is taken from its
-    /// option when it runs, which is once.
-    ///
-    /// The settings are given after the connection ended too, if they had
-    /// arrived.
-    ///
-    /// # Errors
-    ///
-    /// How the connection ended, if it did before the frame arrived.
-    pub(crate) fn poll_settings_received<R>(
-        &mut self,
-        cx: &Context<'_>,
-        read: &mut Option<impl FnOnce(&hatate_wire::settings::set::Settings<SettingList<T>>) -> R>,
-    ) -> Poll<Result<R, ConnectionEnd>> {
-        if let Some(res) = self.try_enter(|core| {
-            if let Some(settings) = core.peer.settings.as_ref() {
-                // invariant: a task that got `Ready` is not polled again.
-                let read = read
-                    .take()
-                    .expect("the wait is not polled after it completed");
-                return Poll::Ready(Ok(read(settings)));
-            }
-            core.peer.keep_settings_waker(cx.waker());
-            Poll::Pending
-        }) {
-            return res;
-        }
-        let Tree::Ended(outside) = &self.tree else {
-            unreachable!("try_enter failed only by ending the tree");
-        };
-        if let Some(settings) = outside.peer.view().settings {
-            let read = read
-                .take()
-                .expect("the wait is not polled after it completed");
-            Poll::Ready(Ok(read(settings)))
-        } else {
-            Poll::Ready(Err(outside.end.clone()))
-        }
-    }
-
-    /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
-    /// §5.2]), or `None` if it sent none.
-    ///
-    /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
-    pub(crate) fn peer_goaway(&mut self) -> Option<GoawayId> {
-        self.read_peer(|peer| peer.goaway)
-    }
-
-    /// The highest Push ID the peer allowed with MAX_PUSH_ID ([RFC 9114
-    /// §7.2.7]), or `None` if it sent none.
-    ///
-    /// [RFC 9114 §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.7
-    pub(crate) fn peer_max_push_id(&mut self) -> Option<hatate_wire::frame::PushId> {
-        self.read_peer(|peer| peer.max_push_id)
-    }
-
-    /// Whether the peer's SETTINGS frame arrived.
-    pub(crate) fn peer_settings_received(&mut self) -> bool {
-        self.read_peer(|peer| peer.settings.is_some())
-    }
-
-    // The next three settings are found by their identifiers, because the
-    // list of the settings depends on the host's parts. The composition
-    // always starts with `Http` (`composition!` and the blanket
-    // implementation both ensure it), so the list holds `hatate_wire::Part`,
-    // which claims these types: a setting is `None` only when the peer did
-    // not send it.
-
-    /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
-    /// arrived and had one.
-    pub(crate) fn peer_max_field_section_size(
-        &mut self,
-    ) -> Option<hatate_wire::settings::MaxFieldSectionSize> {
-        self.read_peer(|peer| {
-            peer.settings?
-                .find::<hatate_wire::settings::MaxFieldSectionSize>()
-        })
-    }
-
-    /// The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY, if its SETTINGS frame
-    /// arrived and had one.
-    pub(crate) fn peer_qpack_max_table_capacity(
-        &mut self,
-    ) -> Option<hatate_wire_qpack::QpackMaxTableCapacity> {
-        self.read_peer(|peer| {
-            peer.settings?
-                .find::<hatate_wire_qpack::QpackMaxTableCapacity>()
-        })
-    }
-
-    /// The peer's SETTINGS_QPACK_BLOCKED_STREAMS, if its SETTINGS frame
-    /// arrived and had one.
-    pub(crate) fn peer_qpack_blocked_streams(
-        &mut self,
-    ) -> Option<hatate_wire_qpack::QpackBlockedStreams> {
-        self.read_peer(|peer| {
-            peer.settings?
-                .find::<hatate_wire_qpack::QpackBlockedStreams>()
-        })
-    }
-
     /// Has the connection send a GOAWAY frame with `id` on its control
     /// stream ([RFC 9114 §5.2]). A request on a stream the identifier names
     /// or lies below that is dispatched later is turned away when it is
@@ -670,127 +537,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// that the peer broke on a stream the application reads.
     pub(crate) fn fail(&mut self, error: ConnectionError) {
         let _ = self.try_enter(|core| core.closing.fail(error));
-    }
-
-    /// Reads the field section of the stream `stream` with `decode` against
-    /// the decoder's dynamic table, for a task of the application: the waker
-    /// of `cx` is woken when the table has the entries the section
-    /// requires, which it waits for, or when the connection ended.
-    ///
-    /// # Errors
-    ///
-    /// How the connection ended, if it did.
-    pub(crate) fn poll_decode_section<R>(
-        &mut self,
-        cx: &Context<'_>,
-        stream: StreamId,
-        decode: impl FnOnce(&DecoderTable) -> Result<Decoded<R>, DecodeHeadError>,
-    ) -> Poll<Result<Result<R, DecodeFailure>, ConnectionEnd>> {
-        let mut decode = Some(decode);
-        if let Some(polled) = self.try_enter(|core| {
-            let decode = decode.take().expect("decode runs at most once");
-            core.tables.poll_decode(core.closing, cx, stream, decode)
-        }) {
-            return polled.map(Ok);
-        }
-        let end = self.end().cloned().expect("ended after try_enter failed");
-        Poll::Ready(Err(end))
-    }
-
-    /// Whether the dynamic table has the insertions that the section of the
-    /// request stream `stream` with the prefix `prefix` requires: see
-    /// [`QpackTables::poll_section_ready`]. A task waits for it without the
-    /// rest of the section.
-    ///
-    /// # Errors
-    ///
-    /// How the connection ended, if it did.
-    pub(crate) fn poll_section_ready(
-        &mut self,
-        cx: &Context<'_>,
-        stream: StreamId,
-        prefix: SectionPrefix,
-    ) -> Poll<Result<Result<(), DecodeFailure>, ConnectionEnd>> {
-        if let Some(polled) =
-            self.try_enter(|core| core.tables.poll_section_ready(cx, stream, prefix))
-        {
-            return polled.map(Ok);
-        }
-        let end = self.end().cloned().expect("ended after try_enter failed");
-        Poll::Ready(Err(end))
-    }
-
-    /// How many streams are blocked on the dynamic table now.
-    #[cfg(test)]
-    pub(crate) fn blocked_streams(&mut self) -> usize {
-        self.try_enter(|core| core.tables.blocked_streams())
-            .unwrap_or(0)
-    }
-
-    /// Tells the peer's encoder that the application stopped reading the
-    /// request stream `stream` before the end of it, or that the peer reset
-    /// it ([RFC 9204 §2.2.2.2]). It does nothing when the connection is
-    /// ending or ended, which the peer's encoder is told of by the close; it
-    /// is also called when the stream is dropped, so it does not panic when
-    /// an earlier entry of the driver panicked.
-    ///
-    /// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
-    pub(crate) fn cancel_stream(&mut self, stream: StreamId) {
-        if self.end().is_some() {
-            return;
-        }
-        let _ = self.try_enter(|core| {
-            if core.closing.reason.is_none() {
-                core.tables.cancel_stream(core.closing, stream);
-            }
-        });
-    }
-
-    /// Encodes `headers` for `stream` into a HEADERS frame against the
-    /// connection's QPACK encoder table, returning `ConnectionEnded` without
-    /// touching the table if the connection has already ended, or
-    /// `PayloadTooLong` if the section exceeds the QUIC frame length limit.
-    pub(crate) fn encode_headers<N: nitori_bytes::AsBuf, V: nitori_bytes::AsBuf>(
-        &mut self,
-        stream: StreamId,
-        headers: Headers<
-            iku_semantics::field::FieldSection<iku_semantics::field::FieldLine<N, V>>,
-            crate::protocol::WireRequest,
-        >,
-    ) -> Result<(HeadersFrame, Option<SectionToken>), EncodeHeadersError> {
-        if let Some(end) = self.end_mut() {
-            return Err(EncodeHeadersError::ConnectionEnded(end.clone()));
-        }
-        if matches!(
-            &headers.pseudo,
-            crate::PseudoHeaders::Request(crate::protocol::WireRequest::ExtendedConnect { .. })
-        ) {
-            match self
-                .with_settings_received(|s| s.map(Selected::<T>::peer_permits_extended_connect))
-            {
-                None => return Err(EncodeHeadersError::SettingsPending),
-                Some(false) => return Err(EncodeHeadersError::ExtendedConnectNotEnabled),
-                Some(true) => {}
-            }
-        }
-        let mut headers = Some(headers);
-        if let Some(encoded) = self.try_enter(|core| {
-            let headers = headers.take().expect("headers consumed once");
-            core.tables.encode_headers(stream, headers)
-        }) {
-            return encoded.map_err(EncodeHeadersError::PayloadTooLong);
-        }
-        let end = self.end().cloned().expect("ended after try_enter failed");
-        Err(EncodeHeadersError::ConnectionEnded(end))
-    }
-
-    /// Rolls back an unacknowledged HEADERS section registered by
-    /// [`encode_headers`](Self::encode_headers) if writing the frame failed or
-    /// was cancelled. Safe to call after an earlier driver panic.
-    pub(crate) fn rollback_headers(&mut self, stream: StreamId, token: SectionToken) {
-        let _ = self.try_enter(|core| {
-            core.tables.encoder.rollback_outstanding(stream, token);
-        });
     }
 
     /// The request stream queued first, waiting for one, for a task of the
@@ -884,17 +630,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 }
 
-/// Why encoding outgoing HEADERS into an HTTP/3 frame failed.
-#[derive(Debug)]
-pub(crate) enum EncodeHeadersError {
-    SettingsPending,
-    ExtendedConnectNotEnabled,
-    /// The connection had already ended.
-    ConnectionEnded(ConnectionEnd),
-    /// The encoded section length exceeded the QUIC frame length limit.
-    PayloadTooLong(u64),
-}
-
 /// Why a task of the application cannot open a request stream.
 #[derive(Debug)]
 pub(crate) enum RequestLayerError {
@@ -973,85 +708,5 @@ impl<T: ConnectionComposition> Future for ConnectionDriver<T> {
                 None => Poll::Pending,
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-    use core::{
-        pin::Pin,
-        task::{Context, Poll, Waker},
-    };
-
-    use hatate_wire::error_code::ErrorCode;
-
-    use super::*;
-    use crate::{
-        config::LayerChoices,
-        quic::SendStream,
-        test_support::{MemoryLayer, MemorySendStream, memory_layers},
-    };
-
-    type Choices = LayerChoices<MemoryLayer>;
-
-    fn settle(driver: &mut ConnectionDriver<Choices>) {
-        for _ in 0..30 {
-            let polled = Pin::new(&mut *driver).poll(&mut Context::from_waker(Waker::noop()));
-            assert_eq!(polled, Poll::Pending, "the connection goes on");
-        }
-    }
-
-    /// Whether the node of the peer's stream `stream` is in the tree.
-    fn live(driver: &mut ConnectionDriver<Choices>, stream: &MemorySendStream) -> bool {
-        let at = KeyAddress::<Connection<Choices>, Connection<Choices>>::child::<
-            PeerUnidirectional<Choices>,
-            _,
-        >(stream.stream_id());
-        driver
-            .enter_driver(|driver| driver.operate(&at, |_| ()))
-            .flatten()
-            .is_some()
-    }
-
-    #[test]
-    fn the_nodes_of_streams_that_are_done_with_end() {
-        const STREAMS: usize = 64;
-        let (client, server) = memory_layers();
-        let mut driver = ConnectionDriver::<Choices>::new(server, Role::Server);
-        // The control stream of the peer is read as long as the connection
-        // lasts.
-        let control = client.open_unidirectional();
-        control.write(&[0x00, 0x04, 0x00]);
-        let streams: Vec<MemorySendStream> =
-            (0..STREAMS).map(|_| client.open_unidirectional()).collect();
-        settle(&mut driver);
-        // Nothing of a type has arrived: every stream keeps its node.
-        assert!(streams.iter().all(|stream| live(&mut driver, stream)));
-
-        // Unknown types are stopped, and a stream that ends before its type
-        // is no error: each of them is done with.
-        for (index, stream) in streams.iter().enumerate() {
-            if index % 2 == 0 {
-                stream.write(&[0x2a, b'a']);
-            } else {
-                stream.end();
-            }
-        }
-        settle(&mut driver);
-        for (index, stream) in streams.iter().enumerate() {
-            assert!(
-                !live(&mut driver, stream),
-                "the node of stream {index} ended"
-            );
-            if index % 2 == 0 {
-                assert_eq!(stream.stopped(), Some(ErrorCode::H3_STREAM_CREATION_ERROR));
-            }
-        }
-        assert!(
-            live(&mut driver, &control),
-            "the control stream is still read"
-        );
-        assert!(driver.peer_settings_received());
     }
 }

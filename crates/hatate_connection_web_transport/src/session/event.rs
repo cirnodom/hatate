@@ -13,20 +13,15 @@ use hatate_connection::DataStreamReader;
 use hatate_connection::{DataStream, ReadRequestStreamError};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use iku_capsule::{
-    CapsuleHeader, ReadCapsuleHeaderError, ReadCapsuleHeaderHostExt as _, SkipCapsuleValueError,
-    SkipCapsuleValueHostExt as _,
-};
+use iku_capsule::{CapsuleHeader, ReadCapsuleHeaderHostExt as _, SkipCapsuleValueHostExt as _};
 use iku_web_transport::{
     ApplicationErrorMessage, ApplicationErrorMessageTooLongError, CloseSession, CloseSessionHeader,
-    CloseSessionHeaderError, DrainSession, ReadCloseSessionError, ReadCloseSessionHostExt as _,
-    WebTransportCapsuleType,
+    CloseSessionHeaderError, DrainSession, ReadCloseSessionHostExt as _, WebTransportCapsuleType,
 };
 use nitori_call::{Receiver, ReceiverFamily};
 #[cfg(doc)]
 use nitori_io::prelude::*;
-use nitori_io::{AtEnd, adapters::ReadLimit, calls::ReadBeError};
-use sakuya_var_int::stream::ReadVarIntError;
+use nitori_io::{AtEnd, adapters::ReadLimit};
 use snafu::{ResultExt as _, Snafu};
 
 use super::{
@@ -34,6 +29,10 @@ use super::{
     panicked_state, terminate,
 };
 use crate::connection::WebTransportConnection;
+
+mod failure;
+
+use failure::Failure;
 
 /// What the capsules of the CONNECT stream of an established [`Session`]
 /// say ([`Session::next_event`]).
@@ -246,67 +245,6 @@ pub enum NextEventError<E> {
     #[doc(alias = "WT_STREAM_DATA_BLOCKED")]
     #[snafu(display("a WT_STREAM_DATA_BLOCKED capsule came, which is prohibited"))]
     StreamDataBlockedProhibited,
-}
-
-/// How reading a capsule failed, before the session acts on it.
-enum Failure<E> {
-    /// The data stream failed.
-    Read(ReadRequestStreamError<E>),
-    /// The capsule is malformed or ends the session wrongly: the stream is
-    /// reset with H3_MESSAGE_ERROR.
-    Malformed(NextEventError<E>),
-}
-
-impl<E> Failure<E> {
-    fn truncated() -> Self {
-        Self::Malformed(NextEventError::Truncated)
-    }
-}
-
-impl<E> From<ReadVarIntError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: ReadVarIntError<ReadRequestStreamError<E>>) -> Self {
-        match error {
-            ReadVarIntError::Incomplete { .. } => Self::truncated(),
-            ReadVarIntError::Receiver { source, .. } => Self::Read(source),
-        }
-    }
-}
-
-impl<E> From<ReadCapsuleHeaderError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: ReadCapsuleHeaderError<ReadRequestStreamError<E>>) -> Self {
-        match error {
-            ReadCapsuleHeaderError::Type { source } | ReadCapsuleHeaderError::Length { source } => {
-                source.into()
-            }
-        }
-    }
-}
-
-impl<E> From<SkipCapsuleValueError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: SkipCapsuleValueError<ReadRequestStreamError<E>>) -> Self {
-        match error {
-            SkipCapsuleValueError::Incomplete { .. } => Self::truncated(),
-            SkipCapsuleValueError::Receiver { source, .. } => Self::Read(source),
-        }
-    }
-}
-
-impl<E> From<ReadCloseSessionError<ReadRequestStreamError<E>>> for Failure<E> {
-    fn from(error: ReadCloseSessionError<ReadRequestStreamError<E>>) -> Self {
-        match error {
-            ReadCloseSessionError::Code {
-                source: ReadBeError::Incomplete { .. },
-            }
-            | ReadCloseSessionError::MessageIncomplete { .. } => Self::truncated(),
-            ReadCloseSessionError::Code {
-                source: ReadBeError::Receiver { source, .. },
-            }
-            | ReadCloseSessionError::MessageReceiver { source, .. } => Self::Read(source),
-            ReadCloseSessionError::MessageNotUtf8 { source } => {
-                Self::Malformed(NextEventError::CloseMessageNotUtf8 { source })
-            }
-        }
-    }
 }
 
 impl<'a, S: WebTransportConnection> Parts<'a, S> {

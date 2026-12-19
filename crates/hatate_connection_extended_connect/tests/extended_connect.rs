@@ -1,5 +1,8 @@
+#[path = "extended_connect/advertisement.rs"]
+mod advertisement;
+
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     future::{Future, poll_fn},
     pin::{Pin, pin},
     rc::Rc,
@@ -11,8 +14,8 @@ use hatate_connection::{
     LayerChoices, PseudoHeaders, ReadRequestStreamError, SharedConnectionDriver,
     WriteRequestStreamError,
     error::MalformedMessageError,
-    quic::{BidirectionalStream, QuicLayer},
-    test_support::{MemoryLayer, MemoryReceiveStream, MemorySendStream, memory_layers},
+    quic::BidirectionalStream,
+    test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_extended_connect::{
     ConnectProtocolExt as _, Headers, Part, RequestStreamFrame, Settings, headers_from_request,
@@ -47,11 +50,6 @@ use nitori_driver::nitori_hetero::{
 /// HTTP/3 with extended CONNECT on the in-memory layer.
 struct Selected;
 hatate_connection::composition!(impl for Selected: LayerChoices<MemoryLayer>, [Http, Part]);
-
-/// HTTP/3 with extended CONNECT on a layer that holds back its control
-/// stream ([`GatedLayer`]).
-struct GatedSelected;
-hatate_connection::composition!(impl for GatedSelected: LayerChoices<GatedLayer>, [Http, Part]);
 
 type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
 
@@ -415,134 +413,6 @@ fn a_client_setting_cannot_authorize_extended_connect_on_a_server() {
         assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
         assert_eq!(observer.closed(), None);
     }
-}
-
-#[derive(Default)]
-struct ControlGate {
-    open: Cell<bool>,
-    waker: RefCell<Option<Waker>>,
-}
-
-impl ControlGate {
-    fn release(&self) {
-        self.open.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-}
-
-#[derive(Clone)]
-struct GatedLayer {
-    inner: MemoryLayer,
-    gate: Rc<ControlGate>,
-}
-
-impl QuicLayer for GatedLayer {
-    type Error = <MemoryLayer as QuicLayer>::Error;
-    type ReceiveStream = MemoryReceiveStream;
-    type SendStream = MemorySendStream;
-    type AcceptUnidirectional<'a> = <MemoryLayer as QuicLayer>::AcceptUnidirectional<'a>;
-    type OpenUnidirectional<'a> =
-        Pin<Box<dyn Future<Output = Result<Self::SendStream, Self::Error>> + 'a>>;
-    type AcceptBidirectional<'a> = <MemoryLayer as QuicLayer>::AcceptBidirectional<'a>;
-    type OpenBidirectional<'a> = <MemoryLayer as QuicLayer>::OpenBidirectional<'a>;
-    type Ended<'a> = <MemoryLayer as QuicLayer>::Ended<'a>;
-
-    fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
-        QuicLayer::accept_unidirectional(&self.inner)
-    }
-
-    fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
-        Box::pin(async {
-            poll_fn(|cx| {
-                if self.gate.open.get() {
-                    Poll::Ready(())
-                } else {
-                    self.gate.waker.replace(Some(cx.waker().clone()));
-                    Poll::Pending
-                }
-            })
-            .await;
-            QuicLayer::open_unidirectional(&self.inner).await
-        })
-    }
-
-    fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
-        QuicLayer::accept_bidirectional(&self.inner)
-    }
-
-    fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
-        QuicLayer::open_bidirectional(&self.inner)
-    }
-
-    fn close(&self, code: ErrorCode) {
-        self.inner.close(code);
-    }
-
-    fn ended(&self) -> Self::Ended<'_> {
-        self.inner.ended()
-    }
-}
-
-#[test]
-fn a_server_with_an_enabled_setting_rejects_until_it_advertises() {
-    let (peer, server) = memory_layers();
-    let observer = server.clone();
-    let gate = Rc::new(ControlGate::default());
-    let (mut driver, handle) = share(ConnectionDriver::<GatedSelected>::new(
-        GatedLayer {
-            inner: server,
-            gate: gate.clone(),
-        },
-        Role::Server,
-    ));
-
-    let wire = wire_headers(WEBSOCKET);
-    let early = peer.open_bidirectional();
-    early.send.write(&wire);
-    let BidirectionalStream {
-        receive: mut reader,
-        send: _writer,
-    } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
-    assert!(peer.accept_unidirectional().is_none());
-    drive(&mut [&mut driver], async {
-        let received = reader.next_frame::<RequestStreamFrame<_>>().await;
-        assert!(
-            matches!(
-                received,
-                Err(ReadRequestStreamError::Malformed {
-                    source: MalformedMessageError::ProtocolNotEnabled,
-                })
-            ),
-            "{received:?}"
-        );
-    });
-    assert_eq!(early.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
-    assert_eq!(observer.closed(), None);
-
-    gate.release();
-    drive(&mut [&mut driver], async {});
-    assert_eq!(extended_setting(&peer), Some(1));
-    let authorized = peer.open_bidirectional();
-    authorized.send.write(&wire);
-    let BidirectionalStream {
-        receive: mut reader,
-        send: _writer,
-    } = drive(&mut [&mut driver], handle.accept_request()).unwrap();
-    drive(&mut [&mut driver], async {
-        let Some(RequestStreamFrame::Headers(headers)) =
-            reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
-        else {
-            panic!("expected request HEADERS after advertising");
-        };
-        assert!(matches!(
-            headers.pseudo,
-            PseudoHeaders::Request(Sum2::V1(_))
-        ));
-    });
-    assert_eq!(authorized.send.stopped(), None);
-    assert_eq!(observer.closed(), None);
 }
 
 #[test]

@@ -1,6 +1,9 @@
 #![feature(impl_trait_in_assoc_type)]
 //! The parts of HTTP/3, HTTP Datagrams and Extended CONNECT in one list
 //! (RFC 9114 §9, RFC 9297 §2.1.1, RFC 8441 §3, RFC 9220 §3).
+#[path = "composition/streams.rs"]
+mod streams;
+
 use frunk_core::{
     HList,
     coproduct::{CoprodInjector, Coproduct},
@@ -8,7 +11,7 @@ use frunk_core::{
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
-    frame::{Frame, SettingsFrameType, payload::PayloadError, set::FramePartOn},
+    frame::{Frame, SettingsFrameType, payload::PayloadError},
     parts::PartsError,
     settings::{
         Http2SettingIdentifierError, Keyed, KeyedSetting, MaxFieldSectionSize, Setting,
@@ -18,27 +21,14 @@ use hatate_wire::{
         },
         set::{SettingList, Settings, SettingsOf},
     },
-    stream::{
-        ReceivedStream,
-        class::{
-            ClientInitiatedBidirectional, ClientInitiatedUnidirectional,
-            ServerInitiatedBidirectional, ServerInitiatedUnidirectional,
-        },
-        codec::{
-            ReadBidirectionalStreamError, ReadUnidirectionalStreamError,
-            ReceivedBidirectionalStream, ReceivedUnidirectionalStream,
-        },
-        http3::Http3UnidirectionalStream,
-        kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
-        part::{StreamSet, StreamVerdict},
-    },
+    stream::kind::ControlStreamKind,
     test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use hatate_wire_datagram::{H3Datagram, H3DatagramValueError};
 use hatate_wire_extended_connect::{EnableConnectProtocol, EnableConnectProtocolValueError};
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_call::{ReceiverAccess, call};
-use nitori_codec::{DecodeFrom as _, host::EncodeHostExt as _};
+use nitori_codec::host::EncodeHostExt as _;
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -149,156 +139,6 @@ where
     assert_eq!(payload.remaining(), 0, "the payload was read to its end");
     Ok(read)
 }
-
-/// How a stream of the parts of a list started.
-#[derive(Debug, PartialEq, Eq)]
-enum Started {
-    /// A request stream at its first frame, of this type.
-    Request(u64),
-    /// A control stream at its first frame, of this type.
-    Control(u64),
-    /// A push stream with this Push ID, at its first frame, of this type.
-    Push(u64, u64),
-    QpackEncoder,
-    QpackDecoder,
-    /// A stream no part claims, with its value.
-    Unknown(u64),
-    /// No first value: the stream ended or held only reserved frames.
-    Empty,
-    /// A part rejects the stream with this code.
-    Rejected(ErrorCode),
-}
-
-/// What a unidirectional stream that was read comes to, given the part of
-/// HTTP/3's stream out of the known stream's sum.
-macro_rules! started_unidirectional {
-    ($stream:expr, |$known:ident| $http3:expr) => {
-        match $stream.map(|stream| stream.into_stream()) {
-            Err(ReadUnidirectionalStreamError::EndedBeforeType) => Started::Empty,
-            Err(error) => panic!("{error:?}"),
-            Ok(ReceivedStream::Unknown(unknown)) => Started::Unknown(unknown.value().get()),
-            Ok(ReceivedStream::Known(known)) => {
-                let $known = known.into_stream();
-                match $http3 {
-                    Http3UnidirectionalStream::Control(mut control) => {
-                        Started::Control(control.frame().frame_type().value().get())
-                    }
-                    Http3UnidirectionalStream::Push(mut push) => Started::Push(
-                        push.push_id().get().get().get(),
-                        push.frames().frame().frame_type().value().get(),
-                    ),
-                    Http3UnidirectionalStream::QpackEncoder(_) => Started::QpackEncoder,
-                    Http3UnidirectionalStream::QpackDecoder(_) => Started::QpackDecoder,
-                }
-            }
-        }
-    };
-}
-
-/// Reads the start of streams with the parts of a list. `$known` takes the
-/// sum of the streams the parts of the list give and returns the stream of
-/// HTTP/3, the only part that has any; the others' are empty.
-macro_rules! streams {
-    ($request:ident, $unidirectional:ident, $list:ty, |$known:ident| $http3:expr) => {
-        /// A client-initiated bidirectional stream.
-        #[call(sync)]
-        async fn $request<
-            F: Read + Skip<Count = usize, Metadata = ()>,
-            A: ReceiverAccess<Family = F>,
-        >(
-            io: &mut A,
-        ) -> Started
-        where
-            <F as Read>::Error: core::fmt::Debug
-                + hatate_wire::error_code::ErrorCodeOf<hatate_wire::error_code::ErrorCode>,
-        {
-            match ReceivedBidirectionalStream::<$list, ClientInitiatedBidirectional, _, ()>::decode_from(
-                &mut *io,
-            )
-            .await
-            {
-                Err(ReadBidirectionalStreamError::EndedBeforeType) => Started::Empty,
-                Err(error) => Started::Rejected(error.error_code().unwrap()),
-                Ok(ReceivedStream::Unknown(unknown)) => {
-                    Started::Unknown(unknown.value().get())
-                }
-                Ok(ReceivedStream::Known(known)) => {
-                    let $known = known.into_stream();
-                    let mut request = $http3;
-                    Started::Request(request.frame().frame_type().value().get())
-                }
-            }
-        }
-
-        /// A unidirectional stream that the peer opened; `server` tells whether
-        /// the server opened it.
-        #[call(sync)]
-        async fn $unidirectional<
-            F: Read + Skip<Count = usize, Metadata = ()>,
-            A: ReceiverAccess<Family = F>,
-        >(
-            io: &mut A,
-            server: bool,
-        ) -> Started
-        where
-            <F as Read>::Error: core::fmt::Debug
-                + hatate_wire::error_code::ErrorCodeOf<hatate_wire::error_code::ErrorCode>,
-        {
-            if server {
-                let stream = ReceivedUnidirectionalStream::<
-                    $list,
-                    ServerInitiatedUnidirectional,
-                    _,
-                    (),
-                >::decode_from(&mut *io)
-                .await;
-                started_unidirectional!(stream, |$known| $http3)
-            } else {
-                let stream = ReceivedUnidirectionalStream::<
-                    $list,
-                    ClientInitiatedUnidirectional,
-                    _,
-                    (),
-                >::decode_from(&mut *io)
-                .await;
-                started_unidirectional!(stream, |$known| $http3)
-            }
-        }
-    };
-}
-
-streams!(request_all, unidirectional_all, All, |known| match known {
-    Coproduct::Inl(http3) => http3,
-    Coproduct::Inr(Coproduct::Inl(none)) => match none {},
-    Coproduct::Inr(Coproduct::Inr(Coproduct::Inl(none))) => match none {},
-    Coproduct::Inr(Coproduct::Inr(Coproduct::Inr(none))) => match none {},
-});
-streams!(
-    request_reversed,
-    unidirectional_reversed,
-    Reversed,
-    |known| match known {
-        Coproduct::Inl(none) => match none {},
-        Coproduct::Inr(Coproduct::Inl(none)) => match none {},
-        Coproduct::Inr(Coproduct::Inr(Coproduct::Inl(http3))) => http3,
-        Coproduct::Inr(Coproduct::Inr(Coproduct::Inr(none))) => match none {},
-    }
-);
-streams!(
-    request_http3_only,
-    unidirectional_http3_only,
-    Http3Only,
-    |known| match known {
-        Coproduct::Inl(http3) => http3,
-        Coproduct::Inr(none) => match none {},
-    }
-);
-
-type Reversed = HList![
-    hatate_wire_extended_connect::Part,
-    hatate_wire_datagram::Part,
-    hatate_wire::Part
-];
 
 fn frame(payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() < 64);
@@ -637,177 +477,6 @@ fn each_setting_of_the_extensions_is_written_and_read_back() {
             .unwrap();
         assert_eq!(read, [setting]);
     }
-}
-
-#[test]
-fn the_extensions_add_no_frame_types_or_streams_of_their_own() {
-    // No frames on any kind of stream.
-    fn none<K: hatate_wire::stream::kind::StreamKind, P: FramePartOn<K>>() -> bool
-    where
-        P::FrameType: 'static,
-    {
-        core::any::TypeId::of::<P::FrameType>()
-            == core::any::TypeId::of::<frunk_core::coproduct::CNil>()
-    }
-    assert!(none::<RequestStreamKind, hatate_wire_datagram::Part>());
-    assert!(none::<ControlStreamKind, hatate_wire_datagram::Part>());
-    assert!(none::<PushStreamKind, hatate_wire_datagram::Part>());
-    assert!(none::<RequestStreamKind, hatate_wire_extended_connect::Part>());
-    assert!(none::<ControlStreamKind, hatate_wire_extended_connect::Part>());
-    assert!(none::<PushStreamKind, hatate_wire_extended_connect::Part>());
-    assert!(!none::<RequestStreamKind, hatate_wire::Part>());
-
-    // No streams in any class: every value is not theirs.
-    for value in 0..0x100u32 {
-        let value = VarInt::from_u32(value);
-        for skipped in [false, true] {
-            assert_eq!(
-                <HList![
-                    hatate_wire_datagram::Part,
-                    hatate_wire_extended_connect::Part
-                ] as StreamSet<ClientInitiatedUnidirectional, All>>::judge(
-                    value, skipped
-                ),
-                StreamVerdict::NotClaimed
-            );
-        }
-    }
-}
-
-/// What a list's verdict on a value is, apart from the form of the claim.
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    Claimed,
-    NotClaimed,
-    Error(ErrorCode),
-    ErrorUnlessClaimed(ErrorCode),
-}
-
-fn verdict<T, R: ErrorCodeOf<ErrorCode>>(verdict: StreamVerdict<T, R>) -> Verdict {
-    let code = |reason: R| reason.error_code().expect("a rejection has a code");
-    match verdict {
-        StreamVerdict::Claimed(_) => Verdict::Claimed,
-        StreamVerdict::NotClaimed => Verdict::NotClaimed,
-        StreamVerdict::Error(reason) => Verdict::Error(code(reason)),
-        StreamVerdict::ErrorUnlessClaimed(reason) => Verdict::ErrorUnlessClaimed(code(reason)),
-    }
-}
-
-#[test]
-fn the_extensions_change_no_verdict_of_the_list_in_any_class() {
-    macro_rules! same {
-        ($class:ty, $value:expr, $skipped:expr) => {
-            assert_eq!(
-                verdict(<All as StreamSet<$class, All>>::judge($value, $skipped)),
-                verdict(<Http3Only as StreamSet<$class, Http3Only>>::judge(
-                    $value, $skipped
-                )),
-                "{} {:?}",
-                stringify!($class),
-                $value
-            );
-            assert_eq!(
-                verdict(<Reversed as StreamSet<$class, Reversed>>::judge(
-                    $value, $skipped
-                )),
-                verdict(<Http3Only as StreamSet<$class, Http3Only>>::judge(
-                    $value, $skipped
-                )),
-                "{} {:?}",
-                stringify!($class),
-                $value
-            );
-        };
-    }
-    let mut values: Vec<u64> = (0..0x100).chain([0x3fff, 0x4000, (1 << 62) - 1]).collect();
-    for n in [0, 1, 2, 100, 1 << 30] {
-        values.push(hatate_wire::registry::reserved(n).unwrap().get());
-    }
-    for value in values {
-        let value = VarInt::new(value).unwrap();
-        for skipped in [false, true] {
-            same!(ClientInitiatedBidirectional, value, skipped);
-            same!(ServerInitiatedBidirectional, value, skipped);
-            same!(ClientInitiatedUnidirectional, value, skipped);
-            same!(ServerInitiatedUnidirectional, value, skipped);
-        }
-    }
-}
-
-#[test]
-fn a_list_with_the_extensions_reads_request_streams_wherever_the_part_of_http3_is() {
-    let wire = [0x01, 0x02, 0xaa, 0xbb];
-    for list in 0..3 {
-        // A reserved frame before it changes nothing.
-        let wire = [&[0x21, 0x00][..], &wire].concat();
-        let mut input = PacedSlice::new(&wire);
-        let started = match list {
-            0 => input.sync_request_all_unpin(),
-            1 => input.sync_request_reversed_unpin(),
-            _ => input.sync_request_http3_only_unpin(),
-        };
-        assert_eq!(started, Started::Request(0x01), "list {list}");
-    }
-    // The values the extensions do not claim are as unknown as without them.
-    for value in [0x33u8, 0x0a, 0x0b] {
-        let wire = [value, 0x00];
-        let mut input = PacedSlice::new(&wire);
-        assert_eq!(
-            input.sync_request_all_unpin(),
-            Started::Unknown(u64::from(value))
-        );
-        let mut input = PacedSlice::new(&wire);
-        assert_eq!(
-            input.sync_request_reversed_unpin(),
-            Started::Unknown(u64::from(value))
-        );
-    }
-    let mut input = PacedSlice::new(&[]);
-    assert_eq!(input.sync_request_all_unpin(), Started::Empty);
-    // PUSH_PROMISE, HTTP/2's types and the frames of other streams are
-    // rejected as without the extensions.
-    for value in [0x02u8, 0x03, 0x04, 0x05, 0x07, 0x0d] {
-        let wire = [value, 0x00];
-        for started in [
-            PacedSlice::new(&wire).sync_request_all_unpin(),
-            PacedSlice::new(&wire).sync_request_reversed_unpin(),
-            PacedSlice::new(&wire).sync_request_http3_only_unpin(),
-        ] {
-            assert_eq!(started, Started::Rejected(ErrorCode::H3_FRAME_UNEXPECTED));
-        }
-    }
-}
-
-#[test]
-fn a_list_with_the_extensions_reads_control_push_and_qpack_streams() {
-    macro_rules! check {
-        ($module:ident) => {
-            // The control stream, at its SETTINGS frame, from both sides.
-            for server in [false, true] {
-                let mut input = PacedSlice::new(&[0x00, 0x04, 0x02, 0x33, 0x01]);
-                assert_eq!(input.$module(server), Started::Control(0x04));
-            }
-            // A server's push stream.
-            let mut input = PacedSlice::new(&[0x01, 0x07, 0x01, 0x00]);
-            assert_eq!(input.$module(true), Started::Push(7, 0x01));
-            let mut input = PacedSlice::new(&[0x02]);
-            assert_eq!(input.$module(true), Started::QpackEncoder);
-            let mut input = PacedSlice::new(&[0x03]);
-            assert_eq!(input.$module(false), Started::QpackDecoder);
-            // What no part claims is unknown, the types of the extensions
-            // included: they have none.
-            for value in [0x04u8, 0x08, 0x33] {
-                let wire = [value];
-                let mut input = PacedSlice::new(&wire);
-                assert_eq!(input.$module(true), Started::Unknown(u64::from(value)));
-            }
-            let mut input = PacedSlice::new(&[]);
-            assert_eq!(input.$module(true), Started::Empty);
-        };
-    }
-    check!(sync_unidirectional_all_unpin);
-    check!(sync_unidirectional_reversed_unpin);
-    check!(sync_unidirectional_http3_only_unpin);
 }
 
 #[test]
