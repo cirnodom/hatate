@@ -7,9 +7,17 @@ use super::{
     PrefixSnafu, request::check_host,
 };
 use crate::{
-    BuildHeaders, HeadersKind, PseudoHeaders,
+    BuildHeaders, ConnectionChoices, DecoderOrigins, DecoderOriginsOf, FrameHeader, HeadersKind,
+    PseudoHeaderSource, PseudoHeaders, ReceivedFieldLine, ReceivedStart,
     method_slot::MethodClass,
+    origins::{
+        CounterOf, DecodedField, EntryOf, FieldRead, Line, LineOf, Meta, ReadFields,
+        ReferencedEntry, WireSource,
+    },
     protocol::{AuthorityData, ReadRequest},
+    qpack_table::DecoderTable,
+    quic::StreamId,
+    request_reader::{ReceivedLineOf, StartOf},
 };
 use iku_pseudo_headers::{PseudoHeaderCollector, PseudoHeaderKind, ReadPseudoHeaderError};
 use iku_semantics::{
@@ -27,7 +35,7 @@ use bytes::Bytes;
 use bytes::BytesMut;
 use hatate_qpack::field_line::FieldLine;
 use hatate_qpack::section::{
-    DynamicTable, Field, FieldBytes, ReadError, SectionPrefix, SectionStatus,
+    DynamicTable, FieldBytes, ReadError, SectionPrefix, SectionStatus,
     read_section as read_qpack_section,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -38,8 +46,10 @@ use hatate_qpack::{
     static_table::{ENTRIES, Index},
     string_literal::StringLiteral,
 };
+use hatate_wire::frame::HeadersFrameType;
 use iku_semantics::connection::is_connection_specific;
 use iku_semantics::field::{FieldIndexing, FieldLine as HttpFieldLine, FieldName, FieldValue};
+use nitori_io::Value;
 use snafu::ResultExt;
 
 /// Only these facts about the message are needed after the builder returns.
@@ -56,10 +66,15 @@ pub(crate) struct Received<T> {
     pub(crate) result: T,
 }
 
-type Built<B> = Received<Result<<B as BuildHeaders>::Output, <B as BuildHeaders>::Error>>;
+pub(crate) type Built<B> =
+    Received<Result<<B as BuildHeaders>::Output, <B as BuildHeaders>::Error>>;
 
-enum State<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> {
-    Pseudo(PseudoHeaderCollector<P::Fields, B::Storage>),
+enum State<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>, O, F> {
+    Pseudo {
+        collector: PseudoHeaderCollector<P::Fields, B::Storage>,
+        lines: Vec<PseudoHeaderSource<O>>,
+        start: F,
+    },
     Fields(Ordinary<B>),
     // A required pseudo-header may still turn up after an ordinary field.
     // Keep scanning to diagnose its position before reporting its absence.
@@ -75,16 +90,24 @@ struct Ordinary<B: BuildHeaders> {
     builder: Result<B, B::Error>,
 }
 
-impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> State<B, P> {
+impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>, O, F> State<B, P, O, F>
+where
+    B::Line: From<ReceivedFieldLine<O>>,
+    F: FnOnce(PseudoHeaders<B::Request>, Vec<PseudoHeaderSource<O>>) -> B::Start,
+{
     fn ordinary(
         self,
         kind: HeadersKind,
         advertised: bool,
     ) -> Result<Ordinary<B>, MalformedMessageError> {
-        let fields = match self {
+        let (fields, lines, start) = match self {
             Self::Fields(ordinary) => return Ok(ordinary),
             Self::Incomplete(error) => return Err(error),
-            Self::Pseudo(fields) => fields,
+            Self::Pseudo {
+                collector,
+                lines,
+                start,
+            } => (collector, lines, start),
         };
         let (message, pseudo, explicit, needs_authority) = match kind {
             HeadersKind::Request => {
@@ -120,13 +143,13 @@ impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> State<B,
             needs_authority,
             host: None,
             lengths: Vec::new(),
-            builder: B::begin(pseudo),
+            builder: B::begin(start(pseudo, lines)),
         })
     }
-    fn accept(
+    fn accept<Counter: ReadFields<O>>(
         mut self,
         line: usize,
-        field: Field<Bytes, Vec<u8>, Bytes>,
+        Line { field, origin }: Line<O>,
         kind: HeadersKind,
         advertised: bool,
     ) -> Result<Self, MalformedMessageError> {
@@ -147,7 +170,10 @@ impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> State<B,
             if kind == HeadersKind::Trailers {
                 return Err(E::PseudoHeaderInTrailers { line });
             }
-            let Self::Pseudo(ref mut collector) = self else {
+            let Self::Pseudo {
+                collector, lines, ..
+            } = &mut self
+            else {
                 return Err(E::PseudoHeaderAfterField { line });
             };
             let empty = value.is_empty();
@@ -171,6 +197,13 @@ impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> State<B,
                         P::invalid(source.into_sum(), empty)
                     }
                 })?;
+            if Counter::KEEP_PSEUDO {
+                lines.push(PseudoHeaderSource {
+                    name,
+                    wire: field.line,
+                    origin,
+                });
+            }
             return Ok(self);
         }
         let mut ordinary = match self.ordinary(kind, advertised) {
@@ -224,11 +257,18 @@ impl<B: BuildHeaders, P: ReadRequest<B::Storage, Request = B::Request>> State<B,
             ordinary.lengths.push(value.clone());
         }
         if let Ok(builder) = &mut ordinary.builder
-            && let Err(error) = builder.push(HttpFieldLine {
-                name,
-                value,
-                indexing,
-            })
+            && let Err(error) = builder.push(
+                ReceivedFieldLine {
+                    line: HttpFieldLine {
+                        name,
+                        value,
+                        indexing,
+                    },
+                    wire: field.line,
+                    origin,
+                }
+                .into(),
+            )
         {
             ordinary.builder = Err(error);
         }
@@ -265,20 +305,23 @@ pub(super) fn read_prefix(payload: &mut Bytes) -> Result<SectionPrefix, DecodeHe
         .context(super::PrefixReadSnafu)
 }
 
-/// Reads the field section whose `prefix` was read already, as a reader of a
-/// stream does to learn what the section waits for before it reads more, and
-/// whose lines are `lines`, which is the rest of a HEADERS frame payload,
-/// against `table`; and sorts its lines.
-///
-/// The whole section is read, also after a line breaks a rule of HTTP, so
-/// that a failure of QPACK further on is the failure that is reported: it is
-/// the more serious one. A section that QPACK read to its end and whose lines
-/// break a rule of HTTP is [malformed](Decoded::Malformed), with the
-/// Required Insert Count that the decoder acknowledges. A section that needs
-/// entries the table has not received is [blocked](Decoded::Blocked), and no
-/// line of it is read.
+/// The part of a section common to the request reader and a whole
+/// section being checked in memory.
+struct Compressed {
+    prefix: SectionPrefix,
+    lines: Bytes,
+    maximum_size: usize,
+}
+
+/// Decode the field section of an in-memory fixture without fabricating
+/// a frame header, stream ID or metadata.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn read_section_after_prefix<
-    B: BuildHeaders,
+    B: BuildHeaders<
+            Request = crate::RequestPseudoHeaders,
+            Start = PseudoHeaders,
+            Line = HttpFieldLine,
+        >,
     P: ReadRequest<B::Storage, Request = B::Request>,
 >(
     prefix: SectionPrefix,
@@ -288,6 +331,139 @@ pub(crate) fn read_section_after_prefix<
     advertised: bool,
     table: &impl DynamicTable<Bytes = Bytes>,
 ) -> Result<Decoded<Built<B>>, DecodeHeadError> {
+    collect::<B, P, (), ()>(
+        Compressed {
+            prefix,
+            lines,
+            maximum_size,
+        },
+        kind,
+        advertised,
+        table,
+        |pseudo, _| pseudo,
+        |_| unreachable!("a section in memory has no origin recorder"),
+    )
+}
+
+/// Sources available to the decoder for one HEADERS frame. The prefix is
+/// moved to the builder once the section is no longer blocked.
+pub(crate) struct ReceivedSection<'a, C: ConnectionChoices> {
+    pub(crate) stream: StreamId,
+    pub(crate) header: FrameHeader<HeadersFrameType, &'a Meta<C>>,
+    pub(crate) prefix: &'a mut Option<Value<SectionPrefix, Meta<C>>>,
+    pub(crate) lines: Bytes,
+    pub(crate) position: Option<u64>,
+    pub(crate) reads: Option<&'a [FieldRead<Meta<C>>]>,
+}
+
+/// Borrow the original reads overlapping each field in order. A read
+/// crossing a boundary is lent more than once, with its range intact.
+pub(crate) fn read_received_section<
+    B: BuildHeaders,
+    P: ReadRequest<B::Storage, Request = B::Request>,
+    C: ConnectionChoices,
+>(
+    input: ReceivedSection<'_, C>,
+    kind: HeadersKind,
+    advertised: bool,
+    table: &DecoderTable<EntryOf<C>>,
+    origins: &mut DecoderOriginsOf<C>,
+) -> Result<Decoded<Built<B>>, DecodeHeadError>
+where
+    B::Start: for<'m> From<StartOf<'m, B::Request, C>>,
+    B::Line: From<ReceivedLineOf<C>>,
+{
+    // invariant: a blocked section consumed no fields and did not call
+    // begin. A ready or invalid section is never retried.
+    let prefix = input
+        .prefix
+        .as_ref()
+        .expect("prefix is present until begin")
+        .value;
+    let mut position = input.position;
+    let mut reads = input.reads.unwrap_or(&[]);
+    collect::<B, P, LineOf<C>, CounterOf<C>>(
+        Compressed {
+            prefix,
+            lines: input.lines,
+            maximum_size: crate::message::maximum_section_size(),
+        },
+        kind,
+        advertised,
+        table,
+        |pseudo, lines| {
+            // invariant: the transition out of the pseudo-headers runs once.
+            let prefix = input.prefix.take().expect("begin is called once");
+            ReceivedStart {
+                pseudo,
+                header: input.header,
+                prefix,
+                lines,
+            }
+            .into()
+        },
+        |source| {
+            // invariant: only a field reader paired with a position counter
+            // invokes this callback. QPACK consumed exactly encoded_len.
+            let cursor = position.as_mut().expect("recorded fields have positions");
+            let range = *cursor..*cursor + source.encoded_len as u64;
+            *cursor = range.end;
+            while reads
+                .first()
+                .is_some_and(|read| read.range.end <= range.start)
+            {
+                reads = &reads[1..];
+            }
+            let overlaps = input.reads.map(|_| {
+                let count = reads
+                    .iter()
+                    .take_while(|read| read.range.start < range.end)
+                    .count();
+                &reads[..count]
+            });
+            let reference = source.absolute_index.map(|index| ReferencedEntry {
+                index,
+                // invariant: QPACK resolved this index in the same immutable table.
+                entry: table
+                    .origin(index)
+                    .expect("the referenced entry is present"),
+            });
+            origins.field(DecodedField {
+                stream: input.stream,
+                range,
+                reads: overlaps,
+                reference,
+                wire: &source.field.line,
+                name: source.field.name.as_ref(),
+                value: source.field.value.as_ref(),
+            })
+        },
+    )
+}
+
+/// Keep decoding after a malformed HTTP field or a local builder error.
+/// QPACK failures take precedence, and a section decoded to its end must
+/// be acknowledged even if HTTP cannot accept it.
+fn collect<
+    B: BuildHeaders,
+    P: ReadRequest<B::Storage, Request = B::Request>,
+    O,
+    Counter: ReadFields<O>,
+>(
+    Compressed {
+        prefix,
+        lines,
+        maximum_size,
+    }: Compressed,
+    kind: HeadersKind,
+    advertised: bool,
+    table: &impl DynamicTable<Bytes = Bytes>,
+    start: impl FnOnce(PseudoHeaders<B::Request>, Vec<PseudoHeaderSource<O>>) -> B::Start,
+    mut record: impl FnMut(&WireSource) -> O,
+) -> Result<Decoded<Built<B>>, DecodeHeadError>
+where
+    B::Line: From<ReceivedFieldLine<O>>,
+{
     let section =
         match read_qpack_section::<_, Vec<u8>, _>(prefix, lines, table, maximum_size, maximum_size)
             .context(PrefixSnafu)?
@@ -308,10 +484,16 @@ pub(crate) fn read_section_after_prefix<
         PseudoHeaderKind::Request
     };
     // The built-in list has one declaration for each distinct HTTP name.
-    let mut state = Ok(State::<B, P>::Pseudo(P::collector(direction)));
-    for (line, field) in section.fields.enumerate() {
+    let mut state = Ok(State::<B, P, O, _>::Pseudo {
+        collector: P::collector(direction),
+        lines: Vec::new(),
+        start,
+    });
+    let mut fields = section.fields;
+    let lines = core::iter::from_fn(|| Counter::next(&mut fields, &mut record));
+    for (line, field) in lines.enumerate() {
         let field = field.map_err(decode_error)?;
-        state = state.and_then(|s| s.accept(line, field, kind, advertised));
+        state = state.and_then(|s| s.accept::<Counter>(line, field, kind, advertised));
     }
     Ok(
         match state.and_then(|s| s.ordinary(kind, advertised)?.finish()) {

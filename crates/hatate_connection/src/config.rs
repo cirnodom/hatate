@@ -61,9 +61,10 @@ pub trait ConnectionChoices: 'static {
         + IndexedRecordQueue
         + WithByteCapacity
         + 'static = RingRecordQueue<EncoderEntryMeta>;
-    /// The state the QPACK decoder keeps for field origins. By default the
-    /// decoder keeps no such state.
-    type DecoderOrigins: 'static = ();
+    /// The [`DecoderOrigins`](crate::DecoderOrigins) implementation that
+    /// attributes QPACK entries and fields to their sources. By default
+    /// the decoder keeps no origin records or stream offsets.
+    type DecoderOrigins: crate::DecoderOrigins<crate::quic::Metadata<Self::Layer>> + 'static = ();
 }
 
 /// A [`ConnectionChoices`] implementation pairing a QUIC layer `Y` with an
@@ -84,7 +85,7 @@ where
     crate::quic::Metadata<Y>: Combine + Clone + Unpin,
     P: DynamicTablePolicy + 'static,
     S: RecordQueue<Meta = EncoderEntryMeta> + IndexedRecordQueue + WithByteCapacity + 'static,
-    D: 'static,
+    D: crate::DecoderOrigins<crate::quic::Metadata<Y>> + 'static,
 {
     type Layer = Y;
     type EncoderPolicy = P;

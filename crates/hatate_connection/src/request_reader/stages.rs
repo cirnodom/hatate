@@ -1,7 +1,6 @@
 //! The steps of a reader through the stages of a message: reading the next
 //! frame, checking it against the stage the reader is in, and moving the
 //! stage on.
-use bytes::Bytes;
 use hatate_wire::{
     Role,
     stream::{FrameStream, FrameStreamParts, ReadFirstFrameError},
@@ -10,14 +9,13 @@ use iku_semantics::status::StatusClass;
 use nitori_call::OnReceiver;
 
 use super::{
-    Breach, Content, Head, Input, ReaderError, RequestStreamReader, Stage, Step, next_head,
-    read_section, request_content, response_content,
+    Breach, Content, Head, Input, ReaderError, ReceivedLineOf, RequestStreamReader, Stage, StartOf,
+    Step, next_head, read_section, request_content, response_content,
 };
 use crate::{
-    BuildHeaders, ConnectionDriver, HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
+    BuildHeaders, ConnectionDriver, HeadersKind, ReadRequestStreamError, SharedConnection,
     error::FrameOrderError,
     head::{self, MalformedMessageError},
-    message::maximum_section_size,
     method_slot::{MethodClass, MethodSlot},
     protocol::{ReadRequest, Selected, StreamSide},
     state::RequestFrames,
@@ -28,6 +26,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         &mut self,
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
     where
+        B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+        B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
         match self.stage {
@@ -66,7 +66,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         let Input::Unread(io) = &mut self.input else {
             return Ok(true);
         };
-        match RequestFrames::<LayerOf<S::Choices>>::read::<OnReceiver, _>(io, self.role).await {
+        match RequestFrames::<S::Composition>::read::<OnReceiver, _>(io, self.role).await {
             Ok(Some(state)) => {
                 let Input::Unread(io) = core::mem::replace(&mut self.input, Input::Gone) else {
                     unreachable!("the input was unread above")
@@ -142,21 +142,18 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         &mut self,
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
     where
+        B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+        B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
         let kind = self.headers_kind()?;
-        let section = self
-            .read_section(|prefix, lines, table, advertised| {
-                head::read_section_after_prefix::<B, Selected<S::Composition>>(
-                    prefix,
-                    lines,
-                    maximum_section_size(),
-                    kind,
-                    advertised,
-                    table,
-                )
-            })
-            .await?;
+        let Some(frames) = self.input.frames_mut() else {
+            return Err(ReadRequestStreamError::Failed);
+        };
+        self.reading_section = true;
+        let read = read_section::<S, B>(self.connection.shared(), self.id, frames, kind).await;
+        self.reading_section = false;
+        let section = read.map_err(|fault| self.section_failed(fault))?;
         match section.message {
             head::Message::Request(method) => {
                 if let Some(slot) = &self.method_slot {
@@ -243,26 +240,6 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             );
         }
         Ok(())
-    }
-
-    /// Reads the field section of the frame the stream is at, as `decode`
-    /// reads it.
-    async fn read_section<T>(
-        &mut self,
-        decode: impl Fn(
-            hatate_qpack::section::SectionPrefix,
-            Bytes,
-            &crate::qpack_table::DecoderTable,
-            bool,
-        ) -> Result<crate::head::Decoded<T>, crate::head::DecodeHeadError>,
-    ) -> Result<T, ReaderError<S>> {
-        let Some(frames) = self.input.frames_mut() else {
-            return Err(ReadRequestStreamError::Failed);
-        };
-        self.reading_section = true;
-        let read = read_section(self.connection.shared(), self.id, frames, decode).await;
-        self.reading_section = false;
-        read.map_err(|fault| self.section_failed(fault))
     }
 
     /// The stream ended at a frame boundary: all was well after the head of

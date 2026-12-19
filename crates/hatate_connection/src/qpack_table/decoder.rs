@@ -21,6 +21,11 @@ use hatate_qpack::{
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
+use crate::origins::{DecoderOrigins, Insertion, Mode, ReferencedEntry, Span};
+
+#[cfg(test)]
+mod origins;
+
 /// The size of an entry that is not its name and value ([RFC 9204 §3.2.1]).
 ///
 /// [RFC 9204 §3.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.1
@@ -51,17 +56,25 @@ impl AsRef<[u8]> for EntryBytes {
 }
 
 /// An entry of the dynamic table, in storage of its own.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TableEntry {
+#[derive(Debug)]
+pub(crate) struct TableEntry<E = ()> {
+    origin: E,
     name: Bytes,
     value: Bytes,
 }
 
+#[cfg(test)]
 impl TableEntry {
     pub(super) const fn new(name: Bytes, value: Bytes) -> Self {
-        Self { name, value }
+        Self {
+            name,
+            value,
+            origin: (),
+        }
     }
+}
 
+impl<E> TableEntry<E> {
     /// The size of the entry for the capacity of the table.
     pub(crate) fn size(&self) -> u64 {
         (self.name.len() + self.value.len()) as u64 + ENTRY_OVERHEAD
@@ -101,21 +114,74 @@ pub enum EncoderInstructionError {
 /// The dynamic table of this endpoint's decoder, which the peer's encoder
 /// fills through its instructions.
 #[derive(Debug)]
-pub(crate) struct DecoderTable {
+pub(crate) struct DecoderTable<E = ()> {
     maximum_capacity: VarInt,
     capacity: u64,
     size: u64,
     /// The entries not evicted, the oldest first: the first of them has the
     /// absolute index `inserted - entries.len()`.
-    entries: VecDeque<TableEntry>,
+    entries: VecDeque<TableEntry<E>>,
     inserted: u64,
 }
 
+/// The bytes an insertion takes from an existing entry. Only the dynamic
+/// variants have a prior origin to lend to the decoder.
+enum Source<'a, E> {
+    Literals,
+    StaticName(&'static [u8]),
+    DynamicName(AbsoluteIndex, &'a TableEntry<E>),
+    Duplicate(AbsoluteIndex, &'a TableEntry<E>),
+}
+
+impl<E> Source<'_, E> {
+    fn referenced_size(&self) -> u64 {
+        match self {
+            Self::Literals => 0,
+            Self::StaticName(name) => name.len() as u64,
+            Self::DynamicName(_, entry) => entry.name.len() as u64,
+            Self::Duplicate(_, entry) => (entry.name.len() + entry.value.len()) as u64,
+        }
+    }
+
+    fn reference(&self) -> Option<ReferencedEntry<'_, E>> {
+        match self {
+            Self::Literals | Self::StaticName(_) => None,
+            Self::DynamicName(index, entry) | Self::Duplicate(index, entry) => {
+                Some(ReferencedEntry {
+                    index: *index,
+                    entry: &entry.origin,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 impl DecoderTable {
+    pub(crate) const fn new(maximum_capacity: VarInt) -> Self {
+        Self::empty(maximum_capacity)
+    }
+
+    pub(crate) fn apply<M>(
+        &mut self,
+        instruction: EncoderInstruction<EntryBytes, Vec<u8>, M>,
+    ) -> Result<(), EncoderInstructionError> {
+        self.apply_with_origins(&mut (), None, instruction)
+    }
+
+    pub(super) fn insert(&mut self, entry: TableEntry) -> Result<(), EncoderInstructionError> {
+        let size = entry.size();
+        self.check_size(size)?;
+        self.insert_checked(entry, size);
+        Ok(())
+    }
+}
+
+impl<E> DecoderTable<E> {
     /// A table whose capacity is 0 and may not be set above
     /// `maximum_capacity`, which is what SETTINGS_QPACK_MAX_TABLE_CAPACITY
     /// told the peer.
-    pub(crate) const fn new(maximum_capacity: VarInt) -> Self {
+    pub(crate) const fn empty(maximum_capacity: VarInt) -> Self {
         Self {
             maximum_capacity,
             capacity: 0,
@@ -153,27 +219,26 @@ impl DecoderTable {
         Ok(())
     }
 
-    /// Adds `entry`, evicting the oldest entries to make room
-    /// ([RFC 9204 §3.2.2]).
-    ///
-    /// # Errors
-    ///
-    /// [`EncoderInstructionError::EntryAboveCapacity`].
-    ///
-    /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
-    pub(super) fn insert(&mut self, entry: TableEntry) -> Result<(), EncoderInstructionError> {
-        let size = entry.size();
+    fn check_size(&self, size: u64) -> Result<(), EncoderInstructionError> {
         if size > self.capacity {
             return Err(EncoderInstructionError::EntryAboveCapacity {
                 size,
                 capacity: self.capacity,
             });
         }
+        Ok(())
+    }
+
+    /// Evict only once the new entry is complete: the oldest entry can
+    /// itself be the source of the insertion ([RFC 9204 §3.2.2]).
+    ///
+    /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
+    fn insert_checked(&mut self, entry: TableEntry<E>, size: u64) {
+        debug_assert_eq!(size, entry.size());
         self.evict_to(self.capacity - size);
         self.size += size;
         self.entries.push_back(entry);
         self.inserted += 1;
-        Ok(())
     }
 
     fn evict_to(&mut self, limit: u64) {
@@ -189,54 +254,99 @@ impl DecoderTable {
     /// newest ([RFC 9204 §3.2.5]).
     ///
     /// [RFC 9204 §3.2.5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.5
-    fn relative(&self, index: u64) -> Option<&TableEntry> {
-        let from_oldest = self
-            .entries
-            .len()
-            .checked_sub(1)?
-            .checked_sub(usize::try_from(index).ok()?)?;
-        self.entries.get(from_oldest)
+    fn relative(&self, index: u64) -> Option<(AbsoluteIndex, &TableEntry<E>)> {
+        let absolute = AbsoluteIndex::new(self.inserted.checked_sub(index)?.checked_sub(1)?);
+        Some((absolute, self.absolute(absolute)?))
     }
 
-    /// Applies an instruction the peer's encoder sent. The octets of its
-    /// literals become the storage of the entry, without another copy.
-    ///
-    /// # Errors
-    ///
-    /// [`EncoderInstructionError`] when the instruction does not fit.
-    pub(crate) fn apply<M>(
+    fn absolute(&self, index: AbsoluteIndex) -> Option<&TableEntry<E>> {
+        let oldest = self.inserted - self.entries.len() as u64;
+        let offset = usize::try_from(index.get().checked_sub(oldest)?).ok()?;
+        self.entries.get(offset)
+    }
+
+    /// The origin of an entry that is still in the decoder's table.
+    pub(crate) fn origin(&self, index: AbsoluteIndex) -> Option<&E> {
+        self.absolute(index).map(|entry| &entry.origin)
+    }
+
+    /// Resolve the instruction and check its size before the recorder sees
+    /// it. A change of capacity never creates an entry.
+    pub(super) fn apply_with_origins<M, D: DecoderOrigins<M, Entry = E>>(
         &mut self,
+        origins: &mut D,
+        span: Option<Span>,
         instruction: EncoderInstruction<EntryBytes, Vec<u8>, M>,
     ) -> Result<(), EncoderInstructionError> {
-        match instruction {
-            EncoderInstruction::SetDynamicTableCapacity(set) => {
-                self.set_capacity(set.capacity.value.value().get())
+        use EncoderInstruction::{
+            Duplicate, InsertWithLiteralName, InsertWithNameReference, SetDynamicTableCapacity,
+        };
+        let source = match &instruction {
+            SetDynamicTableCapacity(set) => {
+                return self.set_capacity(set.capacity.value.value().get());
             }
-            EncoderInstruction::InsertWithLiteralName(insertion) => self.insert(TableEntry::new(
-                literal_bytes(insertion.name.value),
-                literal_bytes(insertion.value.value),
-            )),
-            EncoderInstruction::InsertWithNameReference(insertion) => {
-                let name = match &insertion.name {
-                    NameReference::Static { index } => {
-                        Bytes::from_static(index.value.value().entry().0)
-                    }
-                    NameReference::Relative { index } => self
+            InsertWithLiteralName(_) => Source::Literals,
+            InsertWithNameReference(insert) => match &insert.name {
+                NameReference::Static { index } => {
+                    Source::StaticName(index.value.value().entry().0)
+                }
+                NameReference::Relative { index } => {
+                    let (index, entry) = self
                         .relative(index.value.value().get())
-                        .ok_or(EncoderInstructionError::MissingEntry)?
-                        .name
-                        .clone(),
-                };
-                self.insert(TableEntry::new(name, literal_bytes(insertion.value.value)))
-            }
-            EncoderInstruction::Duplicate(duplicate) => {
-                let entry = self
+                        .ok_or(EncoderInstructionError::MissingEntry)?;
+                    Source::DynamicName(index, entry)
+                }
+            },
+            Duplicate(duplicate) => {
+                let (index, entry) = self
                     .relative(duplicate.index.value.value().get())
-                    .ok_or(EncoderInstructionError::MissingEntry)?
-                    .clone();
-                self.insert(entry)
+                    .ok_or(EncoderInstructionError::MissingEntry)?;
+                Source::Duplicate(index, entry)
             }
-        }
+        };
+        let size = ENTRY_OVERHEAD + instruction.decoded_len() + source.referenced_size();
+        self.check_size(size)?;
+        let origin = <D::Capture as Mode<E, D::Line>>::insertion(|| {
+            // invariant: both modes that invoke this closure use an
+            // EncoderCursor, which supplies a span for every instruction.
+            let span = span.expect("recording insertions tracks the encoder stream");
+            origins.insert(Insertion {
+                stream: span.stream,
+                range: span.range,
+                index: AbsoluteIndex::new(self.inserted),
+                instruction: &instruction,
+                reference: source.reference(),
+            })
+        });
+        // Move the literal storage out of the instruction and share only
+        // those bytes the instruction takes from the referenced entry.
+        let (name, value) = match (source, instruction) {
+            (Source::Literals, InsertWithLiteralName(insert)) => (
+                literal_bytes(insert.name.value),
+                literal_bytes(insert.value.value),
+            ),
+            (Source::StaticName(name), InsertWithNameReference(insert)) => {
+                (Bytes::from_static(name), literal_bytes(insert.value.value))
+            }
+            (Source::DynamicName(_, entry), InsertWithNameReference(insert)) => {
+                (entry.name.clone(), literal_bytes(insert.value.value))
+            }
+            (Source::Duplicate(_, entry), Duplicate(_)) => {
+                (entry.name.clone(), entry.value.clone())
+            }
+            // invariant: the match above chose the source from this same
+            // instruction and returned early for a change of capacity.
+            _ => unreachable!("the source was resolved from this instruction"),
+        };
+        self.insert_checked(
+            TableEntry {
+                name,
+                value,
+                origin,
+            },
+            size,
+        );
+        Ok(())
     }
 }
 
@@ -250,7 +360,7 @@ fn literal_bytes(literal: StringLiteral<EntryBytes, Vec<u8>>) -> Bytes {
     }
 }
 
-impl DynamicTable for DecoderTable {
+impl<E> DynamicTable for DecoderTable<E> {
     type Bytes = Bytes;
 
     fn max_capacity(&self) -> VarInt {
@@ -262,10 +372,7 @@ impl DynamicTable for DecoderTable {
     }
 
     fn entry(&self, absolute_index: AbsoluteIndex) -> Option<DynamicEntry<Bytes>> {
-        // The entries are the last `entries.len()` of the insertions.
-        let oldest = self.inserted - self.entries.len() as u64;
-        let offset = usize::try_from(absolute_index.get().checked_sub(oldest)?).ok()?;
-        let entry = self.entries.get(offset)?;
+        let entry = self.absolute(absolute_index)?;
         Some(DynamicEntry {
             name: entry.name.clone(),
             value: entry.value.clone(),
@@ -375,8 +482,8 @@ mod tests {
         for name in ["a", "b", "c"] {
             table.insert(entry(name, "")).unwrap();
         }
-        assert_eq!(table.relative(0).unwrap().name.as_ref(), b"c");
-        assert_eq!(table.relative(2).unwrap().name.as_ref(), b"a");
+        assert_eq!(table.relative(0).unwrap().1.name.as_ref(), b"c");
+        assert_eq!(table.relative(2).unwrap().1.name.as_ref(), b"a");
         assert!(table.relative(3).is_none());
     }
 }

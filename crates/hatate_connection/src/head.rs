@@ -52,9 +52,9 @@ pub(crate) use request::{ReceivedRequestHead, decode_request_head, encode_reques
 pub(crate) use request::{check_extended_headers, check_request_headers};
 #[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
+pub(crate) use section::{Built, Message, ReceivedSection, read_received_section};
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use section::encode_headers;
-pub(crate) use section::{Message, read_section_after_prefix};
+pub(crate) use section::{encode_headers, read_section_after_prefix};
 #[cfg(test)]
 pub(crate) use trailers::{decode_trailers, encode_trailers};
 

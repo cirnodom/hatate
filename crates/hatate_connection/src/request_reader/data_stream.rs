@@ -32,12 +32,13 @@ use nitori_io::{
 };
 
 use super::{
-    BuildHeaders, DataPayload, Head, Input, ReaderError, ReceiveFrame, ReleasedReceiveStream,
-    RequestStreamReader, Stage, fault::Fault, frame::Payload, input::known_head,
+    BuildHeaders, DataPayload, Head, Input, ReaderError, ReceiveFrame, ReceivedLineOf,
+    ReleasedReceiveStream, RequestStreamReader, Stage, StartOf, fault::Fault, frame::Payload,
+    input::known_head,
 };
 use crate::{
     ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
-    codeless::{Codeless, StoppedOnDrop},
+    codeless::Codeless,
     error::StreamReadError,
     protocol::{ReadRequest, Selected, WireParts},
     quic::{Metadata, QuicLayer, ReceiveError, StreamId},
@@ -187,6 +188,9 @@ impl<S: SharedConnection> DataStreamReader<S> {
     ) -> impl Future<Output = Result<Option<F>, ReaderError<S>>>
     where
         F: ReceiveFrame<DataPayload<'a, S>>,
+        <F::Builder as BuildHeaders>::Start:
+            for<'m> From<StartOf<'m, <F::Builder as BuildHeaders>::Request, S::Choices>>,
+        <F::Builder as BuildHeaders>::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<
                 <F::Builder as BuildHeaders>::Storage,
                 Request = <F::Builder as BuildHeaders>::Request,
@@ -200,6 +204,8 @@ impl<S: SharedConnection> DataStreamReader<S> {
     where
         B: BuildHeaders,
         F: ReceiveFrame<DataPayload<'a, S>, Builder = B>,
+        B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+        B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
         let this = self.project();
@@ -411,7 +417,7 @@ struct ReaderFrames<S>(PhantomData<fn(S) -> S>);
 
 /// The view of [`ReaderFrames`]: what the reader has of its stream.
 struct ReaderFramesView<'v, S: SharedConnection> {
-    input: &'v mut Input<LayerOf<S::Choices>>,
+    input: &'v mut Input<S::Composition>,
 }
 
 impl<S: SharedConnection> ReceiverFamily for ReaderFrames<S> {
@@ -452,7 +458,7 @@ where
 }
 
 pub(super) async fn advance<S: SharedConnection>(
-    input: &mut Input<LayerOf<S::Choices>>,
+    input: &mut Input<S::Composition>,
 ) -> Option<Result<bool, NextError<S>>> {
     Advance::<S>(PhantomData)
         .run_on(&mut ReaderFramesView::<S> { input })
@@ -485,12 +491,12 @@ impl<S: SharedConnection> ViewProjection<Lent<DataFramesSource<S>>> for ToReader
 impl<S: SharedConnection> LendFrameStream for ReaderFrames<S> {
     type Parts = WireParts;
     type Kind = RequestStreamKind;
-    type Io = StoppedOnDrop<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>;
+    type Io = crate::state::RequestIo<S::Composition>;
     type Metadata = Metadata<LayerOf<S::Choices>>;
 
     fn frame_stream<'a, 'v>(
         view: Pin<&'a mut ReaderFramesView<'v, S>>,
-    ) -> Option<&'a mut RequestFrames<LayerOf<S::Choices>>>
+    ) -> Option<&'a mut RequestFrames<S::Composition>>
     where
         Self: 'v,
     {
@@ -637,6 +643,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
 type PayloadFamily<S> = PayloadSource<
     Codeless<
         <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream as Receiver>::Family,
+        crate::state::PositionOf<<S as SharedConnection>::Composition>,
     >,
 >;
 

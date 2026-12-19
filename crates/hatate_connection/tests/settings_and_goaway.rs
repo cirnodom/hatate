@@ -433,6 +433,16 @@ fn each_connection_owns_its_decoder_origins_until_its_tables_are_dropped() {
     // Construction with explicit state needs none of the configuration's
     // optional Clone, Default, Debug or comparison implementations.
     struct Origins(Rc<Cell<bool>>);
+    impl hatate_connection::DecoderOrigins<()> for Origins {
+        type Entry = ();
+        type Line = ();
+        type Capture = hatate_connection::RangesOnly;
+
+        fn insert<S: AsRef<[u8]>>(&mut self, _: hatate_connection::Insertion<'_, S, (), ()>) {}
+
+        fn field(&mut self, _: hatate_connection::DecodedField<'_, (), ()>) {}
+    }
+
     impl Drop for Origins {
         fn drop(&mut self) {
             self.0.set(true);

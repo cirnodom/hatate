@@ -6,10 +6,11 @@ use super::ConnectionDriver;
 #[cfg(doc)]
 use crate::qpack_table::QpackTables;
 use crate::{
-    ConnectionComposition,
+    ConnectionComposition, DecoderOriginsOf,
     error::ConnectionEnd,
     head::{DecodeHeadError, Decoded},
     headers::Headers,
+    origins::EntryOf,
     protocol::{Selected, Selection},
     qpack_table::{DecodeFailure, DecoderTable, HeadersFrame, SectionToken},
     quic::StreamId,
@@ -28,7 +29,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         &mut self,
         cx: &Context<'_>,
         stream: StreamId,
-        decode: impl FnOnce(&DecoderTable) -> Result<Decoded<R>, DecodeHeadError>,
+        decode: impl FnOnce(
+            &DecoderTable<EntryOf<T::Choices>>,
+            &mut DecoderOriginsOf<T::Choices>,
+        ) -> Result<Decoded<R>, DecodeHeadError>,
     ) -> Poll<Result<Result<R, DecodeFailure>, ConnectionEnd>> {
         let mut decode = Some(decode);
         if let Some(polled) = self.try_enter(|core| {

@@ -104,7 +104,7 @@ where
         Mut<StreamDatagrams<LayerOf<T::Choices>>>,
         Mut<Quic<LayerOf<T::Choices>>>,
         Mut<Closing>,
-        Ref<Incoming<LayerOf<T::Choices>>>
+        Ref<Incoming<T>>
     ];
     type Plan = Declared<Self>;
     type Op = Self;

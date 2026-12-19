@@ -17,6 +17,7 @@
 //! - `data_stream`: the DATA frames of a reader read as one stream
 //!   ([`DataStreamReader`]).
 //! - `input`: what a reader has of its stream, and the heads of its frames.
+//! - `received`: inputs to the conversions chosen by a header builder.
 //! - `released`: the receiving end a reader gives up.
 //! - `section`: reading the field section of a HEADERS frame, prefix first.
 //! - `stages`: the steps of a reader through the stages of a message.
@@ -32,6 +33,7 @@ mod error;
 mod fault;
 mod frame;
 mod input;
+mod received;
 mod released;
 mod section;
 mod stages;
@@ -53,6 +55,8 @@ pub use frame::{
     BuildHeaders, Data, DataPayload, FrameHeader, ReceiveFrame, ReceivedRequestFrame,
     RequestStreamFrame,
 };
+pub use received::{PseudoHeaderSource, ReceivedFieldLine, ReceivedStart};
+pub(crate) use received::{ReceivedLineOf, StartOf};
 pub use released::ReleasedReceiveStream;
 
 use crate::{
@@ -216,7 +220,7 @@ pub struct RequestStreamReader<S: SharedConnection> {
     id: StreamId,
     role: Role,
     /// What the reader has of the stream.
-    input: Input<LayerOf<S::Choices>>,
+    input: Input<S::Composition>,
     stage: Stage,
     /// What the content of the message is, once its head was read.
     content: Content,
@@ -264,7 +268,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         shared: S,
         id: StreamId,
         role: Role,
-        frames: RequestFrames<LayerOf<S::Choices>>,
+        frames: RequestFrames<S::Composition>,
     ) -> Self {
         Self::with_input(shared, id, role, Input::First(frames))
     }
@@ -283,7 +287,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         Self::with_input(shared, id, role, Input::Unread(Poisonable::new(io)))
     }
 
-    fn with_input(shared: S, id: StreamId, role: Role, input: Input<LayerOf<S::Choices>>) -> Self {
+    fn with_input(shared: S, id: StreamId, role: Role, input: Input<S::Composition>) -> Self {
         Self {
             cancellation: CancelOnDrop::new(shared.clone(), id),
             connection: ConnectionHandle::new(shared),
@@ -361,6 +365,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     ) -> impl core::future::Future<Output = Result<Option<F>, ReaderError<S>>>
     where
         F: ReceiveFrame<DataPayload<'a, S>>,
+        <F::Builder as BuildHeaders>::Start:
+            for<'m> From<StartOf<'m, <F::Builder as BuildHeaders>::Request, S::Choices>>,
+        <F::Builder as BuildHeaders>::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<
                 <F::Builder as BuildHeaders>::Storage,
                 Request = <F::Builder as BuildHeaders>::Request,
@@ -375,6 +382,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     where
         B: BuildHeaders,
         F: ReceiveFrame<DataPayload<'a, S>, Builder = B>,
+        B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+        B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
         match self.step::<B>().await? {

@@ -3,18 +3,16 @@
 //! and what a head written to the peer may hold.
 use bytes::BytesMut;
 use core::future::poll_fn;
-use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
+use hatate_wire::error_code::ErrorCode;
 use nitori_call::ReceiverAccess;
 use nitori_codec::DecodeOn;
-use nitori_io::{
-    Read,
-    calls::{ReadToEndError, ReadToEndExt as _},
-};
+use nitori_io::{Read, ReadExt as _};
 
 use crate::{
-    ConnectionDriver, LayerOf, SharedConnection,
+    ConnectionDriver, DecoderOriginsOf, LayerOf, SharedConnection,
     error::{ConnectionEnd, ConnectionEndedError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
+    origins::{EntryOf, Reads},
     protocol::StreamSide,
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendError, SendStream, StreamId},
@@ -285,38 +283,30 @@ impl<S: SharedConnection> Drop for CloseSendSideOnDrop<S> {
     }
 }
 
-/// The bytes of a field section: what is left of the payload of a HEADERS
-/// frame.
-pub(crate) struct FieldSectionBytes(pub(crate) BytesMut);
-
-/// Why the bytes of a field section could not be read.
-#[derive(Debug)]
-pub(crate) struct FieldSectionBytesError<E>(pub(crate) ReadToEndError<E>);
-
-/// The code of the failure of the payload, which is the failure of the
-/// connection when the stream ended inside the frame ([RFC 9114 §7.1]).
-///
-/// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for FieldSectionBytesError<E> {
-    fn error_code(&self) -> Option<ErrorCode> {
-        self.0.host_error().and_then(ErrorCodeOf::error_code)
-    }
+/// The compressed lines after the field section prefix. Their boundaries
+/// become known only when QPACK decodes them, so a recorder that needs
+/// the individual reads keeps their lengths and metadata here.
+pub(crate) struct FieldSectionBytes<R> {
+    pub(crate) bytes: BytesMut,
+    pub(crate) reads: R,
 }
 
-impl<'x, S> DecodeOn<&'x mut S> for FieldSectionBytes
+impl<'x, S, R> DecodeOn<&'x mut S> for FieldSectionBytes<R>
 where
-    S: ReceiverAccess<Family: Read<Metadata = ()>>,
+    S: ReceiverAccess<Family: Read>,
+    R: Reads<<S::Family as Read>::Metadata>,
 {
-    type Error = FieldSectionBytesError<<S::Family as Read>::Error>;
+    type Error = <S::Family as Read>::Error;
 
     type DecodingOn = impl Future<Output = Result<Self, Self::Error>>;
     fn decode_on(io: &'x mut S) -> Self::DecodingOn {
         async move {
             let mut bytes = BytesMut::new();
-            io.read_to_end(&mut bytes)
-                .await
-                .map_err(FieldSectionBytesError)?;
-            Ok(Self(bytes))
+            let mut reads = R::default();
+            while let Some(segment) = io.read(&mut bytes).await? {
+                reads.observe(bytes.len(), segment.count.get(), segment.metadata);
+            }
+            Ok(Self { bytes, reads })
         }
     }
 }
@@ -351,12 +341,18 @@ pub(crate) fn maximum_payload_length() -> u64 {
 pub(crate) async fn decode_section<S: SharedConnection, T>(
     shared: &S,
     stream: StreamId,
-    decode: impl Fn(&DecoderTable, bool) -> Result<Decoded<T>, DecodeHeadError>,
+    mut decode: impl FnMut(
+        &DecoderTable<EntryOf<S::Choices>>,
+        &mut DecoderOriginsOf<S::Choices>,
+        bool,
+    ) -> Result<Decoded<T>, DecodeHeadError>,
 ) -> Result<Result<T, DecodeFailure>, ConnectionEnd> {
     poll_fn(|cx| {
         shared.with(|driver| {
             let advertised = driver.connect_advertised();
-            driver.poll_decode_section(cx, stream, |table| decode(table, advertised))
+            driver.poll_decode_section(cx, stream, |table, origins| {
+                decode(table, origins, advertised)
+            })
         })
     })
     .await

@@ -95,7 +95,7 @@ impl PendingLine {
     }
 }
 
-impl<P: DynamicTablePolicy, S: EncoderStore, D> QpackTables<P, S, D> {
+impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// Encodes `headers` for `stream` into a HEADERS [`Frame`] using static and
     /// acknowledged dynamic table entries, emitting at most one insertion batch
     /// onto the encoder instruction stream for unblocked future sections.

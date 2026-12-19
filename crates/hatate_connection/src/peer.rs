@@ -26,9 +26,10 @@ use crate::{
     ConnectionComposition, LayerOf,
     codeless::CodelessReceiveStream,
     error::{ConnectionError, SingleStreamKind},
+    origins::{Cursor, EncoderOf},
     protocol::WireParts,
     qpack_table::QpackTablesOf,
-    quic::QuicLayer,
+    quic::{QuicLayer, ReceiveStream},
     state::{Closing, PeerSide},
     structure::{Connection, PeerAsk, PeerStart, PeerUnidirectional, WakePriority},
 };
@@ -176,6 +177,7 @@ macro_rules! read_class {
             type Stream<T> = CodelessReceiveStream<
                 <LayerOf<<T as ConnectionComposition>::Choices> as QuicLayer>::ReceiveStream,
             >;
+            let mut cursor = EncoderOf::<T::Choices>::start(|| stream.stream_id());
             let start =
                 <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, _> as DecodeFrom<
                     Stream<T>,
@@ -218,7 +220,8 @@ macro_rules! read_class {
                         Http3UnidirectionalStream::Push(_) => Err(ConnectionError::PushNotAllowed),
                         Http3UnidirectionalStream::QpackEncoder(stream) => {
                             claim::<T, W>(host, SingleStreamKind::QpackEncoder)?;
-                            qpack_streams::read_encoder(host, stream.into_stream()).await
+                            let _ = cursor.take(|| stream.width().encoded_len() as u64);
+                            qpack_streams::read_encoder(host, cursor, stream.into_stream()).await
                         }
                         Http3UnidirectionalStream::QpackDecoder(stream) => {
                             claim::<T, W>(host, SingleStreamKind::QpackDecoder)?;

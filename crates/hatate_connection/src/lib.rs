@@ -25,6 +25,7 @@ mod head;
 mod headers;
 mod message;
 mod method_slot;
+mod origins;
 #[allow(
     missing_docs,
     reason = "its calls are public for the hidden driver declarations only, and the fields of a call have no documentation"
@@ -66,13 +67,18 @@ pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,
     RequestPseudoHeaders, ResponseHead, ResponsePseudoHeaders, WrongPseudoHeadersError,
 };
+pub use origins::{
+    DecodedField, DecoderOrigins, FieldCapture, FieldRead, Insertion, RangesOnly, ReferencedEntry,
+    WithReadSegments,
+};
 pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
 pub use protocol::{ConnectionComposition, PartKeeps};
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{
     BuildHeaders, Data, DataFrames, DataFramesSource, DataPayload, DataStream, DataStreamReader,
-    FrameHeader, NextDataFrame, ReadRequestStreamError, ReceiveFrame, ReceivedRequestFrame,
-    ReleasedReceiveStream, RequestStreamFrame, RequestStreamReader,
+    FrameHeader, NextDataFrame, PseudoHeaderSource, ReadRequestStreamError, ReceiveFrame,
+    ReceivedFieldLine, ReceivedRequestFrame, ReceivedStart, ReleasedReceiveStream,
+    RequestStreamFrame, RequestStreamReader,
 };
 pub use request_writer::{
     ConnectionSpecificFieldName, DataFrameWriter, DataFramesSink, DataPayloadSink,

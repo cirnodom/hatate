@@ -173,9 +173,10 @@ impl Rig {
             CodelessReceiveStream::new(receive),
             on_drop,
         ));
-        let mut start = Box::pin(RequestFrames::<MemoryLayer>::read::<OnReceiver, _>(
-            &mut io, role,
-        ));
+        let mut start = Box::pin(RequestFrames::<LayerChoices<MemoryLayer>>::read::<
+            OnReceiver,
+            _,
+        >(&mut io, role));
         let state = loop {
             self.settle();
             if let Poll::Ready(read) = poll(&mut start) {
@@ -183,7 +184,8 @@ impl Rig {
             }
         };
         drop(start);
-        let frames = RequestFrames::<MemoryLayer>::from_parts(FrameStreamParts { io, state });
+        let frames =
+            RequestFrames::<LayerChoices<MemoryLayer>>::from_parts(FrameStreamParts { io, state });
         let reader = Reader::new(self.shared.clone(), id, role, frames);
         let reader = match slot {
             Some(slot) => reader.with_method_slot(slot),

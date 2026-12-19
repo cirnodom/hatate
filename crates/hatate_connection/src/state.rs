@@ -13,8 +13,10 @@ use hatate_wire::{
 use nitori_driver::id::Numbered;
 
 use crate::{
+    ConnectionComposition, LayerOf,
     codeless::StoppedOnDrop,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
+    origins::CounterOf,
     protocol::{SettingList, WireParts},
     quic::{Metadata, QuicLayer, SendStream as _, StreamId},
 };
@@ -470,30 +472,31 @@ impl LocalSide {
     }
 }
 
+/// The QUIC layer and optional receive position selected by this connection.
+pub(crate) type Layer<T> = LayerOf<<T as ConnectionComposition>::Choices>;
+pub(crate) type PositionOf<T> = CounterOf<<T as ConnectionComposition>::Choices>;
+pub(crate) type RequestIo<T> = StoppedOnDrop<<Layer<T> as QuicLayer>::ReceiveStream, PositionOf<T>>;
+
 /// The frames of a request stream, at the first frame that the dispatch of the
 /// stream read: its type and its Length, not its payload. The receiving end
 /// stops the peer when it is dropped.
-pub(crate) type RequestFrames<Y> = FrameStream<
-    WireParts,
-    RequestStreamKind,
-    StoppedOnDrop<<Y as QuicLayer>::ReceiveStream>,
-    Metadata<Y>,
->;
+pub(crate) type RequestFrames<T> =
+    FrameStream<WireParts, RequestStreamKind, RequestIo<T>, Metadata<Layer<T>>>;
 
 /// A request stream the connection dispatched: what the application takes
 /// over, or what is turned away.
-pub(crate) struct DispatchedRequest<Y: QuicLayer> {
+pub(crate) struct DispatchedRequest<T: ConnectionComposition> {
     /// The identifier of the stream.
     pub(crate) id: StreamId,
     /// The frames of the stream, at the first frame whose type is one of a
     /// request stream. Its payload is not read: the application's reader
     /// reads the frames from there.
-    pub(crate) frames: RequestFrames<Y>,
+    pub(crate) frames: RequestFrames<T>,
     /// The sending end of the stream.
-    pub(crate) send: Y::SendStream,
+    pub(crate) send: <Layer<T> as QuicLayer>::SendStream,
 }
 
-impl<Y: QuicLayer> DispatchedRequest<Y> {
+impl<T: ConnectionComposition> DispatchedRequest<T> {
     /// Turns the request away as one that was not processed, so that the
     /// client may send it again elsewhere: the stream is stopped and reset
     /// with H3_REQUEST_REJECTED ([RFC 9114 §4.1.1]).
@@ -515,9 +518,9 @@ pub struct IncomingTag;
 /// taken over, and the wakers of the tasks of the application waiting for
 /// one. A stream is queued once its first frame is read, which is when it is
 /// dispatched, so the number queued is limited by the streams the peer may
-/// open.
-pub struct Incoming<Y: QuicLayer> {
-    queue: VecDeque<DispatchedRequest<Y>>,
+/// open. The composition `T` selects the receive state kept with each stream.
+pub struct Incoming<T: ConnectionComposition> {
+    queue: VecDeque<DispatchedRequest<T>>,
     /// The wakers of the tasks waiting for a request: one for each task, and
     /// so no more than there are tasks.
     wakers: Vec<Waker>,
@@ -526,11 +529,11 @@ pub struct Incoming<Y: QuicLayer> {
     dispatched: Option<StreamId>,
 }
 
-impl<Y: QuicLayer> Numbered for Incoming<Y> {
+impl<T: ConnectionComposition> Numbered for Incoming<T> {
     type Number = <IncomingTag as Numbered>::Number;
 }
 
-impl<Y: QuicLayer> Incoming<Y> {
+impl<T: ConnectionComposition> Incoming<T> {
     pub(crate) const fn new() -> Self {
         Self {
             queue: VecDeque::new(),
@@ -547,7 +550,7 @@ impl<Y: QuicLayer> Incoming<Y> {
 
     /// Queues a request stream, and wakes the tasks waiting for one: each looks
     /// again, and the first takes it.
-    pub(crate) fn push(&mut self, request: DispatchedRequest<Y>) {
+    pub(crate) fn push(&mut self, request: DispatchedRequest<T>) {
         self.dispatched = self.dispatched.max(Some(request.id));
         self.queue.push_back(request);
         self.wake_all();
@@ -579,7 +582,7 @@ impl<Y: QuicLayer> Incoming<Y> {
 
     /// The request that was queued first, waiting for one. Any number of
     /// tasks may wait: each is woken when a request is queued.
-    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<DispatchedRequest<Y>> {
+    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<DispatchedRequest<T>> {
         match self.queue.pop_front() {
             Some(request) => Poll::Ready(request),
             None => {
@@ -592,7 +595,7 @@ impl<Y: QuicLayer> Incoming<Y> {
     }
 }
 
-impl<Y: QuicLayer> Drop for Incoming<Y> {
+impl<T: ConnectionComposition> Drop for Incoming<T> {
     fn drop(&mut self) {
         self.wake_all();
     }

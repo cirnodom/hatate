@@ -85,7 +85,7 @@ impl<T> Numbered for Qpack<T> {
 part! {
     pub impl<T: ConnectionComposition, L> Part<L> for Core<T> {
         type Args = ();
-        components [Connection<T>: [Quic<LayerOf<T::Choices>>, Closing, PeerSide<T>, LocalSide, Incoming<LayerOf<T::Choices>>]];
+        components [Connection<T>: [Quic<LayerOf<T::Choices>>, Closing, PeerSide<T>, LocalSide, Incoming<T>]];
         calls [
             Connection<T>: [
                 LocalStreams<T>,
@@ -187,7 +187,7 @@ macro_rules! empty_component {
 empty_component!(Core, Closing, Closing::default());
 empty_component!(Core, PeerSide<T>, PeerSide::new());
 empty_component!(Core, LocalSide, LocalSide::default());
-empty_component!(Core, Incoming<LayerOf<T::Choices>>, Incoming::new());
+empty_component!(Core, Incoming<T>, Incoming::new());
 
 /// The composition of the driver of an HTTP/3 connection without extensions,
 /// parameterized by `T`: what a choice of implementations on its own
@@ -225,7 +225,7 @@ pub type CoreNeeds<T> = List![
     Mut<Closing>,
     Mut<PeerSide<T>>,
     Mut<LocalSide>,
-    Mut<Incoming<LayerOf<<T as ConnectionComposition>::Choices>>>,
+    Mut<Incoming<T>>,
     Mut<QpackTablesOf<<T as ConnectionComposition>::Choices>>
 ];
 
@@ -260,7 +260,7 @@ struct CoreView<'a, T: ConnectionComposition> {
     closing: &'a mut Closing,
     peer: &'a mut PeerSide<T>,
     local: &'a mut LocalSide,
-    incoming: &'a mut Incoming<LayerOf<T::Choices>>,
+    incoming: &'a mut Incoming<T>,
     tables: &'a mut QpackTablesOf<T::Choices>,
 }
 
@@ -554,7 +554,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub(crate) fn poll_request(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<DispatchedRequest<LayerOf<T::Choices>>, ConnectionEnd>> {
+    ) -> Poll<Result<DispatchedRequest<T>, ConnectionEnd>> {
         if let Some(polled) = self.try_enter(|core| core.incoming.poll_next(cx)) {
             return match polled {
                 Poll::Ready(request) => {
@@ -654,7 +654,7 @@ pub(crate) enum RequestLayerError {
 impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// The request stream queued first, without waiting, as the application
     /// takes it over.
-    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<LayerOf<T::Choices>>> {
+    pub(crate) fn take_request(&mut self) -> Option<DispatchedRequest<T>> {
         match self.poll_request(&mut Context::from_waker(core::task::Waker::noop())) {
             Poll::Ready(Ok(request)) => Some(request),
             Poll::Ready(Err(_)) | Poll::Pending => None,

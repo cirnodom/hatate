@@ -19,34 +19,40 @@ use core::{
     task::{Context, Poll},
 };
 
-use bytes::BufMut;
+use bytes::{Buf, BufMut};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip};
 
-use crate::{error::StreamReadError, quic::ReceiveStream};
+use crate::{error::StreamReadError, origins::Position, quic::ReceiveStream};
 
 /// A receive stream read through [`Codeless`].
-pub(crate) struct CodelessReceiveStream<S>(S);
+pub(crate) struct CodelessReceiveStream<S, P = ()> {
+    stream: S,
+    position: P,
+}
 
-impl<S> CodelessReceiveStream<S> {
+impl<S, P: Position> CodelessReceiveStream<S, P> {
     pub(crate) const fn new(stream: S) -> Self {
-        Self(stream)
+        Self {
+            stream,
+            position: P::ZERO,
+        }
     }
 }
 
-impl<S> CodelessReceiveStream<S> {
+impl<S, P> CodelessReceiveStream<S, P> {
     /// The stream.
     pub(crate) fn into_inner(self) -> S {
-        self.0
+        self.stream
     }
 }
 
-impl<S: ReceiveStream> CodelessReceiveStream<S> {
+impl<S: ReceiveStream, P> CodelessReceiveStream<S, P> {
     /// Stops the peer from sending on the stream: see
     /// [`ReceiveStream::stop_sending`].
     pub(crate) fn stop_sending(&mut self, code: ErrorCode) {
-        self.0.stop_sending(code);
+        self.stream.stop_sending(code);
     }
 }
 
@@ -54,27 +60,46 @@ impl<S: ReceiveStream> CodelessReceiveStream<S> {
 /// whose reads fail with a [`StreamReadError`] that has the failure of `F` as
 /// its source, and no code
 /// ([`ErrorCodeOf`](hatate_wire::error_code::ErrorCodeOf)).
-pub struct Codeless<F>(PhantomData<fn(F) -> F>);
+pub struct Codeless<F, P = ()>(PhantomData<fn(F, P) -> F>);
 
-impl<F: ReceiverFamily> ReceiverFamily for Codeless<F> {
+pin_project_lite::pin_project! {
+    /// The receiver view and its position advance together. Only the
+    /// underlying receiver view needs to stay pinned.
+    pub struct WithPosition<'a, F, P>
+    where
+        F: ReceiverFamily,
+        F: 'a,
+        P: Position,
+    {
+        #[pin]
+        input: F::ReceiverView<'a>,
+        position: P::View<'a>,
+    }
+}
+
+impl<F: ReceiverFamily, P: Position> ReceiverFamily for Codeless<F, P> {
     type ReceiverView<'v>
-        = F::ReceiverView<'v>
+        = WithPosition<'v, F, P>
     where
         Self: 'v;
 }
 
-impl<S: Receiver + Unpin> Receiver for CodelessReceiveStream<S> {
-    type Family = Codeless<S::Family>;
+impl<S: Receiver + Unpin, P: Position> Receiver for CodelessReceiveStream<S, P> {
+    type Family = Codeless<S::Family, P>;
 
     fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
     where
         Self::Family: 'v,
     {
-        Pin::new(&mut self.get_mut().0).view()
+        let this = self.get_mut();
+        WithPosition {
+            input: Pin::new(&mut this.stream).view(),
+            position: this.position.view(),
+        }
     }
 }
 
-impl<F: Read> Read for Codeless<F> {
+impl<F: Read, P: Position> Read for Codeless<F, P> {
     type Error = StreamReadError<F::Error>;
     type Metadata = F::Metadata;
 
@@ -86,11 +111,16 @@ impl<F: Read> Read for Codeless<F> {
     where
         Self: 'visit,
     {
-        F::poll_read(host, cx, destination).map_err(|source| StreamReadError { source })
+        let parts = host.project();
+        F::poll_read(parts.input, cx, destination)
+            .map_err(|source| StreamReadError { source })
+            .map_ok(|result| {
+                result.inspect(|segment| P::consumed(parts.position, || segment.count.get()))
+            })
     }
 }
 
-impl<F: ReadChunk> ReadChunk for Codeless<F> {
+impl<F: ReadChunk, P: Position> ReadChunk for Codeless<F, P> {
     type Chunk = F::Chunk;
 
     fn poll_read_chunk<'visit>(
@@ -101,11 +131,16 @@ impl<F: ReadChunk> ReadChunk for Codeless<F> {
     where
         Self: 'visit,
     {
-        F::poll_read_chunk(host, cx, maximum).map_err(|source| StreamReadError { source })
+        let parts = host.project();
+        F::poll_read_chunk(parts.input, cx, maximum)
+            .map_err(|source| StreamReadError { source })
+            .map_ok(|result| {
+                result.inspect(|segment| P::consumed(parts.position, || segment.chunk.remaining()))
+            })
     }
 }
 
-impl<F: Skip> Skip for Codeless<F> {
+impl<F: Skip<Count = usize>, P: Position> Skip for Codeless<F, P> {
     type Count = F::Count;
 
     fn poll_skip<'visit, M>(
@@ -117,7 +152,10 @@ impl<F: Skip> Skip for Codeless<F> {
         Self: 'visit,
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
-        F::poll_skip(host, cx, maximum).map_err(|source| StreamReadError { source })
+        let parts = host.project();
+        F::poll_skip(parts.input, cx, maximum)
+            .map_err(|source| StreamReadError { source })
+            .map_ok(|result| result.inspect(|segment| P::consumed(parts.position, || *segment)))
     }
 }
 
@@ -128,20 +166,25 @@ impl<F: Skip> Skip for Codeless<F> {
 ///
 /// It is given up with [`stop`](Self::stop) for another code, or
 /// [`done`](Self::done) when nothing is left to stop.
-pub(crate) struct StoppedOnDrop<S: ReceiveStream> {
+pub(crate) struct StoppedOnDrop<S: ReceiveStream, P: Position = ()> {
     /// The stream, until it is given up with
     /// [`into_stream`](Self::into_stream).
-    stream: Option<CodelessReceiveStream<S>>,
+    stream: Option<CodelessReceiveStream<S, P>>,
     /// The code to stop the peer with when dropped, if it is to be stopped.
     on_drop: Option<ErrorCode>,
 }
 
-impl<S: ReceiveStream> StoppedOnDrop<S> {
-    pub(crate) const fn new(stream: CodelessReceiveStream<S>, on_drop: ErrorCode) -> Self {
+impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
+    pub(crate) const fn new(stream: CodelessReceiveStream<S, P>, on_drop: ErrorCode) -> Self {
         Self {
             stream: Some(stream),
             on_drop: Some(on_drop),
         }
+    }
+
+    /// The next octet's offset from the start of the stream, if tracked.
+    pub(crate) fn position(&self) -> Option<u64> {
+        self.stream.as_ref()?.position.offset()
     }
 
     /// Stops the peer from sending with `code` now, and not when dropped.
@@ -167,7 +210,7 @@ impl<S: ReceiveStream> StoppedOnDrop<S> {
     }
 }
 
-impl<S: ReceiveStream> Drop for StoppedOnDrop<S> {
+impl<S: ReceiveStream, P: Position> Drop for StoppedOnDrop<S, P> {
     fn drop(&mut self) {
         if let (Some(on_drop), Some(stream)) = (&self.on_drop, self.stream.as_mut()) {
             stream.stop_sending(*on_drop);
@@ -175,8 +218,8 @@ impl<S: ReceiveStream> Drop for StoppedOnDrop<S> {
     }
 }
 
-impl<S: ReceiveStream> Receiver for StoppedOnDrop<S> {
-    type Family = Codeless<S::Family>;
+impl<S: ReceiveStream, P: Position> Receiver for StoppedOnDrop<S, P> {
+    type Family = Codeless<S::Family, P>;
 
     fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
     where

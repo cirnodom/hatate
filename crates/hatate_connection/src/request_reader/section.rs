@@ -5,22 +5,24 @@
 //! [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
 use core::future::poll_fn;
 
-use bytes::Bytes;
 use hatate_qpack::section::{DecodeSectionPrefixError, SectionPrefix};
-use hatate_wire::frame::{codec::DecodeToEndError, payload::PayloadError};
+use hatate_wire::frame::{HeadersFrameType, codec::DecodeToEndError, payload::PayloadError};
 use nitori_call::OnReceiver;
-use nitori_io::{
-    Value,
-    calls::{ReadArrayError, ReadToEndError},
-};
+use nitori_io::{Value, calls::ReadArrayError};
+use sakuya_var_int::VarIntField;
 
-use super::fault::{Breach, Fault};
+use super::{
+    ReceivedLineOf, StartOf,
+    fault::{Breach, Fault},
+};
 use crate::{
-    LayerOf, SharedConnection,
+    BuildHeaders, FrameHeader, HeadersKind, LayerOf, SharedConnection,
     error::{FieldSectionDecompressionError, StreamReadError},
-    head::{DecodeHeadError, Decoded, MalformedMessageError},
-    message::{FieldSectionBytes, FieldSectionBytesError, decode_section, maximum_payload_length},
-    qpack_table::{DecodeFailure, DecoderTable},
+    head::{Built, DecodeHeadError, MalformedMessageError, ReceivedSection, read_received_section},
+    message::{FieldSectionBytes, decode_section, maximum_payload_length},
+    origins::{Reads, ReadsOf},
+    protocol::{ReadRequest, Selected},
+    qpack_table::DecodeFailure,
     quic::{ReceiveError, StreamId},
     state::RequestFrames,
 };
@@ -82,15 +84,10 @@ fn without_source<E>(error: DecodeSectionPrefixError<E>) -> Result<DecodeSection
 }
 
 /// How reading the rest of a payload as the bytes of a field section failed.
-fn bytes_fault<H>(error: DecodeToEndError<FieldSectionBytesError<PayloadError<H>>>) -> Fault<H> {
+fn bytes_fault<H>(error: DecodeToEndError<PayloadError<H>>) -> Fault<H> {
     match error {
-        DecodeToEndError::Value {
-            source: FieldSectionBytesError(ReadToEndError::Receiver { source, .. }),
-        } => source.into(),
-        DecodeToEndError::Value {
-            source: FieldSectionBytesError(ReadToEndError::DestinationFull { .. }),
-        }
-        | DecodeToEndError::Unread { .. } => {
+        DecodeToEndError::Value { source } => source.into(),
+        DecodeToEndError::Unread { .. } => {
             // invariant: the bytes are read into a buffer that grows without a
             // limit, until the payload ends, and take all of it.
             unreachable!("the bytes of a payload are read to its end")
@@ -99,7 +96,7 @@ fn bytes_fault<H>(error: DecodeToEndError<FieldSectionBytesError<PayloadError<H>
 }
 
 /// Reads the field section that is the payload of the HEADERS frame `frames`
-/// is at, and decodes it with `decode` against the dynamic table.
+/// is at, and decodes it against the dynamic table.
 ///
 /// The prefix is read first, with `SectionPrefix`'s `DecodeOn` from the
 /// payload. A section whose Required Insert Count is more than the table has
@@ -107,7 +104,7 @@ fn bytes_fault<H>(error: DecodeToEndError<FieldSectionBytesError<PayloadError<H>
 /// the payload is read until the table has the insertions ([RFC 9204
 /// §2.2.1]); the connection fails when more streams are blocked than the
 /// peer's encoder may leave ([RFC 9204 §2.1.2]). Then the rest of the payload
-/// is read, and `decode` is called with the prefix and the rest, in one step
+/// is read, and the decoder takes the prefix and the rest in one step
 /// that borrows the table: the section is acknowledged when it is read
 /// ([RFC 9204 §4.4.1]), and also when its message is malformed ([RFC 9204
 /// §2.2.2.1]).
@@ -116,12 +113,17 @@ fn bytes_fault<H>(error: DecodeToEndError<FieldSectionBytesError<PayloadError<H>
 /// [RFC 9204 §2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.1
 /// [RFC 9204 §2.2.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.1
 /// [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
-pub(super) async fn read_section<S: SharedConnection, T>(
+pub(super) async fn read_section<S: SharedConnection, B: BuildHeaders>(
     shared: &S,
     stream: StreamId,
-    frames: &mut RequestFrames<LayerOf<S::Choices>>,
-    decode: impl Fn(SectionPrefix, Bytes, &DecoderTable, bool) -> Result<Decoded<T>, DecodeHeadError>,
-) -> Result<T, SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>> {
+    frames: &mut RequestFrames<S::Composition>,
+    kind: HeadersKind,
+) -> Result<Built<B>, SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>>
+where
+    B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+    B::Line: From<ReceivedLineOf<S::Choices>>,
+    Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
+{
     let mut payload = frames.frame_ref().into_payload();
     // A payload longer than the limit holds a section over the size limit
     // whatever it holds, and is not read ([RFC 9114 §4.2.2]).
@@ -138,7 +140,7 @@ pub(super) async fn read_section<S: SharedConnection, T>(
         .decode::<Value<SectionPrefix, _>, OnReceiver>()
         .await
     {
-        Ok(prefix) => prefix.value,
+        Ok(prefix) => prefix,
         Err(error) => {
             return Err(match without_source(error) {
                 Ok(source) => SectionFault::Read(Fault::Breach(Breach::Decompression(
@@ -149,24 +151,55 @@ pub(super) async fn read_section<S: SharedConnection, T>(
         }
     };
     let ready =
-        poll_fn(|cx| shared.with(|driver| driver.poll_section_ready(cx, stream, prefix))).await;
+        poll_fn(|cx| shared.with(|driver| driver.poll_section_ready(cx, stream, prefix.value)))
+            .await;
     match ready {
         Ok(Ok(())) => {}
         Ok(Err(failure)) => return Err(failure.into()),
         Err(_) => return Err(SectionFault::Ended),
     }
-    let lines = match payload
-        .decode_to_end::<Value<FieldSectionBytes, _>, OnReceiver>()
+    let FieldSectionBytes { bytes, mut reads } = payload
+        .decode_to_end::<FieldSectionBytes<ReadsOf<S::Choices>>, OnReceiver>()
         .await
-    {
-        Ok(Value {
-            value: FieldSectionBytes(lines),
-            ..
-        }) => lines.freeze(),
-        Err(error) => return Err(SectionFault::Read(bytes_fault(error))),
+        .map_err(|error| SectionFault::Read(bytes_fault(error)))?;
+    let lines = bytes.freeze();
+    let position = match payload.into_source() {
+        Ok(io) => io.position().map(|end| {
+            let start = end - lines.len() as u64;
+            reads.absolute(start);
+            start
+        }),
+        // invariant: decode_to_end consumed the whole frame payload.
+        Err(_) => unreachable!("a complete field section ends its frame"),
     };
-    match decode_section(shared, stream, |table, advertised| {
-        decode(prefix, lines.clone(), table, advertised)
+    let mut prefix = Some(prefix);
+    match decode_section(shared, stream, move |table, origins, advertised| {
+        // Borrow the header only inside the synchronous conversion. No
+        // reference to a mark is held over an await.
+        let frame = frames.frame_ref();
+        let header = FrameHeader {
+            r#type: Value {
+                // invariant: HEADERS has type one and fits every width.
+                value: VarIntField::new(HeadersFrameType, frame.r#type().width())
+                    .expect("HEADERS fits every encoding width"),
+                metadata: *frame.type_metadata(),
+            },
+            length: Value {
+                value: frame.length(),
+                metadata: *frame.length_metadata(),
+            },
+        };
+        let input = ReceivedSection::<S::Choices> {
+            header,
+            stream,
+            prefix: &mut prefix,
+            position,
+            reads: reads.marks(),
+            lines: lines.clone(),
+        };
+        read_received_section::<B, Selected<S::Composition>, S::Choices>(
+            input, kind, advertised, table, origins,
+        )
     })
     .await
     {

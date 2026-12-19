@@ -7,26 +7,29 @@ use hatate_wire::{
 };
 
 use super::{ReaderError, RequestStreamReader, data_stream::advance};
-use crate::{SharedConnection, codeless::StoppedOnDrop, quic::QuicLayer, state::RequestFrames};
+use crate::{
+    ConnectionComposition, SharedConnection,
+    state::{RequestFrames, RequestIo},
+};
 
 /// What a reader has of its stream.
-pub(super) enum Input<Y: QuicLayer> {
+pub(super) enum Input<T: ConnectionComposition> {
     /// The receiving end of a client's reader, which has read nothing: the
     /// first frame of the response is yet to be read.
-    Unread(Poisonable<StoppedOnDrop<Y::ReceiveStream>>),
+    Unread(Poisonable<RequestIo<T>>),
     /// At the first frame, which was read before the reader was made, or by
     /// its first read, and which the reader has not looked at.
-    First(RequestFrames<Y>),
+    First(RequestFrames<T>),
     /// At a frame the reader looked at, or past it.
-    Frames(RequestFrames<Y>),
+    Frames(RequestFrames<T>),
     /// Given up: the reader was stopped, or it failed, or the stream ended,
     /// or the frames were handed over.
     Gone,
 }
 
-impl<Y: QuicLayer> Input<Y> {
+impl<T: ConnectionComposition> Input<T> {
     /// The frames, if the reader is at some.
-    pub(super) const fn frames_mut(&mut self) -> Option<&mut RequestFrames<Y>> {
+    pub(super) const fn frames_mut(&mut self) -> Option<&mut RequestFrames<T>> {
         match self {
             Self::First(frames) | Self::Frames(frames) => Some(frames),
             Self::Unread(_) | Self::Gone => None,
@@ -35,7 +38,7 @@ impl<Y: QuicLayer> Input<Y> {
 
     /// The receiving end of the stream, giving the stream up; `None` if the
     /// reader has none.
-    pub(super) fn take_io(&mut self) -> Option<StoppedOnDrop<Y::ReceiveStream>> {
+    pub(super) fn take_io(&mut self) -> Option<RequestIo<T>> {
         match core::mem::replace(self, Self::Gone) {
             Self::Unread(io) => Some(io.into_inner()),
             Self::First(frames) | Self::Frames(frames) => Some(frames.into_io()),

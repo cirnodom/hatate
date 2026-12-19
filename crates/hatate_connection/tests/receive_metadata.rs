@@ -1,7 +1,8 @@
-//! Read one byte per segment so even the fields of a frame header can span
-//! segments. Only this test layer marks those bytes.
+//! Mark each read with its bytes. By default every byte is a separate segment.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
+#[path = "receive_metadata/origins.rs"]
+mod origins;
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,16 +31,18 @@ use nitori_io::{
 use sakuya_var_int::VarIntWidth;
 
 thread_local! {
+    static LIMIT: Cell<NonZeroUsize> = const { Cell::new(NonZeroUsize::MIN) };
     static CLONES: Cell<usize> = const { Cell::new(0) };
 }
 
+// Send but neither Sync nor Debug.
 #[derive(Default)]
-struct Marks(Vec<u8>);
+struct Marks(Vec<u8>, std::marker::PhantomData<Cell<()>>);
 
 impl Clone for Marks {
     fn clone(&self) -> Self {
         CLONES.set(CLONES.get() + 1);
-        Self(self.0.clone())
+        Self(self.0.clone(), std::marker::PhantomData)
     }
 }
 
@@ -64,14 +67,14 @@ impl Read for Marked {
     where
         Self: 'v,
     {
-        if !out.has_remaining_mut() {
+        let Some(maximum) = NonZeroUsize::new(out.remaining_mut()) else {
             return Poll::Ready(Ok(None));
-        }
-        Self::poll_read_chunk(host, cx, NonZeroUsize::MIN).map_ok(|chunk| {
+        };
+        Self::poll_read_chunk(host, cx, maximum).map_ok(|chunk| {
             chunk.map(|segment| {
                 out.put_slice(&segment.chunk);
                 ReadSegment {
-                    count: NonZeroUsize::MIN,
+                    count: NonZeroUsize::new(segment.chunk.len()).unwrap(),
                     metadata: segment.metadata,
                 }
             })
@@ -84,20 +87,23 @@ impl ReadChunk for Marked {
     fn poll_read_chunk<'v>(
         host: Pin<&mut Self::ReceiverView<'v>>,
         cx: &mut Context<'_>,
-        _: NonZeroUsize,
+        maximum: NonZeroUsize,
     ) -> Poll<ChunkResult<Self>>
     where
         Self: 'v,
     {
         let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
-        MemoryReceiveStream::poll_read_chunk(Pin::new(&mut view), cx, NonZeroUsize::MIN).map_ok(
-            |chunk| {
-                chunk.map(|segment| ChunkSegment {
-                    metadata: Marks(segment.chunk.to_vec()),
-                    chunk: segment.chunk,
-                })
-            },
+        MemoryReceiveStream::poll_read_chunk(
+            Pin::new(&mut view),
+            cx,
+            std::cmp::min(maximum, LIMIT.get()),
         )
+        .map_ok(|chunk| {
+            chunk.map(|segment| ChunkSegment {
+                metadata: Marks(segment.chunk.to_vec(), std::marker::PhantomData),
+                chunk: segment.chunk,
+            })
+        })
     }
 }
 
@@ -185,17 +191,21 @@ fn with_request(test: impl AsyncFnOnce(RequestStreamReader<Shared>, MemorySendSt
         Role::Server,
     )));
     let handle = ConnectionHandle::new(shared.clone());
-    let mut driver = SharedConnectionDriver::new(shared);
+    let driver = SharedConnectionDriver::new(shared);
     let control = peer.open_unidirectional();
     control.write(&CONTROL_WITH_SETTINGS);
     let raw = peer.open_bidirectional();
     let request = static_get();
     raw.send.write(&[0x40, 1, 0x80, 0, 0, request[1]]);
     raw.send.write(&request[2..]);
-    let mut task = pin!(async {
+    drive(driver, async {
         let request = handle.accept_request().await.unwrap();
         test(request.receive, raw.send).await;
     });
+}
+
+fn drive(mut driver: impl Future + Unpin, task: impl Future<Output = ()>) {
+    let mut task = pin!(task);
     for _ in 0..100 {
         assert!(poll_once(&mut driver).is_pending());
         if poll_once(&mut task).is_ready() {

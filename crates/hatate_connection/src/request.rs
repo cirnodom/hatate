@@ -30,7 +30,7 @@ use crate::{
     qpack_table::QpackTablesOf,
     quic::{Metadata, QuicLayer, ReceiveStream, SendStream},
     request_reader::stop_on_drop,
-    state::{Closing, DispatchedRequest, Incoming, LocalSide, RequestFrames},
+    state::{Closing, DispatchedRequest, Incoming, Layer, LocalSide, PositionOf, RequestFrames},
     structure::{Connection, RequestAsk, RequestStart, RequestStream, WakePriority},
 };
 
@@ -73,19 +73,16 @@ impl Refusal {
 ///
 /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
 /// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
-async fn read_stream_start<Y: QuicLayer>(
-    receive: Y::ReceiveStream,
-) -> Result<RequestFrames<Y>, Refusal>
-where
-    Metadata<Y>: nitori_io::Combine + Clone + Unpin,
-{
-    type Stream<Y> = CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>;
+async fn read_stream_start<T: ConnectionComposition>(
+    receive: <Layer<T> as QuicLayer>::ReceiveStream,
+) -> Result<RequestFrames<T>, Refusal> {
+    type Stream<T> = CodelessReceiveStream<<Layer<T> as QuicLayer>::ReceiveStream, PositionOf<T>>;
     let start = <ReceivedBidirectionalStream<
         WireParts,
         ClientInitiatedBidirectional,
-        Stream<Y>,
-        Metadata<Y>,
-    > as DecodeFrom<Stream<Y>, OnReceiver>>::decode_from(
+        Stream<T>,
+        Metadata<Layer<T>>,
+    > as DecodeFrom<Stream<T>, OnReceiver>>::decode_from(
         CodelessReceiveStream::new(receive)
     )
     .await;
@@ -143,7 +140,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, RequestStream<T>>
     type Needs = List![
         Mut<Closing>,
         Ref<LocalSide>,
-        Mut<Incoming<LayerOf<T::Choices>>>,
+        Mut<Incoming<T>>,
         Mut<QpackTablesOf<T::Choices>>,
         OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
         Requests<NodeRequest<Connection<T>, RequestStream<T>>>
@@ -207,12 +204,12 @@ pub async fn read_request_start<
     mut send: <LayerOf<T::Choices> as QuicLayer>::SendStream,
 ) {
     let id = receive.stream_id();
-    let outcome = read_stream_start::<LayerOf<T::Choices>>(receive).await;
+    let outcome = read_stream_start::<T>(receive).await;
     host.with(|mut view| {
         let list_pat![closing, local, incoming, tables, own, requests] = view.needs();
         match outcome {
             Ok(frames) => {
-                let request = DispatchedRequest { id, frames, send };
+                let request = DispatchedRequest::<T> { id, frames, send };
                 // A GOAWAY frame may have been asked for since the stream
                 // was accepted: the request it names are not processed
                 // (RFC 9114 §5.2).

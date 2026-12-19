@@ -53,6 +53,7 @@ use instructions::DecoderInstructions;
 use crate::{
     error::{ConnectionError, FieldSectionDecompressionError},
     head::{DecodeHeadError, Decoded, MalformedMessageError},
+    origins::{DecoderOrigins, EntryOf, Span},
     quic::StreamId,
     state::Closing,
 };
@@ -121,11 +122,11 @@ pub struct QpackTablesTag;
 
 /// The state QPACK keeps for a connection.
 #[derive(Debug)]
-pub struct QpackTables<P, S, D = ()> {
+pub struct QpackTables<P, S, D = (), E = ()> {
     /// The decoder's state for tracking field origins.
-    _decoder_origins: D,
+    decoder_origins: D,
     /// The decoder's dynamic table.
-    pub(crate) decoder: DecoderTable,
+    pub(crate) decoder: DecoderTable<E>,
     /// The encoder's dynamic table and outstanding section ledger.
     pub(crate) encoder: EncoderTable<P, S>,
     /// The streams that wait for the decoder's table.
@@ -141,20 +142,21 @@ pub type QpackTablesOf<T> = QpackTables<
     crate::EncoderPolicyOf<T>,
     crate::EncoderTableStorageOf<T>,
     crate::DecoderOriginsOf<T>,
+    EntryOf<T>,
 >;
 
-impl<P, S, D> Numbered for QpackTables<P, S, D> {
+impl<P, S, D, E> Numbered for QpackTables<P, S, D, E> {
     type Number = <QpackTablesTag as Numbered>::Number;
 }
 
-impl<P, S: EncoderStore, D> QpackTables<P, S, D> {
+impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// The state of a connection that has exchanged no instruction: the
     /// decoder's table is empty, and the encoder's dynamic table starts at 0
     /// up to `encoder_max_capacity` governed by `encoder_policy`.
     pub(crate) fn new(encoder_max_capacity: VarInt, encoder_policy: P, decoder_origins: D) -> Self {
         Self {
-            _decoder_origins: decoder_origins,
-            decoder: DecoderTable::new(crate::MAXIMUM_TABLE_CAPACITY),
+            decoder_origins,
+            decoder: DecoderTable::empty(crate::MAXIMUM_TABLE_CAPACITY),
             encoder: EncoderTable::new(encoder_max_capacity, encoder_policy),
             blocked: BlockedStreams::new(
                 usize::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap_or(usize::MAX),
@@ -195,9 +197,14 @@ impl<P, S: EncoderStore, D> QpackTables<P, S, D> {
     /// [`EncoderInstructionError`] when the instruction does not fit.
     pub(crate) fn apply_encoder_instruction<M>(
         &mut self,
+        span: Option<Span>,
         instruction: EncoderInstruction<EntryBytes, Vec<u8>, M>,
-    ) -> Result<(), EncoderInstructionError> {
-        self.decoder.apply(instruction)?;
+    ) -> Result<(), EncoderInstructionError>
+    where
+        D: DecoderOrigins<M, Entry = E>,
+    {
+        self.decoder
+            .apply_with_origins(&mut self.decoder_origins, span, instruction)?;
         self.blocked.wake_ready(self.decoder.total_inserts().get());
         self.instructions.wake();
         Ok(())
@@ -219,9 +226,9 @@ impl<P, S: EncoderStore, D> QpackTables<P, S, D> {
         closing: &mut Closing,
         cx: &Context<'_>,
         stream: StreamId,
-        decode: impl FnOnce(&DecoderTable) -> Result<Decoded<T>, DecodeHeadError>,
+        decode: impl FnOnce(&DecoderTable<E>, &mut D) -> Result<Decoded<T>, DecodeHeadError>,
     ) -> Poll<Result<T, DecodeFailure>> {
-        match decode(&self.decoder) {
+        match decode(&self.decoder, &mut self.decoder_origins) {
             Ok(Decoded::Ready {
                 value,
                 required_insert_count,
@@ -359,7 +366,7 @@ impl<P, S: EncoderStore, D> QpackTables<P, S, D> {
     }
 }
 
-impl<P, S, D> Drop for QpackTables<P, S, D> {
+impl<P, S, D, E> Drop for QpackTables<P, S, D, E> {
     fn drop(&mut self) {
         self.blocked.wake_all();
     }
@@ -382,14 +389,6 @@ mod tests {
         StreamId::new(VarInt::from_u32(number * 4))
     }
 
-    fn blocked<'a>() -> impl FnOnce(&DecoderTable) -> Result<Decoded<()>, DecodeHeadError> + 'a {
-        |_| {
-            Ok(Decoded::Blocked {
-                required_insert_count: 1,
-            })
-        }
-    }
-
     fn poll<P, S: EncoderStore>(
         tables: &mut QpackTables<P, S>,
         closing: &mut Closing,
@@ -397,7 +396,11 @@ mod tests {
     ) -> Poll<bool> {
         let cx = Context::from_waker(Waker::noop());
         tables
-            .poll_decode(closing, &cx, stream, blocked())
+            .poll_decode(closing, &cx, stream, |_, _| {
+                Ok(Decoded::<()>::Blocked {
+                    required_insert_count: 1,
+                })
+            })
             .map(|read| read.is_ok())
     }
 
@@ -414,14 +417,14 @@ mod tests {
         let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
-        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_| {
+        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_, _| {
             Ok(Decoded::Ready {
                 value: (),
                 required_insert_count: 0,
             })
         });
         assert!(matches!(read, Poll::Ready(Ok(()))));
-        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_| {
+        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_, _| {
             Ok(Decoded::Ready {
                 value: (),
                 required_insert_count: 1,
@@ -439,7 +442,7 @@ mod tests {
         let mut tables = tables();
         let mut closing = Closing::default();
         let cx = Context::from_waker(Waker::noop());
-        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_| {
+        let read = tables.poll_decode(&mut closing, &cx, stream(1), |_, _| {
             Ok(Decoded::<()>::Malformed {
                 source: MalformedMessageError::MissingStatus,
                 required_insert_count: 1,
@@ -453,7 +456,7 @@ mod tests {
         ));
         assert_eq!(tables.poll_instruction_octets(&cx), Poll::Ready(vec![0x84]));
         // One that required none is not.
-        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_| {
+        let read = tables.poll_decode(&mut closing, &cx, stream(2), |_, _| {
             Ok(Decoded::<()>::Malformed {
                 source: MalformedMessageError::MissingStatus,
                 required_insert_count: 0,
@@ -476,7 +479,7 @@ mod tests {
             &mut closing,
             &cx,
             stream(1),
-            |_| -> Result<Decoded<()>, _> {
+            |_, _| -> Result<Decoded<()>, _> {
                 Err(DecodeHeadError::Prefix {
                     source: hatate_qpack::section::PrefixError::ImpossibleInsertCount {
                         encoded_insert_count: PrefixedInt::from(1u8),
@@ -492,7 +495,7 @@ mod tests {
             &mut closing,
             &cx,
             stream(2),
-            |_| -> Result<Decoded<()>, _> { Err(DecodeHeadError::TooLarge) },
+            |_, _| -> Result<Decoded<()>, _> { Err(DecodeHeadError::TooLarge) },
         );
         assert!(matches!(read, Poll::Ready(Err(DecodeFailure::TooLarge))));
     }

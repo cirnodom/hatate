@@ -14,7 +14,7 @@ use iku_uri::Authority;
 
 use crate::{
     Headers, LayerOf, PseudoHeaders, SharedConnection,
-    codeless::{Codeless, StoppedOnDrop},
+    codeless::Codeless,
     quic::{Metadata, QuicLayer},
 };
 
@@ -30,6 +30,15 @@ pub trait BuildHeaders<N: nitori_bytes::AsBuf = bytes::Bytes, V: nitori_bytes::A
     type Storage: crate::protocol::Storage = iku_pseudo_headers::Uniform<bytes::Bytes>;
     /// The request forms selected by the connection and this storage.
     type Request = crate::RequestPseudoHeaders;
+    /// Input to [`begin`](Self::begin). The reader converts a
+    /// [`ReceivedStart`](crate::ReceivedStart) with borrowed frame metadata
+    /// into this type using [`From`]. By default only the pseudo-headers
+    /// are kept.
+    type Start = PseudoHeaders<Self::Request>;
+    /// Input to [`push`](Self::push). The reader converts each
+    /// [`ReceivedFieldLine`](crate::ReceivedFieldLine) using [`From`].
+    /// The default keeps the HTTP field and indexing policy.
+    type Line = FieldLine<N, V>;
     /// The completed head or trailers.
     type Output;
     /// A local failure to represent a valid HTTP message.
@@ -40,14 +49,14 @@ pub trait BuildHeaders<N: nitori_bytes::AsBuf = bytes::Bytes, V: nitori_bytes::A
     /// # Errors
     ///
     /// Returns the local error if the builder cannot accept this form.
-    fn begin(pseudo: PseudoHeaders<Self::Request>) -> Result<Self, Self::Error>;
+    fn begin(start: Self::Start) -> Result<Self, Self::Error>;
 
     /// Takes one ordinary field line in section order, with its policy.
     ///
     /// # Errors
     ///
     /// Returns the local error if the builder cannot store the line.
-    fn push(&mut self, field: FieldLine<N, V>) -> Result<(), Self::Error>;
+    fn push(&mut self, field: Self::Line) -> Result<(), Self::Error>;
 
     /// Completes the section after the last ordinary field line. A request
     /// with no explicit authority can use the checked Host value and its
@@ -153,7 +162,7 @@ pub type ReceivedRequestFrame<'a, S> = RequestStreamFrame<DataPayload<'a, S>>;
 
 /// The payload of a DATA frame, borrowing the reader.
 pub(super) type Payload<'a, S> = FramePayload<
-    &'a mut StoppedOnDrop<<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream>,
+    &'a mut crate::state::RequestIo<<S as SharedConnection>::Composition>,
     &'a mut PayloadLimit,
 >;
 
@@ -165,6 +174,22 @@ pub struct FrameHeader<T, M = ()> {
     pub r#type: Value<VarIntField<T>, M>,
     /// The length of its payload in bytes.
     pub length: Value<VarIntField<VarInt>, M>,
+}
+
+impl<T, M: Clone> FrameHeader<T, &M> {
+    /// Keep the header beyond the borrow of the frame stream.
+    pub(super) fn cloned(self) -> FrameHeader<T, M> {
+        FrameHeader {
+            r#type: Value {
+                value: self.r#type.value,
+                metadata: self.r#type.metadata.clone(),
+            },
+            length: Value {
+                value: self.length.value,
+                metadata: self.length.metadata.clone(),
+            },
+        }
+    }
 }
 
 /// The payload of a DATA frame: the bytes of the frame that are not read yet,
@@ -212,16 +237,16 @@ impl<'a, S: SharedConnection> DataPayload<'a, S> {
                 // DATA has type zero and fits every encoding width.
                 value: VarIntField::new(DataFrameType, frame.r#type().width())
                     .expect("DATA fits every width"),
-                metadata: (*frame.type_metadata()).clone(),
+                metadata: *frame.type_metadata(),
             },
             length: Value {
                 value: frame.length(),
-                metadata: (*frame.length_metadata()).clone(),
+                metadata: *frame.length_metadata(),
             },
         };
         Self {
             payload: frame.into_payload(),
-            header,
+            header: header.cloned(),
         }
     }
 
@@ -256,6 +281,7 @@ impl<S: SharedConnection> Receiver for DataPayload<'_, S> {
     type Family = PayloadSource<
         Codeless<
             <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream as Receiver>::Family,
+        crate::state::PositionOf<<S as SharedConnection>::Composition>,
         >,
     >;
 
