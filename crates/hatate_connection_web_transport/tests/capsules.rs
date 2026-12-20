@@ -192,7 +192,7 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
         client_session.as_mut(),
         InactiveSessionError::NotEstablished,
     );
-    let stream = server_session.as_mut().connect_stream().unwrap();
+    let mut stream = server_session.as_mut().connect_stream().unwrap();
     complete(
         &ends,
         stream
@@ -206,12 +206,11 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
     terminated(&ends, server_session.as_mut());
 
     // The client reads the whole response, to the end of the stream.
-    let stream = client_session.as_mut().connect_stream().unwrap();
+    let mut stream = client_session.as_mut().connect_stream().unwrap();
     let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
     let Some(RequestStreamFrame::Data(_)) = frame else {
         panic!("expected the content of the response");
     };
-    let stream = client_session.as_mut().connect_stream().unwrap();
     let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
     assert!(frame.is_none(), "expected the end of the response");
     client_session.as_mut().finish().unwrap();
@@ -236,7 +235,7 @@ fn a_declared_session_is_aborted_with_a_code() {
     let streams = request_streams(&client, &server, connect("/again"));
     let mut again = pin!(Session::declare(streams.server).unwrap());
     // The client finds its request reset.
-    let stream = client_session.as_mut().connect_stream().unwrap();
+    let mut stream = client_session.as_mut().connect_stream().unwrap();
     let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>());
     assert_eq!(common::reset_code(frame), ErrorCode::H3_REQUEST_REJECTED);
     write_response(&ends, again.as_mut(), response(200));

@@ -19,10 +19,12 @@ use crate::connection::{WebTransportConnection, lend_sessions};
 use crate::sessions::state_for_final_response;
 
 mod close;
+mod connect_stream;
 mod declare;
 mod event;
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
+pub use connect_stream::{ConnectStreamReader, ConnectStreamWriter};
 pub use declare::{ClientRequirement, DeclareSessionError, ServerRequirement};
 pub use event::{CapsuleValue, NextEventError, ReceivedClose, SessionEvent, UninterpretedCapsule};
 
@@ -230,19 +232,23 @@ impl<M> Reading<M> {
 /// ([`Session::connect_stream`]), to write or read the final response, and
 /// what follows it in a rejected request.
 ///
-/// The borrow is for that only, and is let go once the session is
-/// established: the session lends the stream no more then, but a borrow
-/// made before goes on as Rust borrows do, and what is written or read
-/// through it after the 2xx status breaks the boundaries of the capsules
-/// that the session reads and writes ([draft §3.2]).
+/// Keep the two handles together or use them independently. Each
+/// operation borrows its handle again. For instance, a server can use
+/// the same writer for informational responses and the final response.
+/// Moving a handle leaves the underlying end in its session.
+///
+/// Let go of both handles as soon as the session is established. It no
+/// longer lends the CONNECT stream then, but an earlier borrow can still
+/// be live. Further reads or writes on it would break the boundaries of
+/// the capsules that the session reads and writes ([draft §3.2]).
 ///
 /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
 pub struct ConnectStream<'a, S: WebTransportConnection> {
     /// The reader, which reads the frames of the stream and the data stream
     /// of its DATA frames.
-    pub reader: Pin<&'a mut DataStreamReader<S>>,
+    pub reader: ConnectStreamReader<'a, S>,
     /// The writer.
-    pub writer: &'a mut RequestStreamWriter<S>,
+    pub writer: ConnectStreamWriter<'a, S>,
 }
 
 /// Why a [`Session`] does not read or write capsules: it is not established,
@@ -384,8 +390,8 @@ impl<S: WebTransportConnection> Session<S> {
             return None;
         };
         Some(ConnectStream {
-            reader: this.reader,
-            writer,
+            reader: ConnectStreamReader(this.reader),
+            writer: ConnectStreamWriter(writer),
         })
     }
 

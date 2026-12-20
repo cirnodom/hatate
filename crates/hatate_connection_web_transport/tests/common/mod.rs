@@ -304,15 +304,10 @@ pub fn reset_code<E: core::fmt::Debug>(
 /// Reads the final response on the CONNECT stream of the client's
 /// `session`, and gives it.
 pub fn read_response_head(ends: &[&End<Wt>], session: Pin<&mut WtSession>) -> Headers {
-    let frame = complete(
-        ends,
-        session
-            .connect_stream()
-            .expect("the session is not established")
-            .reader
-            .next_frame::<RequestStreamFrame<_>>(),
-    )
-    .unwrap();
+    let mut stream = session
+        .connect_stream()
+        .expect("the session is not established");
+    let frame = complete(ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
     let Some(RequestStreamFrame::Headers(headers)) = frame else {
         panic!("expected the final response");
     };

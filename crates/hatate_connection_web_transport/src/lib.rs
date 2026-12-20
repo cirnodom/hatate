@@ -127,10 +127,10 @@ use nitori_driver::id::Numbered;
 #[doc(hidden)]
 pub use connection::{SessionNeeds, WebTransportConnection};
 pub use session::{
-    CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, DeclareSessionError,
-    FinishSessionError, InactiveSessionError, NextEventError, ReceivedClose, RequestDrainError,
-    ServerRequirement, Session, SessionEvent, SessionState, TerminatedSessionError,
-    UninterpretedCapsule, WriteCloseSessionCapsuleError,
+    CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, ConnectStreamReader,
+    ConnectStreamWriter, DeclareSessionError, FinishSessionError, InactiveSessionError,
+    NextEventError, ReceivedClose, RequestDrainError, ServerRequirement, Session, SessionEvent,
+    SessionState, TerminatedSessionError, UninterpretedCapsule, WriteCloseSessionCapsuleError,
 };
 #[doc(hidden)]
 pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
