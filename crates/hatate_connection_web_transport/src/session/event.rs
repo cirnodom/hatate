@@ -76,7 +76,10 @@ pub enum SessionEvent<
     /// nothing does.
     ///
     /// The resident driver checks the tail even when the application is
-    /// not waiting for an event. Details remain available once after it ends.
+    /// not waiting for an event. A completed close remains available once
+    /// after the driver ends. If the tail check fails, the reader instead
+    /// receives [`NextEventError::Read`]. The cause is still
+    /// [`PeerClosed`](super::SessionEnd::PeerClosed).
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     #[doc(alias = "WT_CLOSE_SESSION")]
@@ -438,10 +441,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                         Ok(End::AtEnd(close)) => {
                             self.close_directions();
                             let _ = self.writer.finish();
-                            self.done(Outcome::Closed(close));
+                            self.done(Outcome::PeerClose(Ok(close)));
                         }
-                        Ok(End::TrailingData(close)) => {
-                            self.interrupt(Outcome::Closed(close), ErrorCode::H3_MESSAGE_ERROR)
+                        Ok(End::TrailingData(close)) => self
+                            .interrupt(Outcome::PeerClose(Ok(close)), ErrorCode::H3_MESSAGE_ERROR),
+                        Err(Failure::Read(source)) if matches!(self.life, Life::PeerClose) => {
+                            self.interrupt(Outcome::PeerClose(Err(source)), WT_SESSION_GONE)
                         }
                         Err(Failure::Read(source)) => self.interrupt(
                             Outcome::Failure(NextEventError::Read { source }),
@@ -521,7 +526,9 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 },
                 |out| {
                     Poll::Ready(match out.take() {
-                        Outcome::Closed(close) => Ok(Handoff::Closed(close)),
+                        Outcome::PeerClose(tail) => tail
+                            .map(Handoff::Closed)
+                            .map_err(|source| NextEventError::Read { source }),
                         Outcome::Failure(error) => Err(error),
                         Outcome::End(end) => Err(NextEventError::Inactive {
                             source: InactiveSessionError::Terminated {

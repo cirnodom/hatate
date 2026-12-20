@@ -138,7 +138,10 @@ pin_project_lite::pin_project! {
     /// The driver can complete before the reader takes the details.
     /// The operation that failed reports its error. The driver returns
     /// [`SessionEnd`], also available through [`TerminatedSessionError`].
-    /// Dropping the driver early ends the session with [`SessionEnd::DriverDropped`].
+    /// Dropping the driver before the session ends gives
+    /// [`SessionEnd::DriverDropped`]. After a peer close the cause remains
+    /// [`SessionEnd::PeerClosed`], even if the tail check fails or is abandoned.
+    /// A failed check gives the reader the stream error instead of a close event.
     ///
     /// Rejection, termination or dropping the session before startup
     /// releases the connection's session slot.
@@ -326,6 +329,7 @@ pub enum InactiveSessionError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionEnd {
     /// The peer sent WT_CLOSE_SESSION or ended its CONNECT stream with FIN.
+    /// A subsequent error reading the tail does not change this cause.
     PeerClosed,
     /// This endpoint closed or finished the CONNECT stream.
     LocallyClosed,
@@ -342,7 +346,7 @@ pub enum SessionEnd {
     ReadCancelled,
     /// The application abandoned a capsule write it had taken over.
     WriteCancelled,
-    /// The resident session driver was dropped before completion.
+    /// The resident session driver was dropped before the session ended.
     DriverDropped,
 }
 

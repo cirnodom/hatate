@@ -9,7 +9,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use hatate_connection::{RequestStreamReader, RequestStreamRole};
+use hatate_connection::{ReadRequestStreamError, RequestStreamReader, RequestStreamRole};
 use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
@@ -153,14 +153,16 @@ pub(super) enum Life<S: WebTransportConnection> {
 
 // Only the reader takes a detail, once. The cause stays for everyone.
 pub(super) enum Outcome<S: WebTransportConnection> {
-    Closed(ReceivedClose<MetadataOf<S>>),
+    // The session ended when the close was received. The tail check
+    // decides what the reader gets, even when the peer resets before FIN.
+    PeerClose(Result<ReceivedClose<MetadataOf<S>>, ReadRequestStreamError<ReceiveErrorOf<S>>>),
     Failure(NextEventError<ReceiveErrorOf<S>>),
     End(SessionEnd),
 }
 impl<S: WebTransportConnection> Outcome<S> {
     pub(super) fn end(&self) -> SessionEnd {
         match self {
-            Self::Closed(_) => SessionEnd::PeerClosed,
+            Self::PeerClose(_) => SessionEnd::PeerClosed,
             Self::Failure(_) => SessionEnd::ReadFailed,
             Self::End(end) => *end,
         }
@@ -301,9 +303,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         let _ = self.0.visit(|work| {
             // A completed read may still be waiting for the writer to return
             // from an application poll. Preserve its result and FIN or reset.
-            if !matches!(work.life, Life::Done(_)) {
-                work.interrupt(Outcome::End(SessionEnd::DriverDropped), WT_SESSION_GONE);
-            }
+            let cause = match work.life {
+                Life::Done(_) => return,
+                // Stop waiting for FIN without revoking the peer close
+                // that the writer can already observe.
+                Life::PeerClose => SessionEnd::PeerClosed,
+                Life::Live | Life::LocalClose => SessionEnd::DriverDropped,
+            };
+            work.interrupt(Outcome::End(cause), WT_SESSION_GONE);
         });
     }
 }

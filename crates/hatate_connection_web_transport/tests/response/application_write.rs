@@ -334,3 +334,97 @@ fn a_handed_out_value_observes_the_same_cause_as_the_driver_on_close_cancellatio
         }))
     ));
 }
+
+// Reply with the byte read by the application, propagating the source's
+// error through both the capsule encoder and the DATA writer.
+struct Echo<'a>(
+    hatate_connection_web_transport::CapsuleValue<
+        'a,
+        crate::Shared,
+        hatate_connection::Server,
+        RefCellSynchronization,
+    >,
+);
+
+impl<'a, A: ReceiverAccess<Family: Write<(), Report = ()>>> EncodeOn<&'a mut A> for Echo<'_> {
+    type Output = ();
+    type Error = hatate_connection_web_transport::ReadCapsuleValueError<
+        hatate_connection::test_support::MemoryReadError,
+    >;
+    type EncodingOn = impl Future<Output = Result<(), Self::Error>>;
+
+    fn encode_on(mut self, io: &'a mut A) -> Self::EncodingOn {
+        use core::num::NonZeroUsize;
+        use nitori_io::ReadChunkHostExt as _;
+
+        async move {
+            let byte = self.0.read_chunk_unpin(NonZeroUsize::MIN).await?.unwrap();
+            self.0.finish();
+            assert!(io.write_all(byte.chunk, ()).await.is_ok());
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
+    use hatate_connection::{WriteRequestStreamError, quic::SendStream as _};
+    use hatate_connection_web_transport::ReadCapsuleValueError;
+    use hatate_wire::error_code::ErrorCode;
+    use iku_capsule::EncodeCapsuleError;
+
+    let mut rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    rig.window.borrow_mut().remaining = usize::MAX;
+    // One value fits in the current DATA segment. The next value will
+    // be read from the same input after the peer resets the stream.
+    let bytes = crate::common::capsule(5, b"z");
+    rig.request.write(&data_frame(&bytes));
+    rig.request.write(&data_frame(&bytes));
+    assert!(poll(Pin::new(&mut running.driver)).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(first))) =
+        poll(pin!(running.reader.next_event()))
+    else {
+        panic!("expected the first capsule")
+    };
+    assert!(matches!(
+        poll(pin!(running.writer.write_capsule(first.map_payload(Echo)))),
+        Poll::Ready(Ok(_))
+    ));
+    assert_eq!(rig.received.read_available(), data_frame(&bytes));
+    assert!(poll(Pin::new(&mut running.driver)).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(input))) =
+        poll(pin!(running.reader.next_event()))
+    else {
+        panic!("expected the application's capsule")
+    };
+    let reply = input.map_payload(Echo);
+    rig.request.reset(ErrorCode::H3_REQUEST_CANCELLED);
+    let result = poll(pin!(running.writer.write_capsule(reply)));
+    let Poll::Ready(Err(WriteCapsuleError::Write {
+        source:
+            WriteRequestStreamError::Payload {
+                source:
+                    EncodeCapsuleError::Payload {
+                        source: ReadCapsuleValueError::Read { source },
+                    },
+            },
+    })) = result
+    else {
+        panic!("expected the original read failure, got {result:?}")
+    };
+    assert_eq!(
+        crate::common::reset_code::<()>(Err(source)),
+        ErrorCode::H3_REQUEST_CANCELLED,
+    );
+    assert_eq!(
+        poll(Pin::new(&mut running.driver)),
+        Poll::Ready(SessionEnd::ReadFailed)
+    );
+    assert_eq!(
+        running.writer.abort(ErrorCode::H3_REQUEST_CANCELLED),
+        Err(TerminatedSessionError {
+            end: SessionEnd::ReadFailed
+        })
+    );
+}

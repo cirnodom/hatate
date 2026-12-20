@@ -446,17 +446,49 @@ fn what_comes_after_a_close_stops_the_peer() {
 }
 
 #[test]
-fn a_reset_after_a_close_fails_the_read() {
+fn a_reset_after_a_close_fails_the_read_but_preserves_the_close_cause() {
     let mut bare = BareClient::new();
     bare.send(&close_capsule(1, b""));
     bare.session.cancel_wait();
-    bare.stream.send.reset(ErrorCode::H3_REQUEST_CANCELLED);
+    let code = ErrorCode::H3_REQUEST_CANCELLED;
+    let reason = TerminatedSessionError {
+        end: SessionEnd::PeerClosed,
+    };
+    assert_eq!(bare.session.writer.abort(code), Err(reason));
+    bare.stream.send.reset(code);
+
+    let ends = [&bare.server];
+    let end = complete(&ends, &mut bare.session.driver);
+    let Err(NextEventError::Read { source }) = complete(&ends, bare.session.reader.next_event())
+    else {
+        panic!("the reader should report the reset while checking the tail")
+    };
+    assert_eq!(common::reset_code::<()>(Err(source)), code);
+    assert!(bare.stream.receive.finished());
+    assert_eq!(end, reason.end);
+    terminated(&ends, &mut bare.session, reason.end);
+}
+
+#[test]
+fn dropping_the_driver_while_waiting_for_fin_preserves_the_peer_close() {
+    let mut bare = BareClient::new();
+    bare.send(&close_capsule(1, b""));
+    bare.session.cancel_wait();
+    let code = ErrorCode::H3_REQUEST_CANCELLED;
+    let reason = TerminatedSessionError {
+        end: SessionEnd::PeerClosed,
+    };
+    assert_eq!(bare.session.writer.abort(code), Err(reason));
+    drop(bare.session.driver);
+    assert_eq!(bare.session.writer.abort(code), Err(reason));
     assert!(matches!(
-        bare.next_event(),
-        Err(NextEventError::Read { .. })
+        complete(&[&bare.server], bare.session.reader.next_event()),
+        Err(NextEventError::Inactive {
+            source: InactiveSessionError::Terminated { source }
+        }) if source == reason
     ));
     assert!(bare.stream.receive.finished());
-    terminated(&[&bare.server], &mut bare.session, SessionEnd::ReadFailed);
+    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
 }
 
 #[test]

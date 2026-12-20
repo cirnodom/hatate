@@ -72,7 +72,9 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ///
     /// A session-owned type, a changed width or an excessive length is
     /// rejected before taking the write turn. Failure after taking it
-    /// terminates the session and returns the original error.
+    /// terminates the session and returns the original error. For example,
+    /// an encoder copying a value from this session can return that read's
+    /// error even though the read has already ended the session.
     pub async fn write_capsule<T, P, M, H, O, E>(
         &mut self,
         capsule: Capsule<T, P, M>,

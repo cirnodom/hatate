@@ -304,32 +304,31 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             else {
                 unreachable!("only this poll holds the sending end")
             };
-            // Keep the application result outside the session borrow, including
-            // when it must be discarded because a concurrent read ended it.
-            writing
-                .writer
-                .0
-                .visit(|work| {
-                    work.writer.returned(writer);
-                    if (!close || !matches!(work.life, Life::LocalClose))
-                        && let Some(end) = work.end()
-                    {
-                        wake(&mut work.resident);
-                        wake(&mut work.reading);
-                        return Err(inactive(TerminatedSessionError { end }));
+            // Return the writing end before propagating either result.
+            let returned = writing.writer.0.visit(|work| {
+                work.writer.returned(writer);
+                if (!close || !matches!(work.life, Life::LocalClose))
+                    && let Some(end) = work.end()
+                {
+                    wake(&mut work.resident);
+                    wake(&mut work.reading);
+                    return Err(inactive(TerminatedSessionError { end }));
+                }
+                if poll.is_ready() {
+                    work.writing = None;
+                    if matches!(&poll, Poll::Ready(Err(_))) {
+                        work.interrupt(Outcome::End(SessionEnd::WriteFailed), WT_SESSION_GONE);
+                    } else {
+                        complete(work)?;
                     }
-                    if poll.is_ready() {
-                        work.writing = None;
-                        if matches!(&poll, Poll::Ready(Err(_))) {
-                            work.interrupt(Outcome::End(SessionEnd::WriteFailed), WT_SESSION_GONE);
-                        } else {
-                            complete(work)?;
-                        }
-                    }
-                    Ok(())
-                })
-                .map_err(&inactive)??;
-            poll.map_err(&write_error)
+                }
+                Ok(())
+            });
+            // The encoder may have read a value from this same session.
+            // Preserve its error even when that read also ended the session.
+            let sent = poll.map_err(&write_error)?;
+            returned.map_err(&inactive)??;
+            sent.map(Ok)
         })
         .await;
         writing.turn = Turn::Waiting;
