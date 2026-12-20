@@ -319,6 +319,18 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         }
     }
 
+    /// Bind this request's notification channel to an installed protocol part.
+    #[doc(hidden)]
+    pub fn request_abort_handle<K>(
+        &self,
+        _: <K as crate::KeptOutside<S::Composition>>::Authority,
+    ) -> crate::protocol::RequestAbortHandle
+    where
+        K: crate::RemainsOfPart + crate::KeptOutside<S::Composition>,
+    {
+        self.stream.request.abort_handle()
+    }
+
     pub(crate) fn shares_request(&self, slot: &RequestRecord) -> bool {
         self.stream.request.same_request(slot)
     }
@@ -389,7 +401,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
-        match self.step::<B>().await? {
+        match self.step::<B>(|_, _| {}).await? {
             Step::Headers(result) => Ok(Some(F::headers(result))),
             Step::Data => {
                 let frames = self
@@ -589,4 +601,53 @@ impl<S: SharedConnection> RequestStreamReader<S, Client> {
     pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
         self.message.final_response
     }
+}
+
+/// An extension owning its response stream can publish the final status
+/// during the same connection entry that decoded it. The reader checks
+/// the whole section first, including when the local builder failed.
+/// This entry does not expose the driver or its other components.
+#[doc(hidden)]
+pub async fn read_response_with<S, B, N>(
+    reader: &mut RequestStreamReader<S, Client>,
+    proof: N::Proof,
+    mut settled: impl for<'a> FnMut(
+        nitori_driver::driver::Lent<
+            'a,
+            <S::Composition as crate::ConnectionComposition>::Driver,
+            nitori_driver::call::RootOf<<S::Composition as crate::ConnectionComposition>::Driver>,
+            N,
+        >,
+        iku_semantics::status::StatusCode,
+    ),
+) -> Result<Result<B::Output, B::Error>, ReaderError<S>>
+where
+    S: SharedConnection,
+    B: BuildHeaders,
+    B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+    B::Line: From<ReceivedLineOf<S::Choices>>,
+    Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
+    N: nitori_driver::driver::AuthorizedNeed,
+    <S::Composition as crate::ConnectionComposition>::Driver: nitori_driver::driver::Lend<
+            nitori_driver::call::RootOf<<S::Composition as crate::ConnectionComposition>::Driver>,
+            N,
+        >,
+{
+    if reader.past_head() {
+        return Err(ReadRequestStreamError::Failed);
+    }
+    N::authorize(proof);
+    let response = reader
+        .step::<B>(|driver, status| {
+            // A successful decode still holds this connection. No other
+            // entry can remove the live tree between these component loans.
+            driver
+                .lend::<N, _>(|needs| settled(needs, status))
+                .expect("the response was just decoded on this live connection");
+        })
+        .await?;
+    let Step::Headers(result) = response else {
+        unreachable!("the head stage rejects DATA and FIN before a response")
+    };
+    Ok(result)
 }

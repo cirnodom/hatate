@@ -424,7 +424,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         }
         let stream = self.id();
         let unavailable = lend_sessions(self.reader.connection_handle(), |loan| match loan {
-            ConnectionLoan::Live(list_pat![sessions, _, _]) => {
+            ConnectionLoan::Live(list_pat![sessions, _, _, _]) => {
                 sessions.state(stream) != SessionState::Rejected
             }
             ConnectionLoan::Ended(ended) => {

@@ -9,7 +9,9 @@ use common::{
     read_response, request_streams, reset_code, response, settle, wire_connect, write_response,
 };
 use hatate_connection::{IsExclusive, test_support::memory_layers};
-use hatate_connection_datagram::{DatagramReceiveExt as _, DatagramSendExt as _};
+use hatate_connection_datagram::{
+    DatagramDecision, DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
+};
 use hatate_connection_extended_connect::RequestStreamFrame;
 use hatate_connection_web_transport::{
     ClientRequirement, DeclareSessionError, Session, SessionState,
@@ -47,6 +49,8 @@ fn direct_and_reunited_handles_keep_the_queue_and_allow_an_immediate_retry() {
                 streams.server.receive.datagram_receiver().unwrap(),
             )
         };
+        sender.declare(DatagramDeclaration::Use).unwrap();
+        receiver.declare(DatagramDeclaration::Use).unwrap();
         sender.send(Bytes::from_static(b"queued")).unwrap();
         settle(&client, &server);
         assert!(streams.client.receive.is_exclusive());
@@ -57,7 +61,7 @@ fn direct_and_reunited_handles_keep_the_queue_and_allow_an_immediate_retry() {
         let remote = shared(streams.server);
         sender.send(Bytes::from_static(b"after")).unwrap();
         for expected in [b"queued".as_slice(), b"after"] {
-            let received = complete(&ends, receiver.receive()).unwrap();
+            let received = complete(&ends, receiver.receive()).unwrap().unwrap();
             assert_eq!(bytes(received), expected);
         }
 
@@ -195,4 +199,224 @@ fn a_mismatch_connection_end_and_wrong_request_form_all_precede_sharing() {
         Err(DeclareSessionError::ConnectionEnded { .. })
     ));
     drop(sender);
+}
+
+#[test]
+fn a_datagram_denial_is_not_a_final_response() {
+    for use_sender in [true, false] {
+        let (client, server) = default_pair();
+        let req = request_streams(&client, &server, connect("/denied"));
+        if use_sender {
+            req.server
+                .send
+                .datagram_sender()
+                .unwrap()
+                .declare(DatagramDeclaration::WithoutSemantics)
+                .unwrap();
+        } else {
+            req.server
+                .receive
+                .datagram_receiver()
+                .unwrap()
+                .declare(DatagramDeclaration::WithoutSemantics)
+                .unwrap();
+        }
+        assert!(req.server.receive.is_exclusive());
+        assert!(req.server.send.is_exclusive());
+        let Err(DeclareSessionError::DatagramsDeclined {
+            source,
+            mut request,
+        }) = Session::declare(req.server)
+        else {
+            panic!("the session should report the datagram decision, not a final response")
+        };
+        assert_eq!(
+            source,
+            hatate_connection_datagram::NoDatagramSemanticsError.into()
+        );
+        assert!(request.receive.is_exclusive() && request.send.is_exclusive());
+        // No data was sent on this request. It can still carry an ordinary response.
+        complete(
+            &[&client, &server],
+            request.send.write_headers(response(403)),
+        )
+        .unwrap();
+        assert!(matches!(
+            Session::declare(request),
+            Err(DeclareSessionError::FinalResponseReached { .. })
+        ));
+        // The refusal must not have used the single session slot.
+        let next = request_streams(&client, &server, connect("/next"));
+        let _next_session = Session::declare(next.server).unwrap();
+    }
+}
+
+#[test]
+fn taking_over_after_an_explicit_stop_preserves_the_backlog_and_the_stop() {
+    use common::poll;
+    use std::{pin::pin, task::Poll};
+    let (client, server) = default_pair();
+    let req = request_streams(&client, &server, connect("/already-stopped"));
+    let old = req.server.receive.datagram_receiver().unwrap();
+    old.declare(DatagramDeclaration::Use).unwrap();
+    let peer = req.client.send.datagram_sender().unwrap();
+    peer.declare(DatagramDeclaration::Use).unwrap();
+    peer.send(Bytes::from_static(b"before")).unwrap();
+    settle(&client, &server);
+    old.stop_receiving().unwrap();
+    peer.send(Bytes::from_static(b"after")).unwrap();
+    settle(&client, &server);
+    drop(old);
+    assert!(req.server.receive.is_exclusive());
+
+    // Under the policy being compared here the open HTTP request may
+    // still become a session. Neither decision should consume the backlog.
+    let mut session = Session::declare(req.server).unwrap();
+    let rx = session.datagram_receiver().clone();
+    let mut waiting = pin!(rx.receive());
+    let held = poll(waiting.as_mut());
+    assert!(held.is_pending(), "before release: {held:?}");
+    write_response(&[&client, &server], &mut session, response(200));
+    assert_eq!(
+        poll(waiting),
+        Poll::Ready(Ok(Some(Bytes::from_static(b"before"))))
+    );
+    peer.send(Bytes::from_static(b"late")).unwrap();
+    settle(&client, &server);
+    assert_eq!(poll(pin!(rx.receive())), Poll::Ready(Ok(None)));
+    let reverse = req.client.receive.datagram_receiver().unwrap();
+    session
+        .datagram_sender()
+        .send(Bytes::from_static(b"reply"))
+        .unwrap();
+    assert_eq!(
+        complete(&[&client, &server], reverse.receive()).unwrap(),
+        Some(Bytes::from_static(b"reply"))
+    );
+}
+
+#[test]
+fn taking_over_after_drain_does_not_restore_reception_or_close_sending() {
+    let (client, server) = default_pair();
+    let req = request_streams(&client, &server, connect("/drained"));
+    let rx = req.server.receive.datagram_receiver().unwrap();
+    let peer = req.client.send.datagram_sender().unwrap();
+    peer.declare(DatagramDeclaration::Use).unwrap();
+    peer.send(Bytes::from_static(b"old")).unwrap();
+    settle(&client, &server);
+    rx.declare(DatagramDeclaration::Use).unwrap();
+    rx.drain().unwrap();
+    drop(rx);
+    let mut session = Session::declare(req.server).unwrap();
+    write_response(&[&client, &server], &mut session, response(200));
+    peer.send(Bytes::from_static(b"late")).unwrap();
+    settle(&client, &server);
+    let receiver = session.datagram_receiver();
+    assert_eq!(complete(&[&client, &server], receiver.receive()), Ok(None));
+    session
+        .datagram_sender()
+        .send(Bytes::from_static(b"reply"))
+        .unwrap();
+    assert_eq!(
+        complete(
+            &[&client, &server],
+            req.client.receive.datagram_receiver().unwrap().receive()
+        ),
+        Ok(Some(Bytes::from_static(b"reply")))
+    );
+}
+
+#[test]
+fn a_previous_application_negotiation_cannot_expose_a_newly_declared_sessions_datagrams() {
+    use common::poll;
+    use std::{pin::pin, task::Poll};
+    let (client, server) = default_pair();
+    let req = request_streams(&client, &server, connect("/previous"));
+    let sender = req.client.send.datagram_sender().unwrap();
+    sender.declare(DatagramDeclaration::Use).unwrap();
+    sender.send(Bytes::from_static(b"before")).unwrap();
+    settle(&client, &server);
+    let prior = req.server.receive.datagram_receiver().unwrap();
+    prior.declare(DatagramDeclaration::Defer).unwrap();
+    prior.clone().decide(DatagramDecision::Accept).unwrap();
+    drop(prior);
+    assert!(req.server.receive.is_exclusive());
+    let mut wt = Session::declare(req.server).unwrap();
+    assert_eq!(wt.state(), SessionState::Declared);
+    let receiver = wt.datagram_receiver().clone();
+    assert!(
+        poll(pin!(receiver.receive())).is_pending(),
+        "a WT receiver could take an early datagram"
+    );
+    write_response(&[&client, &server], &mut wt, response(200));
+    assert_eq!(
+        poll(pin!(receiver.receive())),
+        Poll::Ready(Ok(Some(Bytes::from_static(b"before"))))
+    );
+}
+
+#[test]
+fn a_rejected_negotiation_leaves_the_stream_but_no_datagrams_for_a_session() {
+    let (client, server) = default_pair();
+    let req = request_streams(&client, &server, connect("/no-datagrams"));
+    let rx = req.server.receive.datagram_receiver().unwrap();
+    let tx = req.server.send.datagram_sender().unwrap();
+    rx.declare(DatagramDeclaration::Defer).unwrap();
+    tx.decide(DatagramDecision::Reject).unwrap();
+    drop((rx, tx));
+    assert!(req.server.receive.is_exclusive() && req.server.send.is_exclusive());
+    let Err(DeclareSessionError::DatagramsDeclined {
+        mut request,
+        source: hatate_connection_datagram::TakeDatagramsError::Rejected { .. },
+    }) = Session::declare(req.server)
+    else {
+        panic!("a rejected negotiation cannot provide a session with datagrams")
+    };
+    complete(
+        &[&client, &server],
+        request.send.write_headers(response(403)),
+    )
+    .unwrap();
+    let next = request_streams(&client, &server, connect("/next"));
+    let _next_session = Session::declare(next.server).unwrap();
+}
+
+#[test]
+fn earlier_datagram_decisions_precede_external_copies_but_not_the_final_response() {
+    use hatate_connection_datagram::TakeDatagramsError;
+    for rejected in [false, true] {
+        let (client, server) = default_pair();
+        let req = request_streams(&client, &server, connect("/still-shared"));
+        let rx = req.server.receive.datagram_receiver().unwrap();
+        let tx = req.server.send.datagram_sender().unwrap();
+        if rejected {
+            tx.declare(DatagramDeclaration::Defer).unwrap();
+            rx.decide(DatagramDecision::Reject).unwrap();
+        } else {
+            rx.declare(DatagramDeclaration::WithoutSemantics).unwrap();
+        }
+        let Err(DeclareSessionError::DatagramsDeclined {
+            mut request,
+            source,
+        }) = Session::declare(req.server)
+        else {
+            panic!("the other copies cannot reverse this decision")
+        };
+        assert!(matches!(
+            (rejected, source),
+            (false, TakeDatagramsError::WithoutSemantics { .. })
+                | (true, TakeDatagramsError::Rejected { .. })
+        ));
+        assert!(!request.receive.is_exclusive() && !request.send.is_exclusive());
+        complete(
+            &[&client, &server],
+            request.send.write_headers(response(403)),
+        )
+        .unwrap();
+        assert!(matches!(
+            Session::declare(request),
+            Err(DeclareSessionError::FinalResponseReached { .. })
+        ));
+        drop((tx, rx));
+    }
 }

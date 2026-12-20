@@ -4,7 +4,7 @@ use hatate_connection::{
     ConnectionLoan, IsExclusive, RequestStreamRole, error::ConnectionEndedError,
     quic::BidirectionalStream,
 };
-use hatate_connection_datagram::{DatagramSendExt as _, DeferredDatagrams};
+use hatate_connection_datagram::{DatagramSendExt as _, DeferredDatagrams, TakeDatagramsError};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
@@ -22,13 +22,17 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// wrote it ([draft §3.2]). What the `:protocol` pseudo-header field of
     /// the request names is the application's to judge.
     ///
-    /// The session takes the two ends of the stream, and the sender and the
-    /// receiver of its HTTP datagrams, which declares that the request has
-    /// semantics for them (RFC 9297 §2). Supply the complete reader and
+    /// The session takes both ends of the stream. It explicitly declares
+    /// HTTP datagram support for this request (RFC 9297 §2) and delays
+    /// delivery until establishment. Merely acquiring datagram handles
+    /// does not make that declaration. Supply the complete reader and
     /// writer. A split end must be reunited with its datagram handle,
     /// and all other handles for those datagrams must be released.
     /// A previous check cannot replace the check here as the caller
-    /// could have made another copy in the meantime.
+    /// could have made another copy in the meantime. Any datagrams taken
+    /// by the application before handoff stay with it. The rest now wait
+    /// for this handshake, even if delivery was previously allowed.
+    /// Handoff never restores reception that the application stopped.
     ///
     /// The connection has at most one session at a time ([draft §5.1]); it
     /// keeps a session until a final response rejects it, the session is
@@ -54,9 +58,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     ///
     /// Both ends are also returned unchanged if the connection ended,
     /// the request is not an extended CONNECT request, the final response
-    /// was reached, another holder can operate either direction or its
-    /// datagrams, or the peer's SETTINGS have not arrived. A shared
-    /// request retains its queue and takes no session slot. The application
+    /// was reached, the application declined or rejected HTTP datagrams,
+    /// another holder can operate either direction or its datagrams, or
+    /// the peer's SETTINGS have not arrived. A shared request retains
+    /// its queue and takes no session slot. The application
     /// can try again once the other copies have been released, provided
     /// the final response has not been reached.
     ///
@@ -89,17 +94,12 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         // outside the session loan and apply the error priority inside.
         let exclusive = request.receive.is_exclusive() && request.send.is_exclusive();
         let connection = request.send.connection_handle().clone();
-        let sent_h3_datagram = connection.with_local_settings(|settings| {
-            settings
-                .find::<H3Datagram>()
-                .is_some_and(|setting| setting.enabled())
-        });
         let checked = lend_sessions(&connection, |loan| match loan {
             ConnectionLoan::Ended(ended) => Err(Refusal::ConnectionEnded(ConnectionEndedError {
                 end: ended.end,
             })),
-            ConnectionLoan::Live(list_pat![sessions, peer, quic]) => {
-                let role = quic.role();
+            ConnectionLoan::Live(list_pat![sessions, peer, quic, datagrams]) => {
+                let role = R::ROLE;
                 if !extended_connect {
                     return Err(Refusal::NotExtendedConnect);
                 }
@@ -110,9 +110,16 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 if final_response {
                     return Err(Refusal::FinalResponseReached);
                 }
+                // A negative decision cannot be undone by returning handles.
+                // Only inspect the queue here. An exclusive pair is needed
+                // before reserving a session slot or changing delivery.
+                datagrams
+                    .check_declaration(stream)
+                    .map_err(Refusal::DatagramsDeclined)?;
                 if !exclusive {
                     return Err(Refusal::SharedRequest);
                 }
+                let sent_h3_datagram = datagrams.sent_h3_datagram();
                 let Some(peer) = peer.settings() else {
                     return Err(Refusal::SettingsPending);
                 };
@@ -178,6 +185,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 Refusal::FinalResponseReached => {
                     error::FinalResponseReachedSnafu { request }.build()
                 }
+                Refusal::DatagramsDeclined(source) => {
+                    error::DatagramsDeclinedSnafu { request }.into_error(source)
+                }
                 Refusal::SharedRequest => error::SharedRequestSnafu { request }.build(),
                 Refusal::SettingsPending => error::SettingsPendingSnafu { request }.build(),
                 Refusal::ServerRequirementNotMet(requirement) => {
@@ -209,8 +219,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 }
             });
         }
-        // The declaration needs both ends to have HTTP datagram semantics.
-        // Withdraw the session if either end cannot acquire them.
+        // Acquire the sender and let the deferred receiver declare support
+        // for both directions. Withdraw the session if that fails.
         let BidirectionalStream {
             receive: reader,
             send: writer,
@@ -218,19 +228,22 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         let datagrams = writer
             .datagram_sender()
             .and_then(|sender| DeferredDatagrams::new(&reader).map(|receiver| (sender, receiver)));
-        let Ok((datagram_sender, datagram_receiver)) = datagrams else {
-            lend_sessions(&connection, |loan| {
-                if let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan {
-                    sessions.withdraw(stream);
+        let (datagram_sender, datagram_receiver) = match datagrams {
+            Ok(handles) => handles,
+            Err(source) => {
+                lend_sessions(&connection, |loan| {
+                    if let ConnectionLoan::Live(list_pat![sessions, _, _, _]) = loan {
+                        sessions.withdraw(stream);
+                    }
+                });
+                return Err(error::DatagramsDeclinedSnafu {
+                    request: BidirectionalStream {
+                        receive: reader,
+                        send: writer,
+                    },
                 }
-            });
-            return error::FinalResponseReachedSnafu {
-                request: BidirectionalStream {
-                    receive: reader,
-                    send: writer,
-                },
+                .into_error(source.into()));
             }
-            .fail();
         };
         Ok(Self {
             reader: ConnectReader::Handshake {
@@ -261,6 +274,7 @@ enum Refusal {
     ConnectionEnded(ConnectionEndedError),
     NotExtendedConnect,
     FinalResponseReached,
+    DatagramsDeclined(TakeDatagramsError),
     SharedRequest,
     SettingsPending,
     ServerRequirementNotMet(ServerRequirement),
@@ -368,6 +382,15 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
+    /// A negative declaration or a rejected negotiation precludes
+    /// WebTransport. No session was reserved.
+    #[snafu(display("the CONNECT request cannot use WebTransport datagrams"))]
+    DatagramsDeclined {
+        /// The earlier declaration that prevents this handoff.
+        source: TakeDatagramsError,
+        /// The two ends unchanged.
+        request: Request<S, R>,
+    },
     /// Another holder can still operate an end of this request or its
     /// datagrams. Neither end was reset or stopped by this call.
     #[snafu(display("another holder can operate the request or its datagrams"))]
@@ -458,6 +481,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSess
             }
             Self::FinalResponseReached { .. } => f
                 .debug_struct("FinalResponseReached")
+                .finish_non_exhaustive(),
+            Self::DatagramsDeclined { source, .. } => f
+                .debug_struct("DatagramsDeclined")
+                .field("source", source)
                 .finish_non_exhaustive(),
             Self::SharedRequest { .. } => f.debug_struct("SharedRequest").finish_non_exhaustive(),
             Self::SettingsPending { .. } => {

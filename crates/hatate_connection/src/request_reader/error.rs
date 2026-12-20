@@ -145,17 +145,12 @@ pub enum ReadRequestStreamError<E> {
     /// more.
     #[snafu(display("an earlier read failed, or the reader was stopped"))]
     Failed,
-    /// An HTTP datagram came for the request, and the request has no
-    /// semantics for HTTP datagrams: the application did not take a sender
-    /// or a receiver of datagrams for it before its final response
-    /// ([RFC 9297 §2]). The stream is aborted with H3_DATAGRAM_ERROR, which
-    /// is the code of this error: its receiving part is stopped, its sending
-    /// part is reset, and the reader reads no more. Only a connection whose
-    /// composition has the datagram part aborts a stream for this.
-    ///
-    /// A client finds it when it reads the final response and datagrams
-    /// came already, and the response is not given; a datagram that comes
-    /// later is found by the next read.
+    /// The application declared that this request has no HTTP datagram
+    /// semantics, but a datagram arrived while its receiving direction was
+    /// open ([RFC 9297 §2]). Either the declaration or a later arrival
+    /// can trigger the abort. The reader requests that the peer stop sending
+    /// with H3_DATAGRAM_ERROR on its next operation or on drop. The
+    /// opposite direction handles its own abort.
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]

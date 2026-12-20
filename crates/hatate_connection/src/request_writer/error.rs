@@ -83,16 +83,12 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// more.
     #[snafu(display("an earlier write did not complete"))]
     Interrupted,
-    /// An HTTP datagram came for the request, and the request has no
-    /// semantics for HTTP datagrams: the application did not take a sender
-    /// or a receiver of datagrams for it before its final response
-    /// ([RFC 9297 §2]). The stream is aborted with H3_DATAGRAM_ERROR: its
-    /// sending part is reset, its receiving part is stopped, and the writer
-    /// writes no more. Only a connection whose composition has the datagram
-    /// part aborts a stream for this.
-    ///
-    /// A server's final response that finds datagrams already come is not
-    /// written; a datagram that comes later is found by the next operation.
+    /// The application declared that this request has no HTTP datagram
+    /// semantics, but a datagram arrived while its receiving direction was
+    /// open ([RFC 9297 §2]). Either the declaration or a later arrival
+    /// can trigger the abort. The writer resets the sending direction
+    /// with H3_DATAGRAM_ERROR on its next operation or on drop. The
+    /// opposite direction handles its own abort.
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]

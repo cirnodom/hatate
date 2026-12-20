@@ -34,7 +34,7 @@ use nitori_driver::{
 };
 use sakuya_var_int::VarInt;
 
-use crate::{Config, streams::StreamDatagrams};
+use crate::{Config, DatagramDeclaration, streams::StreamDatagrams};
 
 /// HTTP/3 with HTTP Datagrams.
 struct Datagrams;
@@ -195,15 +195,16 @@ fn open_request(
 ) -> hatate_connection::test_support::MemoryBidirectionalStream {
     let opened = client.open_bidirectional();
     // HEADERS with `:method GET`, `:scheme https`, `:path /` from the
-    // static table.
+    // static table, with literal authority "x".
     opened
         .send
-        .write(&[0x01, 0x05, 0x00, 0x00, 0xd1, 0xd7, 0xc1]);
+        .write(&[0x01, 0x08, 0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 1, b'x']);
     opened
 }
 
 #[test]
-fn unclaimed_datagrams_move_to_the_stream_the_application_accepts() {
+fn unclaimed_datagrams_move_when_the_application_declares_after_accept() {
+    use crate::DatagramReceiveExt as _;
     let (client, shared) = server(Config::default());
     client.send_datagram(datagram(0, b"early")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -216,12 +217,16 @@ fn unclaimed_datagrams_move_to_the_stream_the_application_accepts() {
 
     let handle = ConnectionHandle::new(shared.clone());
     let Poll::Ready(Ok(BidirectionalStream {
-        receive: _reader,
+        receive: reader,
         send: _writer,
     })) = poll(pin!(handle.accept_request()))
     else {
         panic!("the request is accepted");
     };
+    assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
+    let receiver = reader.datagram_receiver().unwrap();
+    assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
+    receiver.declare(DatagramDeclaration::Use).unwrap();
     assert_eq!(kept(&shared, stream(0)), (Some((1, 5)), vec![]));
 
     client.send_datagram(datagram(0, b"later")).unwrap();
@@ -276,7 +281,8 @@ fn final_response() -> Headers {
 }
 
 #[test]
-fn a_final_response_to_a_request_with_datagrams_and_no_semantics_aborts_the_stream() {
+fn a_request_with_early_datagrams_and_an_explicit_denial_writes_no_response() {
+    use crate::DatagramSendExt as _;
     let (client, shared) = server(Config::default());
     let opened = open_request(&client);
     client.send_datagram(datagram(0, b"early")).unwrap();
@@ -289,6 +295,11 @@ fn a_final_response_to_a_request_with_datagrams_and_no_semantics_aborts_the_stre
     else {
         panic!("the request is accepted");
     };
+    writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     let written = poll(pin!(writer.write_headers(final_response())));
     assert!(matches!(
         written,
@@ -331,6 +342,13 @@ fn a_datagram_after_the_final_response_aborts_at_the_next_operation() {
     };
     let written = poll(pin!(writer.write_headers(final_response())));
     assert!(matches!(written, Poll::Ready(Ok(()))));
+    // An explicit declaration is still possible after the final response.
+    use crate::DatagramSendExt as _;
+    writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), None);
@@ -377,7 +395,8 @@ fn status_frame(index: u8) -> [u8; 5] {
 }
 
 #[test]
-fn a_client_judges_the_request_at_the_final_response_it_reads() {
+fn a_client_declaring_no_semantics_after_an_informational_response_aborts_both_ends() {
+    use crate::DatagramReceiveExt as _;
     let (client, server) = memory_layers();
     let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::<Datagrams>::new(
         client,
@@ -396,7 +415,7 @@ fn a_client_judges_the_request_at_the_final_response_it_reads() {
     let opened = server.accept_bidirectional().expect("the stream is open");
     server.send_datagram(datagram(0, b"early")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
-    assert_eq!(kept(&shared, stream(0)), (Some((1, 5)), vec![]));
+    assert_eq!(kept(&shared, stream(0)), (Some((0, 0)), vec![stream(0)]));
 
     // An informational response does not judge (`:status 103`).
     opened.send.write(&status_frame(24));
@@ -404,9 +423,13 @@ fn a_client_judges_the_request_at_the_final_response_it_reads() {
     assert!(matches!(read, Poll::Ready(Ok(Some(_)))));
     assert_eq!(opened.send.stopped(), None);
 
-    // The final one does (`:status 200`): the reader stops the receiving
-    // side now, and the writer resets the sending side at its next
-    // operation.
+    // The declaration finds the early datagram. Each stream end handles
+    // its own notification at the next operation.
+    reader
+        .datagram_receiver()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     opened.send.write(&status_frame(25));
     let read = poll(pin!(reader.next_frame::<RequestStreamFrame<_>>()));
     assert!(matches!(
@@ -448,6 +471,13 @@ fn aborted_after_the_response() -> (
     };
     let written = poll(pin!(writer.write_headers(final_response())));
     assert!(matches!(written, Poll::Ready(Ok(()))));
+    // An explicit declaration is still possible after the final response.
+    use crate::DatagramSendExt as _;
+    writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     client.send_datagram(datagram(0, b"late")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
     assert_eq!(opened.receive.reset_code(), None);
@@ -504,3 +534,5 @@ fn without_an_abort_a_dropped_writer_resets_with_h3_request_cancelled() {
         Some(hatate_wire::error_code::ErrorCode::H3_REQUEST_CANCELLED)
     );
 }
+
+mod declarations;

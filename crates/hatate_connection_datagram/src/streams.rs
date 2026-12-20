@@ -4,14 +4,13 @@
 //! holds its reader and writer; and the datagrams for streams that
 //! have not reached the application.
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
 use core::task::{Poll, Waker};
 
 use bytes::Buf;
 use hatate_connection::{
-    RemainsOfPart,
     protocol::{RequestAbort, RequestAbortHandle, StreamSide},
     quic::{DatagramLayer, StreamId},
 };
@@ -20,6 +19,7 @@ use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
 use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds, ownership::Attached};
 
+mod retained;
 mod semantics;
 
 use semantics::Semantics;
@@ -41,19 +41,15 @@ pub struct StreamDatagramsTag;
 /// The HTTP datagrams of the request streams of a connection on the layer
 /// `Y`, as the datagram part keeps them on the connection node. Not stable.
 ///
-/// A datagram that comes is read for its Quarter Stream ID, and goes:
+/// The Quarter Stream ID selects a request. Until a declaration, eligible
+/// datagrams share the connection's unclaimed buffer. Opening or accepting
+/// a request and taking its datagram handles leave that decision open.
 ///
-/// - to the queue of its stream, when the application took the stream over
-///   and its receiving side is open; it is dropped when the queue is full,
-///   or when the receiving side is closed;
-/// - to the buffer of the unclaimed datagrams, when the stream waits in the
-///   queue of requests for the application to accept it, or is further
-///   than the last one the application took over; the oldest are dropped
-///   to make room, and the datagrams of a stream move to its queue when the
-///   application takes it over;
-/// - nowhere otherwise: the application is done with the stream, or the
-///   stream has not reached the queue of requests although a later one was
-///   taken over.
+/// Declaring support transfers the surviving payloads to the stream queue
+/// in arrival order. Its capacity also applies during the transfer. Once
+/// the application has stopped reception, later arrivals are discarded.
+/// A declaration of no datagram semantics instead aborts the request if
+/// a datagram arrived while its receiving direction was open.
 ///
 /// When this endpoint did not send SETTINGS_H3_DATAGRAM with the value 1,
 /// every datagram is dropped once read.
@@ -64,9 +60,12 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     /// The last request stream the application took over, if any: a server
     /// accepted it, or a client opened it.
     delivered: Option<StreamId>,
-    /// The datagrams of streams past [`delivered`](Self::delivered), oldest
-    /// first.
+    /// The datagrams of potential or undecided requests, oldest first.
     unclaimed: Queue<Unclaimed<Y::ReceivedDatagram>>,
+    /// A queued request lost a buffered datagram before acceptance. Only
+    /// records streams still held by the HTTP request queue, never IDs
+    /// for which no request has been dispatched.
+    lost_before_accept: BTreeSet<StreamId>,
     bounds: DatagramDriverArgs,
     /// A sender submits a datagram through this layer while it still
     /// holds the connection operation that checked its sending side.
@@ -99,147 +98,27 @@ impl<Y: DatagramLayer> Drop for StreamDatagrams<Y> {
 /// and records of streams judged without datagram semantics.
 pub struct StreamDatagramsRemains<Y: DatagramLayer> {
     streams: BTreeMap<StreamId, KeptStream<Y::ReceivedDatagram>>,
+    // Still shared until the application declares use. The original
+    // request limit applies even if the driver has since been dismantled.
+    unclaimed: Queue<Unclaimed<Y::ReceivedDatagram>>,
+    stream_queue: QueueBounds,
 }
 
 struct KeptStream<D> {
-    reader_held: bool,
-    writer_held: bool,
+    attached: Attached,
     semantics: Semantics,
     queue: Queue<D>,
-    receivers: usize,
-}
-
-impl<D> KeptStream<D> {
-    fn done(&self) -> bool {
-        !self.reader_held && !self.writer_held && (self.queue.is_empty() || self.receivers == 0)
-    }
-}
-
-impl<Y: DatagramLayer> Default for StreamDatagramsRemains<Y> {
-    fn default() -> Self {
-        Self {
-            streams: BTreeMap::new(),
-        }
-    }
-}
-
-impl<Y: DatagramLayer> ExternalAuthority for StreamDatagramsRemains<Y> {
-    type Authority = DatagramAuthority;
-}
-
-impl<Y: DatagramLayer> RemainsOfPart for StreamDatagramsRemains<Y> {
-    type Part = crate::Part;
-}
-
-impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
-    pub(crate) fn is_exclusive(&self, stream: StreamId, side: StreamSide) -> bool {
-        self.streams
-            .get(&stream)
-            .is_some_and(|entry| entry.semantics.is_exclusive(side))
-    }
-
-    pub(crate) fn attached(&mut self, stream: StreamId) -> Option<&mut Attached> {
-        self.streams
-            .get_mut(&stream)
-            .and_then(|kept| kept.semantics.attached())
-    }
-
-    /// Checks whether the stream was already judged without datagram semantics
-    /// before the connection ended, and marks undecided streams as declared.
-    pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
-        let Some(kept) = self.streams.get_mut(&stream) else {
-            return Ok(());
-        };
-        kept.semantics.declare()
-    }
-
-    /// Increments the active receiver count for `stream` if retained outside
-    /// the tree.
-    pub(crate) fn receiver_held(&mut self, stream: StreamId) {
-        if let Some(kept) = self.streams.get_mut(&stream) {
-            kept.receivers += 1;
-        }
-    }
-
-    /// Decrements the active receiver count for `stream` and forgets its
-    /// retained queue once no receiver remains and neither end is held.
-    pub(crate) fn receiver_dropped(&mut self, stream: StreamId) {
-        if let Some(kept) = self.streams.get_mut(&stream) {
-            kept.receivers = kept.receivers.saturating_sub(1);
-            if kept.done() {
-                self.streams.remove(&stream);
-            }
-        }
-    }
-
-    /// Records that the application released the reader or writer of `stream`,
-    /// reclaiming the retained entry once no end or receiver remains.
-    pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
-        if let Some(kept) = self.streams.get_mut(&stream) {
-            if let Some(attached) = kept.semantics.attached() {
-                attached.release(side);
-            }
-            match side {
-                StreamSide::Receive => kept.reader_held = false,
-                StreamSide::Send => kept.writer_held = false,
-            }
-            if kept.done() {
-                self.streams.remove(&stream);
-            }
-        }
-    }
-
-    /// Drops retained datagrams for a stream whose WebTransport session was
-    /// rejected after connection end. Not stable.
-    #[doc(hidden)]
-    pub fn discard(&mut self, stream: StreamId) {
-        if let Some(kept) = self.streams.get_mut(&stream) {
-            kept.queue.clear();
-            if kept.done() {
-                self.streams.remove(&stream);
-            }
-        }
-    }
-
-    /// Whether no per-stream records remain retained outside the tree. Not
-    /// stable.
-    #[doc(hidden)]
-    pub fn is_empty(&self) -> bool {
-        self.streams.is_empty()
-    }
-
-    /// Drains the next queued datagram retained for `stream`, returning `None`
-    /// once its queue is empty.
-    pub(crate) fn poll_receive(&mut self, stream: StreamId) -> Poll<Option<Y::ReceivedDatagram>> {
-        let Some(kept) = self.streams.get_mut(&stream) else {
-            return Poll::Ready(None);
-        };
-        if let Some(payload) = kept.queue.pop_front() {
-            if kept.done() {
-                self.streams.remove(&stream);
-            }
-            return Poll::Ready(Some(payload));
-        }
-        Poll::Ready(None)
-    }
 }
 
 /// What the connection keeps of one request stream the application took
 /// over.
 struct TrackedStream<D> {
+    attached: Attached,
     semantics: Semantics<RequestAbortHandle>,
     receive: Side,
     send: Side,
-    /// Whether the application holds the reader of the stream.
-    reader_held: bool,
-    /// Whether the application holds the writer of the stream.
-    writer_held: bool,
     /// The datagrams that came for the stream, in the order they came.
     queue: Queue<D>,
-    /// How many receivers of the application hold the stream
-    /// ([`DatagramReceiver`](crate::DatagramReceiver)): once its reader and
-    /// writer are released, the queue is kept only for them.
-    receivers: usize,
     /// The tasks of the application waiting for a datagram of the stream.
     waiting: Vec<Waker>,
 }
@@ -253,7 +132,7 @@ enum Side {
     Closed,
 }
 
-/// A datagram for a stream that has not reached the application.
+/// A datagram for a request the application has not made a decision about.
 struct Unclaimed<D> {
     stream: StreamId,
     payload: D,
@@ -305,12 +184,19 @@ impl<E> Queue<E> {
 
     /// Adds `entry` with `len` bytes of payload, dropping the oldest until it
     /// fits within `bounds`; one that does not fit even alone is dropped.
-    fn push_dropping_oldest(&mut self, bounds: QueueBounds, entry: E, len: usize) {
+    fn push_dropping_oldest(
+        &mut self,
+        bounds: QueueBounds,
+        entry: E,
+        len: usize,
+        mut lost: impl FnMut(E),
+    ) {
         if len > bounds.bytes {
+            lost(entry);
             return;
         }
         while !self.fits(bounds, len) {
-            self.pop_front();
+            lost(self.pop_front().expect("an empty queue fits this entry"));
         }
         self.bytes += len;
         self.entries.push_back(Queued { entry, len });
@@ -328,16 +214,52 @@ impl<E> Queue<E> {
     }
 }
 
+impl<D> Queue<Unclaimed<D>> {
+    /// The same admission rule applies before and after connection end.
+    fn transfer(&mut self, stream: StreamId, dest: &mut Queue<D>, bounds: QueueBounds) {
+        self.extract(stream, |payload, len| {
+            dest.push_if_fits(bounds, payload, len);
+        });
+    }
+
+    fn retain_streams(&mut self, keep: impl Fn(StreamId) -> bool) {
+        self.entries.retain(|entry| {
+            if keep(entry.entry.stream) {
+                return true;
+            }
+            self.bytes -= entry.len;
+            false
+        });
+    }
+
+    /// Walk the original entries once and preserve the order of all others.
+    fn extract(&mut self, stream: StreamId, mut take: impl FnMut(D, usize)) {
+        for _ in 0..self.entries.len() {
+            let entry = self
+                .entries
+                .pop_front()
+                .expect("one of the original entries");
+            if entry.entry.stream == stream {
+                self.bytes -= entry.len;
+                take(entry.entry.payload, entry.len);
+            } else {
+                self.entries.push_back(entry);
+            }
+        }
+    }
+}
+
 impl<D> TrackedStream<D> {
-    fn new() -> Self {
+    fn new(received: bool) -> Self {
         Self {
-            semantics: Semantics::Undecided,
+            attached: Attached::default(),
+            semantics: Semantics::Undecided {
+                received,
+                notification: None,
+            },
             receive: Side::Open,
             send: Side::Open,
-            reader_held: true,
-            writer_held: true,
             queue: Queue::new(),
-            receivers: 0,
             waiting: Vec::new(),
         }
     }
@@ -352,7 +274,10 @@ impl<D> TrackedStream<D> {
     fn close(&mut self, side: StreamSide) {
         *self.side_mut(side) = Side::Closed;
         if side == StreamSide::Receive {
-            if self.semantics.waiting() {
+            // An application negotiation can still be resolved by a
+            // datagram handle after the HTTP reader goes away. Closing
+            // a protocol handshake instead discards its unreleased data.
+            if self.semantics.waits_for_protocol() {
                 self.queue.clear();
             }
             self.wake_receivers();
@@ -362,7 +287,7 @@ impl<D> TrackedStream<D> {
     /// Aborts the stream, for a datagram without semantics: the datagrams
     /// that came are dropped, and the reader and writer that still use their
     /// sides carry the abort out.
-    fn abort(&mut self, immediate: Option<StreamSide>) {
+    fn abort(&mut self) {
         self.queue.clear();
         let Semantics::Without(signal) = &self.semantics else {
             unreachable!("only a request without semantics can receive this abort")
@@ -373,9 +298,7 @@ impl<D> TrackedStream<D> {
         ] {
             if *state == Side::Open {
                 *state = Side::Closed;
-                if Some(side) != immediate {
-                    signal.abort(side, RequestAbort::DatagramWithoutSemantics);
-                }
+                signal.abort(side, RequestAbort::DatagramWithoutSemantics);
             }
         }
         self.wake_receivers();
@@ -386,29 +309,19 @@ impl<D> TrackedStream<D> {
             waker.wake();
         }
     }
-
-    /// Whether the connection keeps nothing more of the stream: the
-    /// application holds neither its reader nor its writer, whose sides are
-    /// closed with them, and no datagram waits for a receiver to take it.
-    ///
-    /// The judgement of the semantics is kept as long as the reader or the
-    /// writer is held, from which a sender or a receiver may be taken.
-    fn done(&self) -> bool {
-        !self.reader_held && !self.writer_held && (self.queue.is_empty() || self.receivers == 0)
-    }
 }
 
 impl<Y: DatagramLayer> StreamDatagrams<Y> {
     pub(crate) fn is_exclusive(&self, stream: StreamId, side: StreamSide) -> bool {
         self.streams
             .get(&stream)
-            .is_some_and(|entry| entry.semantics.is_exclusive(side))
+            .is_some_and(|entry| entry.attached.is_exclusive(side))
     }
 
     pub(crate) fn attached(&mut self, stream: StreamId) -> Option<&mut Attached> {
         self.streams
             .get_mut(&stream)
-            .and_then(|tracked| tracked.semantics.attached())
+            .map(|tracked| &mut tracked.attached)
     }
 
     /// Nothing kept yet, with the bounds and the setting of `bounds` and the
@@ -418,6 +331,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             streams: BTreeMap::new(),
             delivered: None,
             unclaimed: Queue::new(),
+            lost_before_accept: BTreeSet::new(),
             bounds,
             layer,
             ended_wakers: Vec::new(),
@@ -443,7 +357,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     pub(crate) fn received(
         &mut self,
         datagram: Y::ReceivedDatagram,
-        waits_for_accept: impl FnOnce(StreamId) -> bool,
+        waits_for_accept: impl Fn(StreamId) -> bool,
     ) -> Result<(), ReadDatagramError> {
         let datagram = read_datagram(datagram)?;
         if !self.bounds.sent_h3_datagram {
@@ -467,70 +381,62 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             if tracked.receive != Side::Open {
                 return Ok(());
             }
-            if matches!(tracked.semantics, Semantics::Without(_)) {
-                // [RFC 9297 §2]: a request without semantics for datagrams
-                // is aborted when one comes.
-                tracked.abort(None);
-            } else if tracked
-                .queue
-                .push_if_fits(self.bounds.stream_queue, payload, len)
-                && !tracked.semantics.waiting()
-            {
-                tracked.wake_receivers();
+            match &mut tracked.semantics {
+                Semantics::Undecided { received, .. } => {
+                    *received = true;
+                    if !tracked.attached.can_receive() {
+                        return Ok(());
+                    }
+                }
+                Semantics::Without(_) => {
+                    tracked.abort();
+                    return Ok(());
+                }
+                Semantics::Declared { .. } => {
+                    if tracked.attached.can_receive()
+                        && tracked
+                            .queue
+                            .push_if_fits(self.bounds.stream_queue, payload, len)
+                        && !tracked.semantics.waiting()
+                    {
+                        tracked.wake_receivers();
+                    }
+                    return Ok(());
+                }
             }
-            return Ok(());
-        }
-        if self.delivered.is_some_and(|delivered| stream <= delivered) && !waits_for_accept(stream)
+        } else if self.delivered.is_some_and(|delivered| stream <= delivered)
+            && !waits_for_accept(stream)
         {
-            // The application is done with the stream, or the stream has
-            // not reached the queue of requests: a later one did, and was
-            // taken over first.
             return Ok(());
         }
         self.unclaimed.push_dropping_oldest(
             self.bounds.unclaimed,
             Unclaimed { stream, payload },
             len,
+            |lost| {
+                if !self.streams.contains_key(&lost.stream) && waits_for_accept(lost.stream) {
+                    self.lost_before_accept.insert(lost.stream);
+                }
+            },
         );
         Ok(())
     }
 
-    /// The application took over the request stream `stream`: its datagrams
-    /// in the buffer of the unclaimed ones move to its queue, in the order
-    /// they came, as many as fit.
+    /// Taking the HTTP stream over only makes handles available.
     pub(crate) fn delivered(&mut self, stream: StreamId) {
         self.delivered = self.delivered.max(Some(stream));
-        let mut tracked = TrackedStream::new();
-        let mut kept = Queue::new();
-        while let Some(Unclaimed {
-            stream: of,
-            payload,
-        }) = self.unclaimed.pop_front()
-        {
-            let len = payload.remaining();
-            if of == stream {
-                tracked
-                    .queue
-                    .push_if_fits(self.bounds.stream_queue, payload, len);
-            } else {
-                // invariant: what was kept fits again in the same order.
-                kept.push_dropping_oldest(
-                    self.bounds.unclaimed,
-                    Unclaimed {
-                        stream: of,
-                        payload,
-                    },
-                    len,
-                );
-            }
-        }
-        self.unclaimed = kept;
-        self.streams.insert(stream, tracked);
+        let received = self.lost_before_accept.remove(&stream)
+            || self
+                .unclaimed
+                .entries
+                .iter()
+                .any(|queued| queued.entry.stream == stream);
+        self.streams.insert(stream, TrackedStream::new(received));
     }
 
     /// `side` of the request stream `stream` closed: the receiving side
-    /// takes no more datagrams. Only a queue already available to receivers
-    /// can still be drained.
+    /// takes no more datagrams. An application can still resolve its own
+    /// deferred queue.
     pub(crate) fn side_closed(&mut self, stream: StreamId, side: StreamSide) {
         let Some(tracked) = self.streams.get_mut(&stream) else {
             return;
@@ -546,56 +452,27 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
             return;
         };
-        if let Some(attached) = tracked.semantics.attached() {
-            attached.release(side);
-        }
-        match side {
-            StreamSide::Receive => tracked.reader_held = false,
-            StreamSide::Send => tracked.writer_held = false,
-        }
+        tracked.attached.release(side);
         tracked.close(side);
         self.forget_if_done(stream);
     }
 
-    /// The application declared that the request on `stream` has semantics
-    /// for HTTP datagrams, by taking a sender or a receiver: it is not
-    /// aborted for the datagrams that come ([RFC 9297 §2]).
-    ///
-    /// A stream is kept while the application holds its reader or its
-    /// writer, from which the sender or the receiver is taken: one that is
-    /// not kept is not reached here, unless the driver could not be entered
-    /// when the application took the stream over, after which the
-    /// connection is not used.
-    ///
-    /// # Errors
-    ///
-    /// [`NoDatagramSemanticsError`]: the final response was reached without
-    /// them.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    /// Transfer the pending datagrams only after a positive declaration.
     pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
             return Ok(());
         };
-        tracked.semantics.declare()
-    }
-
-    /// A receiver of the application holds the request stream `stream`
-    /// ([`DatagramReceiver`](crate::DatagramReceiver)).
-    pub(crate) fn receiver_held(&mut self, stream: StreamId) {
-        if let Some(tracked) = self.streams.get_mut(&stream) {
-            tracked.receivers += 1;
-        }
-    }
-
-    /// A receiver of the request stream `stream` was dropped: once no
-    /// receiver holds a stream whose reader and writer are released, its
-    /// queue is dropped with it.
-    pub(crate) fn receiver_dropped(&mut self, stream: StreamId) {
-        if let Some(tracked) = self.streams.get_mut(&stream) {
-            tracked.receivers = tracked.receivers.saturating_sub(1);
+        let first = !tracked.semantics.has_semantics();
+        tracked.semantics.declare()?;
+        if first {
+            self.unclaimed
+                .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
+            if !tracked.queue.is_empty() {
+                tracked.wake_receivers();
+            }
             self.forget_if_done(stream);
         }
+        Ok(())
     }
 
     /// The next datagram of the request stream `stream` for a receiver of
@@ -616,7 +493,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             self.forget_if_done(stream);
             return Poll::Ready(Some(payload));
         }
-        if tracked.receive != Side::Open {
+        // A stopped queue can still have data awaiting authorization.
+        // It becomes empty on rejection, or consumable on acceptance.
+        if (tracked.receive != Side::Open && tracked.queue.is_empty())
+            || matches!(tracked.semantics, Semantics::Without(_))
+        {
             return Poll::Ready(None);
         }
         if !tracked
@@ -634,18 +515,13 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     ///
     /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
     pub(crate) fn send_side_open(&self, stream: StreamId) -> bool {
-        self.streams
-            .get(&stream)
-            .is_some_and(|tracked| tracked.send == Side::Open)
+        self.streams.get(&stream).is_some_and(|tracked| {
+            tracked.send == Side::Open && !matches!(tracked.semantics, Semantics::Without(_))
+        })
     }
 
-    /// Another protocol part is done with the HTTP datagrams of the
-    /// request stream `stream`, which the application declared semantics
-    /// for: a WebTransport session whose request was answered with a
-    /// status other than 2xx. The datagrams that came are dropped, and so
-    /// are those that come; the senders and receivers of the application
-    /// find both sides closed, as when its reader and writer are done with
-    /// them. Not stable.
+    /// Discards the queue and closes both datagram directions when the
+    /// owning protocol rejects a request. Not stable.
     #[doc(hidden)]
     pub fn discard(&mut self, stream: StreamId) {
         let Some(tracked) = self.streams.get_mut(&stream) else {
@@ -666,8 +542,27 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         self.forget_if_done(stream);
     }
 
+    /// Checks that the request can have datagram semantics. A protocol
+    /// may check this without acquiring a handle or changing any queue.
+    #[doc(hidden)]
+    pub fn check_declaration(&self, stream: StreamId) -> Result<(), crate::TakeDatagramsError> {
+        if let Some(tracked) = self.streams.get(&stream) {
+            tracked.semantics.available()?;
+            if matches!(
+                tracked.semantics,
+                Semantics::Declared {
+                    delivery: semantics::Delivery::Rejected
+                }
+            ) {
+                return Err(crate::DatagramsRejectedError.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this endpoint sends SETTINGS_H3_DATAGRAM with the value 1.
-    pub(crate) const fn sent_h3_datagram(&self) -> bool {
+    #[doc(hidden)]
+    pub const fn sent_h3_datagram(&self) -> bool {
         self.bounds.sent_h3_datagram
     }
 
@@ -679,41 +574,22 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         }
     }
 
-    /// Extracts streams with active receivers, held stream ends, or judged
-    /// semantics into [`StreamDatagramsRemains`] just before the connection
-    /// tree is dropped, deferring receiver wakeups until [`Drop`] runs after
-    /// `Tree::Ended` is settled.
-    pub(crate) fn take_remains(&mut self) -> StreamDatagramsRemains<Y> {
-        let mut streams = BTreeMap::new();
-        for (stream, mut tracked) in core::mem::take(&mut self.streams) {
-            self.ended_wakers.append(&mut tracked.waiting);
-            let keep_queue = !tracked.semantics.waiting()
-                && (tracked.receivers > 0 || tracked.reader_held)
-                && !tracked.queue.is_empty();
-            let keep = tracked.reader_held || tracked.writer_held || keep_queue;
-            if keep {
-                streams.insert(
-                    stream,
-                    KeptStream {
-                        reader_held: tracked.reader_held,
-                        writer_held: tracked.writer_held,
-                        semantics: tracked.semantics.ended(),
-                        queue: if keep_queue {
-                            tracked.queue
-                        } else {
-                            Queue::new()
-                        },
-                        receivers: tracked.receivers,
-                    },
-                );
+    pub(crate) fn forget_if_done(&mut self, stream: StreamId) {
+        let alloc::collections::btree_map::Entry::Occupied(mut entry) = self.streams.entry(stream)
+        else {
+            return;
+        };
+        let record = entry.get_mut();
+        // Aborting a request without datagram semantics needs to know
+        // that data arrived, but never needs its unrecoverable bytes.
+        if !record.attached.can_receive() {
+            record.queue = Queue::new();
+            if record.semantics.may_have_unclaimed() {
+                self.unclaimed.extract(stream, |_, _| {});
             }
         }
-        StreamDatagramsRemains { streams }
-    }
-
-    fn forget_if_done(&mut self, stream: StreamId) {
-        if self.streams.get(&stream).is_some_and(TrackedStream::done) {
-            self.streams.remove(&stream);
+        if record.attached.released() {
+            entry.remove();
         }
     }
 

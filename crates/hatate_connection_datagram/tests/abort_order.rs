@@ -18,7 +18,7 @@ use hatate_connection::{
     quic::{BidirectionalStream, DatagramLayer as _},
     test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers},
 };
-use hatate_connection_datagram::{Config, Part};
+use hatate_connection_datagram::{Config, DatagramDeclaration, DatagramReceiveExt as _, Part};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 use iku_semantics::{
@@ -139,6 +139,12 @@ impl Case {
         end: End,
     ) {
         self.receive_datagram();
+        stream
+            .receive
+            .datagram_receiver()
+            .unwrap()
+            .declare(DatagramDeclaration::WithoutSemantics)
+            .unwrap();
         let signals = || (peer.send.stopped(), peer.receive.reset_code());
         assert_eq!(signals(), (None, None));
         let expected = match first {
@@ -235,6 +241,26 @@ fn teardown_cancels_pending_aborts_on_accepted_and_opened_requests() {
     }
 }
 
+#[test]
+fn each_end_applies_its_pending_abort_on_release() {
+    let mut client = Case::new(Role::Client);
+    let (mut stream, peer) = client.open(client.shared.clone());
+    let receiver = stream.receive.datagram_receiver().unwrap();
+    client.receive_datagram();
+    peer.send.write(OK);
+    read_head(&mut client, &mut stream);
+    receiver
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
+    assert_eq!(peer.send.stopped(), None);
+    assert_eq!(peer.receive.reset_code(), None);
+    drop(stream.receive);
+    assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(peer.receive.reset_code(), None);
+    drop(stream.send);
+    assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+}
+
 // Return the connection after the builder finished a response, then let
 // another owner drop its driver before the reader can borrow it again.
 mod closing {
@@ -302,7 +328,7 @@ mod closing {
     }
 
     #[test]
-    fn teardown_after_decode_keeps_the_current_response_decision() {
+    fn teardown_after_decode_preserves_the_response_even_with_an_early_datagram() {
         for early in [false, true] {
             let mut case = Case::new(Role::Client);
             let running = Rc::new(RefCell::new(None));
@@ -321,16 +347,10 @@ mod closing {
                 ConnectionHandle::new(case.shared).end(),
                 Some(ConnectionEnd::DriverDropped)
             );
-            if early {
-                assert!(matches!(
-                    read,
-                    Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
-                ));
-                assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
-            } else {
-                assert!(matches!(read, Poll::Ready(Ok(Some(Head)))));
-                assert_eq!(peer.send.stopped(), None);
-            }
+            // Completing the final response cannot decline datagrams.
+            // No abort was requested before the driver was released.
+            assert!(matches!(read, Poll::Ready(Ok(Some(Head)))));
+            assert_eq!(peer.send.stopped(), None);
             assert!(matches!(
                 poll(stream.send.write_data(*b"x")),
                 Poll::Ready(Err(WriteRequestStreamError::ConnectionEnded { source }))

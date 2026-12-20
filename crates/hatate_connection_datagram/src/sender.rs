@@ -20,27 +20,21 @@ use crate::{
 
 /// Takes the sender of HTTP datagrams of a request stream from its writer.
 pub trait DatagramSendExt<S: DatagramConnection> {
-    /// The sender of HTTP datagrams of this request stream, which declares
-    /// that the request has semantics for them ([RFC 9297 §2]): it is not
-    /// aborted for the datagrams that come for it.
+    /// Takes a shared sender without declaring datagram semantics.
     ///
     /// # Errors
     ///
-    /// [`NoDatagramSemanticsError`]: the request reached its final response
-    /// without them.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+    /// [`NoDatagramSemanticsError`] if the request explicitly declined
+    /// HTTP datagrams.
     fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError>;
 
-    /// Separates this writer from the right to send HTTP datagrams.
-    /// A successful split declares datagram semantics, just like
-    /// [`Self::datagram_sender`]. Existing senders keep working until the
-    /// sending side closes.
+    /// Separates this writer and its datagrams. Keeps the current decision
+    /// and all existing copies.
     ///
     /// # Errors
     ///
-    /// [`SplitDatagramsError`] returns the original writer if the final
-    /// response was reached without datagram semantics.
+    /// [`SplitDatagramsError`] returns the original writer if the request
+    /// explicitly declined HTTP datagrams.
     fn split_datagrams(
         self,
     ) -> Result<DatagramParts<Self, DatagramSender<S>>, SplitDatagramsError<Self>>
@@ -70,24 +64,68 @@ impl<S: DatagramConnection> IsExclusive for DatagramSender<S> {
 }
 
 impl<S: DatagramConnection> DatagramSender<S> {
+    /// Declare the HTTP datagram semantics for both directions of this request.
+    /// Use [`crate::DatagramDeclaration::Defer`] to allow early sending while
+    /// delivery waits for [`Self::decide`]. Repeating the current declaration
+    /// has no effect on queued datagrams or a receiver's decision to stop.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::DatagramDecisionError`] if a conflicting declaration is already
+    /// in effect, a protocol controls delivery, or the operation is no longer possible.
+    pub fn declare(
+        &self,
+        declaration: crate::DatagramDeclaration,
+    ) -> Result<(), crate::DatagramDecisionError> {
+        crate::decision::apply(
+            &self.connection,
+            self.stream,
+            crate::decision::Action::Declare(declaration),
+        )
+    }
+
+    /// Resolve delivery held back by an application declaration.
+    /// The first decision applies to all copies. Repeating it succeeds.
+    /// Rejection stops both datagram directions without closing the HTTP stream.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::DatagramDecisionError`] if there is no matching declaration,
+    /// a different decision took effect or the operation is no longer possible.
+    pub fn decide(
+        &self,
+        decision: crate::DatagramDecision,
+    ) -> Result<(), crate::DatagramDecisionError> {
+        crate::decision::apply(
+            &self.connection,
+            self.stream,
+            crate::decision::Action::Decide(decision),
+        )
+    }
+
     fn acquire(
         writer: &RequestStreamWriter<S, impl RequestStreamRole>,
         how: Acquisition,
     ) -> Result<Self, NoDatagramSemanticsError> {
         let connection = writer.connection_handle();
         let stream = writer.id();
-        let (limits, share) =
-            lend_datagrams(connection, |loan| -> Result<_, NoDatagramSemanticsError> {
+        let (limits, share) = lend_datagrams(
+            connection,
+            |loan| -> Result<_, NoDatagramSemanticsError> {
                 let (limits, attached) = match loan {
                     ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
-                        datagrams.declare(stream)?;
+                        datagrams.acquire(stream, || {
+                        writer.request_abort_handle::<crate::StreamDatagramsRemains<LayerOf<S::Choices>>>(
+                            crate::DatagramAuthority::grant(),
+                        )
+                    })?;
                         (
                             datagrams.layer().datagram_frame_limits(),
                             datagrams.attached(stream),
                         )
                     }
                     ConnectionLoan::Ended(ended) => {
-                        ended.kept.declare(stream)?;
+                        ended.kept.available(stream)?;
                         (
                             DatagramFrameLimits {
                                 guaranteed: 0,
@@ -99,7 +137,8 @@ impl<S: DatagramConnection> DatagramSender<S> {
                 };
                 let share = Share::acquire(attached, StreamSide::Send, how);
                 Ok((limits, share))
-            })?;
+            },
+        )?;
         Ok(DatagramSender {
             share,
             connection: connection.clone(),
@@ -136,6 +175,14 @@ pub struct DatagramSender<S: DatagramConnection> {
     limits: DatagramFrameLimits,
 }
 
+impl<S: DatagramConnection> Drop for DatagramSender<S> {
+    fn drop(&mut self) {
+        if self.share.release_last() {
+            crate::connection::forget_if_done(&self.connection, self.stream);
+        }
+    }
+}
+
 impl<S: DatagramConnection> Clone for DatagramSender<S> {
     fn clone(&self) -> Self {
         Self {
@@ -164,7 +211,8 @@ impl<S: DatagramConnection> DatagramSender<S> {
     /// # Errors
     ///
     /// [`SendHttpDatagramError`], checked in the order of its variants: the
-    /// connection ended, this endpoint's SETTINGS have not been sent or the
+    /// connection ended, the application has not declared support,
+    /// this endpoint's SETTINGS have not been sent or the
     /// peer's have not arrived, the two endpoints did not both enable HTTP
     /// datagrams, the sending side of the stream is closed, the payload is
     /// larger than the peer takes ([`limits`](Self::limits)), or the layer
@@ -182,6 +230,7 @@ impl<S: DatagramConnection> DatagramSender<S> {
         lend_datagrams(&self.connection, |loan| match loan {
             ConnectionLoan::Ended(ended) => Err(ConnectionEndedError { end: ended.end }.into()),
             ConnectionLoan::Live(list_pat![datagrams, peer, local]) => {
+                datagrams.require_declared(stream)?;
                 // [RFC 9297 §2.1.1]: an endpoint sends HTTP datagrams only once
                 // it has both sent and received the setting with the value 1.
                 //
@@ -277,6 +326,12 @@ pub enum SendHttpDatagramError<E> {
     ConnectionEnded {
         /// That it ended, and how.
         source: ConnectionEndedError,
+    },
+    /// This request does not have a positive declaration.
+    #[snafu(transparent)]
+    Declaration {
+        /// The request's current decision.
+        source: crate::DatagramUseError,
     },
     /// This endpoint's SETTINGS have not been sent, or the peer's have not
     /// arrived: HTTP datagrams are sent only once the setting was both sent

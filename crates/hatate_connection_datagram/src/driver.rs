@@ -12,9 +12,7 @@ use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
     error::ConnectionError,
-    protocol::{
-        FinalResponse, FindPartKept, PartKeeps, RequestAbort, StreamSide, TrackRequestStreams,
-    },
+    protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
 };
 use nitori_call::{LentAccess, call};
@@ -163,9 +161,8 @@ hatate_connection::__composition! {
     >
 }
 
-/// The datagrams of a request stream follow the stream: the part keeps them
-/// from when the application takes the stream over, and judges the request
-/// at its final response.
+/// Track ownership and the lifetime of each direction. The application
+/// decides whether the request supports datagrams.
 impl<T: LendsStreamDatagrams> TrackRequestStreams<T> for crate::Part
 where
     T::Protocol: FindPartKept<T, crate::Part>,
@@ -197,21 +194,6 @@ where
                 remains.released(stream, side);
             });
         }
-    }
-
-    fn final_response(
-        driver: &mut ConnectionDriver<T>,
-        response: FinalResponse<'_>,
-    ) -> Option<RequestAbort> {
-        let stream = response.stream;
-        with_datagrams(driver, |datagrams| {
-            datagrams.judge(stream, response.side, || response.abort_handle())
-        })
-        .or_else(|| {
-            driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.final_response(stream))
-        })
-        .unwrap_or(false)
-        .then_some(RequestAbort::DatagramWithoutSemantics)
     }
 }
 

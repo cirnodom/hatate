@@ -9,7 +9,7 @@ use crate::sessions::{
 };
 use core::{future::poll_fn, pin::pin, task::Poll};
 use hatate_connection::{
-    BuildHeaders, Client, DecoderOrigins, DecoderOriginsOf, ReadRequestStreamError, ReceiveFrame,
+    BuildHeaders, Client, DecoderOrigins, DecoderOriginsOf, ReadRequestStreamError,
     ReceivedFieldLine, ReceivedStart, RequestStreamRole, Server, SharedConnection,
     WriteRequestStreamError,
     frame::IntoHeaders,
@@ -127,17 +127,6 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     }
 }
 
-struct Head<B: BuildHeaders>(Result<B::Output, B::Error>);
-impl<B: BuildHeaders, P> ReceiveFrame<P> for Head<B> {
-    type Builder = B;
-    fn headers(result: Result<B::Output, B::Error>) -> Self {
-        Self(result)
-    }
-    fn data(_: hatate_connection::Data<P>) -> Self {
-        unreachable!("the reader rejects DATA before the final head")
-    }
-}
-
 type LineOf<S> =
     <DecoderOriginsOf<<S as SharedConnection>::Choices> as DecoderOrigins<MetadataOf<S>>>::Line;
 type StartOf<'a, R, S> = ReceivedStart<R, MetadataOf<S>, LineOf<S>, &'a MetadataOf<S>>;
@@ -208,23 +197,22 @@ impl<S: WebTransportConnection> Session<S, Client> {
         else {
             unreachable!("a response precedes rejection")
         };
-        let Some(Head(head)) = reader
-            .next_frame::<Head<B>>()
-            .await
-            .context(read_response_error::ReadSnafu)?
-        else {
-            unreachable!("FIN before the final response is an incomplete response");
-        };
-        if let Some(status) = reader.final_response_status() {
-            commit(
-                &self.datagram_receiver,
-                reader.id(),
-                &mut self.phase,
-                status,
-                || (),
-                |_| true,
-            );
-        }
+        let stream = reader.id();
+        let phase = &mut self.phase;
+        let head = hatate_connection_datagram::read_response_with::<S, B, WebTransportSessions>(
+            reader,
+            WebTransportAuthority::grant(),
+            |delivery, status| {
+                *phase = state_for_final_response(status);
+                if delivery.owner.final_response(stream, status) {
+                    delivery.end();
+                } else {
+                    delivery.accept();
+                }
+            },
+        )
+        .await
+        .context(read_response_error::ReadSnafu)?;
         head.context(read_response_error::BuildSnafu)
     }
 }

@@ -329,7 +329,7 @@ fn the_last_byte_of_successful_headers_establishes_the_session() {
             assert_eq!(rig.received.read_available(), [byte]);
             if i + 1 == SUCCESS.len() {
                 assert!(matches!(progress, Poll::Ready(Ok(()))));
-                let Poll::Ready(Some(payload)) = poll(incoming.as_mut()) else {
+                let Poll::Ready(Ok(Some(payload))) = poll(incoming.as_mut()) else {
                     panic!("expected receipt as soon as the response was complete")
                 };
                 assert_eq!(payload, Bytes::from_static(b"early"));

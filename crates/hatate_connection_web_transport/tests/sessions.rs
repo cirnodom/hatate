@@ -98,6 +98,7 @@ fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
         &[&client, &server],
         server_session.datagram_receiver().receive(),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(bytes(received), b"ping");
     server_session
@@ -109,6 +110,7 @@ fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
         &[&client, &server],
         client_session.datagram_receiver().receive(),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(bytes(received), b"pong");
 }
@@ -134,6 +136,7 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
             &[&client, &server],
             server_session.datagram_receiver().receive()
         )
+        .unwrap()
         .is_none()
     );
     assert_eq!(

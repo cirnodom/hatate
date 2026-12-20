@@ -6,13 +6,15 @@ use hatate_connection::{
     test_support::{MemoryReadError, MemoryWriteError},
 };
 use hatate_connection_datagram::{
-    DatagramReceiveExt as _, DatagramSendExt as _, NoDatagramSemanticsError,
+    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _, DatagramUseError,
+    NoDatagramSemanticsError, SendHttpDatagramError,
 };
 use hatate_wire_datagram::H3_DATAGRAM_ERROR;
 
 use super::{
     Datagrams, End, ErrorCode, RequestStreamFrame, RequestStreamReader, Shared, Streams, bytes,
-    complete, default_pair, read_to_end, request, request_streams, response, settle,
+    complete, declared_sender, default_pair, read_to_end, request, request_streams, response,
+    settle,
 };
 
 /// Reads `reader` until a read fails, and gives the code of the reset it
@@ -62,7 +64,7 @@ fn stop_code<L: core::fmt::Debug, E: core::fmt::Debug>(
 }
 
 #[test]
-fn a_server_that_did_not_declare_aborts_a_request_with_datagrams_at_its_final_response() {
+fn a_server_declining_early_datagrams_aborts_before_writing_the_response() {
     let (client, server) = default_pair();
     let Streams {
         mut client_reader,
@@ -70,12 +72,15 @@ fn a_server_that_did_not_declare_aborts_a_request_with_datagrams_at_its_final_re
         mut server_reader,
         mut server_writer,
     } = request_streams(&client, &server, request());
-    client_writer
-        .datagram_sender()
-        .unwrap()
+    declared_sender(&client_writer)
         .send(Bytes::from_static(b"unwanted"))
         .unwrap();
     settle(&client, &server);
+    server_writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     let written = complete(&client, &server, server_writer.write_headers(response(200)));
     assert!(matches!(
         written,
@@ -108,7 +113,7 @@ fn a_server_that_did_not_declare_aborts_a_request_with_datagrams_at_its_final_re
 }
 
 #[test]
-fn a_datagram_after_the_final_response_aborts_the_request_at_the_next_operation() {
+fn a_datagram_after_the_final_response_and_denial_aborts_the_next_operation() {
     let (client, server) = default_pair();
     let Streams {
         mut client_reader,
@@ -117,9 +122,12 @@ fn a_datagram_after_the_final_response_aborts_the_request_at_the_next_operation(
         mut server_writer,
     } = request_streams(&client, &server, request());
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
-    client_writer
+    server_writer
         .datagram_sender()
         .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
+    declared_sender(&client_writer)
         .send(Bytes::from_static(b"late"))
         .unwrap();
     settle(&client, &server);
@@ -139,7 +147,7 @@ fn a_datagram_after_the_final_response_aborts_the_request_at_the_next_operation(
 }
 
 #[test]
-fn a_client_that_did_not_declare_judges_the_request_at_its_final_response() {
+fn the_client_can_read_both_response_heads_before_declining_early_datagrams() {
     let (client, server) = default_pair();
     let Streams {
         mut client_reader,
@@ -147,13 +155,11 @@ fn a_client_that_did_not_declare_judges_the_request_at_its_final_response() {
         mut server_reader,
         mut server_writer,
     } = request_streams(&client, &server, request());
-    server_writer
-        .datagram_sender()
-        .unwrap()
+    declared_sender(&server_writer)
         .send(Bytes::from_static(b"unwanted"))
         .unwrap();
     settle(&client, &server);
-    // An informational response does not judge.
+    // Neither response decides whether this request uses datagrams.
     complete(&client, &server, server_writer.write_headers(response(103))).unwrap();
     let read = complete(
         &client,
@@ -161,8 +167,21 @@ fn a_client_that_did_not_declare_judges_the_request_at_its_final_response() {
         client_reader.next_frame::<RequestStreamFrame<_>>(),
     );
     assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
-    // The final one does.
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
+    let read = complete(
+        &client,
+        &server,
+        client_reader.next_frame::<RequestStreamFrame<_>>(),
+    );
+    assert!(matches!(read, Ok(Some(RequestStreamFrame::Headers(_)))));
+    let receiver = client_reader.datagram_receiver().unwrap();
+    assert_eq!(
+        complete(&client, &server, receiver.receive()),
+        Err(DatagramUseError::Undeclared)
+    );
+    receiver
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     let read = complete(
         &client,
         &server,
@@ -205,6 +224,17 @@ fn no_sender_or_receiver_is_taken_after_the_request_was_judged_without_semantics
         mut server_writer,
     } = request_streams(&client, &server, request());
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
+    let sender = server_writer.datagram_sender().unwrap();
+    let receiver = server_reader.datagram_receiver().unwrap();
+    assert_eq!(
+        sender.send(Bytes::new()),
+        Err(SendHttpDatagramError::Declaration {
+            source: DatagramUseError::Undeclared,
+        })
+    );
+    receiver
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     assert!(matches!(
         server_writer.datagram_sender(),
         Err(NoDatagramSemanticsError)
@@ -225,7 +255,8 @@ fn a_declared_request_is_not_aborted() {
         mut server_writer,
     } = request_streams(&client, &server, request());
     let receiver = server_reader.datagram_receiver().unwrap();
-    let sender = client_writer.datagram_sender().unwrap();
+    let sender = declared_sender(&client_writer);
+    receiver.declare(DatagramDeclaration::Use).unwrap();
     sender.send(Bytes::from_static(b"before")).unwrap();
     settle(&client, &server);
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
@@ -238,7 +269,43 @@ fn a_declared_request_is_not_aborted() {
     )
     .unwrap();
     for expected in [&b"before"[..], b"after"] {
-        let received = complete(&client, &server, receiver.receive()).unwrap();
+        let received = complete(&client, &server, receiver.receive())
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes(received), expected);
+    }
+}
+
+#[test]
+fn a_server_can_accept_queued_datagrams_after_its_final_response() {
+    let (client, server) = default_pair();
+    let mut streams = request_streams(&client, &server, request());
+    let sender = declared_sender(&streams.client_writer);
+    let receiver = streams.server_reader.datagram_receiver().unwrap();
+    sender.send(Bytes::from_static(b"before")).unwrap();
+    settle(&client, &server);
+    complete(
+        &client,
+        &server,
+        streams.server_writer.write_headers(response(200)),
+    )
+    .unwrap();
+    sender.send(Bytes::from_static(b"after")).unwrap();
+    settle(&client, &server);
+    assert_eq!(
+        complete(&client, &server, receiver.receive()),
+        Err(DatagramUseError::Undeclared)
+    );
+    streams
+        .server_writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::Use)
+        .unwrap();
+    for expected in [b"before".as_slice(), b"after"] {
+        let received = complete(&client, &server, receiver.receive())
+            .unwrap()
+            .unwrap();
         assert_eq!(bytes(received), expected);
     }
 }
@@ -252,16 +319,19 @@ fn a_judged_request_takes_no_sender_or_receiver_while_its_reader_or_writer_is_he
         mut server_reader,
         mut server_writer,
     } = request_streams(&client, &server, request());
-    client_writer
-        .datagram_sender()
-        .unwrap()
+    declared_sender(&client_writer)
         .send(Bytes::from_static(b"unwanted"))
         .unwrap();
     settle(&client, &server);
     client_writer.finish().unwrap();
-    // The receiving side closes with the datagram in its queue, and the
-    // final response aborts the stream, which closes the sending side.
+    // The datagram arrived before FIN. Declining after FIN still aborts
+    // the open sending side when the server tries to write the response.
     read_to_end(&client, &server, &mut server_reader);
+    server_writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     let written = complete(&client, &server, server_writer.write_headers(response(200)));
     assert!(matches!(
         written,
@@ -289,6 +359,11 @@ fn a_server_that_finished_its_response_takes_no_receiver_while_its_reader_is_hel
     client_writer.finish().unwrap();
     read_to_end(&client, &server, &mut server_reader);
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
+    server_reader
+        .datagram_receiver()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     server_writer.finish().unwrap();
     assert!(matches!(
         server_reader.datagram_receiver(),
@@ -308,6 +383,11 @@ fn a_client_that_read_its_response_takes_no_receiver_while_its_reader_is_held() 
     client_writer.finish().unwrap();
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
     server_writer.finish().unwrap();
+    client_reader
+        .datagram_receiver()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     read_to_end(&client, &server, &mut client_reader);
     assert!(matches!(
         client_reader.datagram_receiver(),
@@ -327,6 +407,11 @@ fn a_datagram_after_the_receiving_side_closed_is_dropped_without_aborting() {
     client_writer.finish().unwrap();
     read_to_end(&client, &server, &mut server_reader);
     complete(&client, &server, server_writer.write_headers(response(200))).unwrap();
+    server_writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     // The peer sends one for the stream 0 although the request has no
     // datagram semantics, after the server read the request to its end.
     client

@@ -20,14 +20,51 @@ use snafu::Snafu;
 
 use crate::streams::{DatagramAuthority, StreamDatagrams, StreamDatagramsRemains};
 
-/// The request has no semantics for HTTP datagrams: it reached its final
-/// response without a sender or a receiver of datagrams taken for it
-/// ([RFC 9297 §2]), and none may be taken after that.
+/// The application declared that this request has no semantics for
+/// HTTP datagrams ([RFC 9297 §2]).
 ///
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("the request has no semantics for HTTP datagrams"))]
 pub struct NoDatagramSemanticsError;
+
+/// A negotiation ended with both datagram directions closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("the application rejected datagram delivery"))]
+pub struct DatagramsRejectedError;
+
+/// Why a protocol cannot acquire datagrams when taking over a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum TakeDatagramsError {
+    /// The application declared that the request does not support datagrams.
+    #[snafu(transparent)]
+    WithoutSemantics {
+        /// The negative declaration.
+        source: NoDatagramSemanticsError,
+    },
+    /// The application closed both directions by rejecting the negotiation.
+    #[snafu(transparent)]
+    Rejected {
+        /// The decision.
+        source: DatagramsRejectedError,
+    },
+}
+
+/// The caller has no permission to send or receive datagrams on this request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module)]
+pub enum DatagramUseError {
+    /// Neither direction has declared how the request uses datagrams.
+    #[snafu(display("the request has not declared HTTP datagram semantics"))]
+    Undeclared,
+    /// The application explicitly opted out.
+    #[snafu(transparent)]
+    WithoutSemantics {
+        /// The decision on this request.
+        source: NoDatagramSemanticsError,
+    },
+}
 
 /// What the driver lends the senders and receivers of a connection of the
 /// composition `T`, together. Not stable.
@@ -86,4 +123,17 @@ pub(crate) fn lend_datagrams<S: DatagramConnection, R>(
         DatagramAuthority::grant(),
         op,
     )
+}
+
+/// The last independent holder of a detached direction released its share.
+pub(crate) fn forget_if_done<S: DatagramConnection>(
+    connection: &ConnectionHandle<S>,
+    stream: hatate_connection::quic::StreamId,
+) {
+    lend_datagrams(connection, |loan| match loan {
+        ConnectionLoan::Live(nitori_driver::nitori_hetero::list_pat![datagrams, _, _]) => {
+            datagrams.forget_if_done(stream)
+        }
+        ConnectionLoan::Ended(ended) => ended.kept.forget_if_done(stream),
+    });
 }

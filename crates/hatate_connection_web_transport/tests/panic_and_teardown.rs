@@ -121,7 +121,7 @@ fn declare_and_session_methods_after_panic_never_cascade() {
     );
     assert!(matches!(
         poll(pin!(session.datagram_receiver().receive())),
-        Poll::Ready(None)
+        Poll::Ready(Ok(None))
     ));
     session
         .as_mut()

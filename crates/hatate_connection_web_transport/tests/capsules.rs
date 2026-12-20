@@ -400,7 +400,7 @@ fn drain_is_requested_both_ways_and_the_session_goes_on() {
     }
 
     client.sender.send(Bytes::from_static(b"still")).unwrap();
-    let received = complete(&ends, receiver.receive()).unwrap();
+    let received = complete(&ends, receiver.receive()).unwrap().unwrap();
     assert_eq!(bytes(received), b"still");
     complete(
         &ends,

@@ -274,6 +274,18 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         self.stream.id == reader.id() && reader.shares_request(&self.stream.send.request)
     }
 
+    /// Bind this request's notification channel to an installed protocol part.
+    #[doc(hidden)]
+    pub fn request_abort_handle<K>(
+        &self,
+        _: <K as crate::KeptOutside<S::Composition>>::Authority,
+    ) -> crate::protocol::RequestAbortHandle
+    where
+        K: crate::RemainsOfPart + crate::KeptOutside<S::Composition>,
+    {
+        self.stream.send.request.abort_handle()
+    }
+
     /// The connection handle of this request stream.
     pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
         &self.stream.connection

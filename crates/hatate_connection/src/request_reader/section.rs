@@ -118,6 +118,7 @@ pub(super) async fn read_section<S: SharedConnection, B: BuildHeaders>(
     stream: StreamId,
     frames: &mut RequestFrames<S::Composition>,
     kind: HeadersKind,
+    complete: impl FnMut(&mut crate::ConnectionDriver<S::Composition>, &Built<B>),
 ) -> Result<Built<B>, SectionFault<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>>
 where
     B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
@@ -173,34 +174,39 @@ where
         Err(_) => unreachable!("a complete field section ends its frame"),
     };
     let mut prefix = Some(prefix);
-    match decode_section(shared, stream, move |table, origins, advertised| {
-        // Borrow the header only inside the synchronous conversion. No
-        // reference to a mark is held over an await.
-        let frame = frames.frame_ref();
-        let header = FrameHeader {
-            r#type: Value {
-                // invariant: HEADERS has type one and fits every width.
-                value: VarIntField::new(HeadersFrameType, frame.r#type().width())
-                    .expect("HEADERS fits every encoding width"),
-                metadata: *frame.type_metadata(),
-            },
-            length: Value {
-                value: frame.length(),
-                metadata: *frame.length_metadata(),
-            },
-        };
-        let input = ReceivedSection::<S::Choices> {
-            header,
-            stream,
-            prefix: &mut prefix,
-            position,
-            reads: reads.marks(),
-            lines: lines.clone(),
-        };
-        read_received_section::<B, Selected<S::Composition>, S::Choices>(
-            input, kind, advertised, table, origins,
-        )
-    })
+    match decode_section(
+        shared,
+        stream,
+        move |table, origins, advertised| {
+            // Borrow the header only inside the synchronous conversion. No
+            // reference to a mark is held over an await.
+            let frame = frames.frame_ref();
+            let header = FrameHeader {
+                r#type: Value {
+                    // invariant: HEADERS has type one and fits every width.
+                    value: VarIntField::new(HeadersFrameType, frame.r#type().width())
+                        .expect("HEADERS fits every encoding width"),
+                    metadata: *frame.type_metadata(),
+                },
+                length: Value {
+                    value: frame.length(),
+                    metadata: *frame.length_metadata(),
+                },
+            };
+            let input = ReceivedSection::<S::Choices> {
+                header,
+                stream,
+                prefix: &mut prefix,
+                position,
+                reads: reads.marks(),
+                lines: lines.clone(),
+            };
+            read_received_section::<B, Selected<S::Composition>, S::Choices>(
+                input, kind, advertised, table, origins,
+            )
+        },
+        complete,
+    )
     .await
     {
         Ok(Ok(value)) => Ok(value),

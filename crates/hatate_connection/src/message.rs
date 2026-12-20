@@ -344,13 +344,20 @@ pub(crate) async fn decode_section<S: SharedConnection, T>(
         &mut DecoderOriginsOf<S::Choices>,
         bool,
     ) -> Result<Decoded<T>, DecodeHeadError>,
+    mut complete: impl FnMut(&mut ConnectionDriver<S::Composition>, &T),
 ) -> Result<Result<T, DecodeFailure>, ConnectionEnd> {
     poll_fn(|cx| {
         shared.with(|driver| {
             let advertised = driver.connect_advertised();
-            driver.poll_decode_section(cx, stream, |table, origins| {
+            let decoded = driver.poll_decode_section(cx, stream, |table, origins| {
                 decode(table, origins, advertised)
-            })
+            });
+            // Release the decoder's component loan before borrowing other
+            // parts, but keep the same shared connection until publication.
+            if let core::task::Poll::Ready(Ok(Ok(section))) = &decoded {
+                complete(driver, section);
+            }
+            decoded
         })
     })
     .await

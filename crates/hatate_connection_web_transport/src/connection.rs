@@ -1,5 +1,5 @@
 //! What the sessions of the application reach of their connection: the
-//! session kept on the connection node, the peer's SETTINGS and the layer,
+//! session kept on the connection node, the peer's SETTINGS, the layer and HTTP datagrams,
 //! lent through [`ConnectionHandle::lend_connection_with`]
 //! ([`WebTransportConnection`]).
 use hatate_connection::{
@@ -8,7 +8,9 @@ use hatate_connection::{
     protocol::FindPartKept,
     quic::ResetStreamAtLayer,
 };
-use hatate_connection_datagram::{DatagramConnection, DeliveryNeeds};
+use hatate_connection_datagram::{
+    DatagramConnection, DeliveryNeeds, driver_declarations::StreamDatagrams,
+};
 use nitori_driver::{
     call::RootOf,
     driver::Lend,
@@ -24,7 +26,8 @@ use crate::sessions::{WebTransportAuthority, WebTransportSessions, WebTransportS
 pub type SessionNeeds<T> = List![
     Mut<WebTransportSessions>,
     Ref<PeerSide<T>>,
-    Ref<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>
+    Ref<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>,
+    Ref<StreamDatagrams<LayerOf<<T as ConnectionComposition>::Choices>>>
 ];
 
 /// A shared connection whose composition lists WebTransport
@@ -78,7 +81,7 @@ pub(crate) fn lend_sessions<S: WebTransportConnection, R>(
     ) -> R,
 ) -> R {
     connection.lend_connection_with::<SessionNeeds<S::Composition>, WebTransportSessionsRemains, _>(
-        list![WebTransportAuthority::grant(), (), ()],
+        list![WebTransportAuthority::grant(), (), (), ()],
         WebTransportAuthority::grant(),
         op,
     )

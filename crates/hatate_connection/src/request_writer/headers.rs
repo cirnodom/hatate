@@ -163,12 +163,9 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
             (message, self.stream.stage, &headers.pseudo)
             && next != Stage::Head
         {
-            // The final response, before it is encoded, which the parts
-            // that track the request streams learn with its status: a
-            // request without datagram semantics that has datagrams is
-            // aborted ([RFC 9297 §2]), and the response is not written.
-            //
-            // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+            // Notify tracking parts before encoding. A final status
+            // prevents a later declaration of an extended session, even
+            // if this section is never submitted to the transport.
             let id = self.stream.id;
             state.final_response.get_or_insert(response.value);
             if ConnectionDriver::<S::Composition>::TRACKS

@@ -1,0 +1,215 @@
+//! A response and an early datagram may both be ready on the client.
+//! Drop the connection at each completed loan of that client.
+mod common;
+
+use bytes::Bytes;
+use common::{Shared, Wt, complete, connect, default_pair, poll, response, settle};
+use hatate_connection::{
+    ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection, SharedConnectionDriver,
+    error::ConnectionEnd, test_support::MemoryLayer,
+};
+use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_web_transport::{ReadResponseError, ResponseHeaders, Session, SessionState};
+use std::{cell::Cell, pin::pin, rc::Rc, task::Poll};
+
+#[derive(Clone)]
+struct StopAfter {
+    inner: Shared<Wt>,
+    stop: Rc<Cell<usize>>,
+}
+
+impl SharedConnection for StopAfter {
+    type Choices = LayerChoices<MemoryLayer>;
+    type Composition = Wt;
+    fn with<T>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> T) -> T {
+        let result = self.inner.with(op);
+        if let Some(left) = self.stop.get().checked_sub(1) {
+            self.stop.set(left);
+            if left == 0 {
+                drop(SharedConnectionDriver::new(self.inner.clone()));
+            }
+        }
+        result
+    }
+}
+
+fn exercise(status: u16, boundary: usize) -> usize {
+    let (c, s) = default_pair();
+    let ends = [&c, &s];
+    settle(&c, &s);
+    let stop = Rc::new(Cell::new(0));
+    let handle = ConnectionHandle::new(StopAfter {
+        inner: c.shared.clone(),
+        stop: stop.clone(),
+    });
+    let mut request = complete(&ends, handle.open_request()).unwrap();
+    complete(&ends, request.send.write_headers(connect("/meet"))).unwrap();
+    let mut peer = complete(&ends, s.handle.accept_request()).unwrap();
+    assert!(matches!(
+        complete(&ends, peer.receive.next_frame::<RequestStreamFrame<_>>()),
+        Ok(Some(RequestStreamFrame::Headers(_)))
+    ));
+    let mut client = Session::declare(request).unwrap();
+    let mut server = Session::declare(peer).unwrap();
+    let old = client.datagram_receiver().clone();
+    server
+        .datagram_sender()
+        .send(Bytes::from_static(b"early"))
+        .unwrap();
+    c.poll_driver();
+    let mut receive = pin!(old.receive());
+    assert!(poll(receive.as_mut()).is_pending());
+    complete(&ends, server.write_response(response(status))).unwrap();
+
+    stop.set(boundary);
+    let read = poll(pin!(client.read_response::<ResponseHeaders>()));
+    let left = stop.replace(0);
+    let ended = c.handle.end().is_some();
+    let phase = client.state();
+    let delivered = poll(receive.as_mut());
+    if boundary != usize::MAX {
+        assert!(ended);
+    }
+    match read {
+        Poll::Ready(Ok(head)) => {
+            assert_eq!(head.status().get(), status);
+            if status == 200 {
+                assert_eq!(phase, SessionState::Established);
+                assert_eq!(
+                    delivered,
+                    Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
+                );
+            } else if status == 403 {
+                assert_eq!(phase, SessionState::Rejected);
+                assert_eq!(delivered, Poll::Ready(Ok(None)));
+            } else {
+                assert_eq!(phase, SessionState::Declared);
+                if ended {
+                    assert_eq!(delivered, Poll::Ready(Ok(None)));
+                } else {
+                    assert!(delivered.is_pending());
+                }
+            }
+        }
+        Poll::Ready(Err(ReadResponseError::Read { .. })) => {
+            assert_eq!(c.handle.end(), Some(ConnectionEnd::DriverDropped));
+            assert_eq!(phase, SessionState::Declared);
+            assert_eq!(delivered, Poll::Ready(Ok(None)));
+        }
+        other => panic!("unexpected read: {other:?}"),
+    }
+    boundary - left
+}
+
+#[test]
+fn a_client_that_finished_decoding_success_keeps_the_early_datagram() {
+    for boundary in 1..=exercise(200, usize::MAX) {
+        exercise(200, boundary);
+    }
+}
+
+#[test]
+fn no_early_delivery_if_the_request_was_rejected_or_still_waiting() {
+    for status in [103, 403] {
+        for boundary in 1..=exercise(status, usize::MAX) {
+            exercise(status, boundary);
+        }
+    }
+}
+
+struct TooSmall;
+
+impl hatate_connection::BuildHeaders for TooSmall {
+    type Request = hatate_connection_extended_connect::RequestPseudoHeaders;
+    type Output = iku_semantics::status::StatusCode;
+    type Error = &'static str;
+    fn begin(_: Self::Start) -> Result<Self, Self::Error> {
+        Ok(Self)
+    }
+    fn push(&mut self, _: iku_semantics::field::FieldLine) -> Result<(), Self::Error> {
+        Err("full")
+    }
+    fn finish(
+        self,
+        _: Option<iku_semantics::field::WithIndexing<iku_uri::Authority>>,
+    ) -> Result<Self::Output, Self::Error> {
+        panic!("an ordinary field already exhausted this collector")
+    }
+}
+
+fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
+    use common::{End, Locals, SERVER_CONTROL};
+    use hatate_connection::{quic::DatagramLayer as _, test_support::memory_layers};
+    let (layer, peer) = memory_layers();
+    let c = End::<Wt>::new(layer, hatate_wire::Role::Client, Locals::default().list());
+    let stop = Rc::new(Cell::new(0));
+    let handle = ConnectionHandle::new(StopAfter {
+        inner: c.shared.clone(),
+        stop: stop.clone(),
+    });
+    let control = peer.open_unidirectional();
+    control.write(&SERVER_CONTROL);
+    complete(&[&c], handle.peer_settings(|_| ())).unwrap();
+    let encoder = peer.open_unidirectional();
+    // Encoder stream and Set Dynamic Table Capacity 220.
+    encoder.write(&[2, 0x3f, 0xbd, 1]);
+    let mut request = complete(&[&c], handle.open_request()).unwrap();
+    complete(&[&c], request.send.write_headers(connect("/blocked"))).unwrap();
+    let stream = peer.accept_bidirectional().unwrap();
+    let mut client = Session::declare(request).unwrap();
+    let receiver = client.datagram_receiver().clone();
+    let mut incoming = pin!(receiver.receive());
+    peer.send_datagram(Bytes::from_static(b"\x00early"))
+        .unwrap();
+    c.poll_driver();
+    // Required Insert Count 1, Base 1, :status 200 and dynamic index 0.
+    stream.send.write(&[1, 4, 2, 0, 0xd9, 0x80]);
+    let result;
+    {
+        let mut read = pin!(client.read_response::<TooSmall>());
+        assert!(poll(read.as_mut()).is_pending());
+        assert!(poll(incoming.as_mut()).is_pending());
+        if stop_before {
+            drop(SharedConnectionDriver::new(c.shared.clone()));
+            assert_eq!(poll(incoming.as_mut()), Poll::Ready(Ok(None)));
+            assert!(matches!(
+                poll(read.as_mut()),
+                Poll::Ready(Err(ReadResponseError::Read { .. }))
+            ));
+            return 0;
+        }
+        encoder.write(&[0x41, b'x', 1, b'a']);
+        c.poll_driver();
+        stop.set(boundary);
+        result = poll(read.as_mut());
+    }
+    let left = stop.replace(0);
+    let phase = client.state();
+    let observed = poll(incoming.as_mut());
+    if boundary != usize::MAX {
+        assert_eq!(c.handle.end(), Some(ConnectionEnd::DriverDropped));
+    }
+    match result {
+        Poll::Ready(Err(ReadResponseError::Build { source: "full" })) => {
+            assert_eq!(phase, SessionState::Established);
+            assert_eq!(
+                observed,
+                Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
+            );
+        }
+        Poll::Ready(Err(ReadResponseError::Read { .. })) => {
+            assert_eq!(phase, SessionState::Declared);
+            assert_eq!(observed, Poll::Ready(Ok(None)));
+        }
+        other => panic!("unexpected read: {other:?}"),
+    }
+    boundary - left
+}
+
+#[test]
+fn the_table_must_be_ready_but_the_application_need_not_accept_every_field() {
+    delayed_insert(true, 0);
+    for at in 1..=delayed_insert(false, usize::MAX) {
+        delayed_insert(false, at);
+    }
+}

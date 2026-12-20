@@ -37,11 +37,14 @@
 //! request stream: [`DatagramSendExt::datagram_sender`] takes a
 //! [`DatagramSender`] from the writer of the stream, and
 //! [`DatagramReceiveExt::datagram_receiver`] a [`DatagramReceiver`] from its
-//! reader. A sender hands each datagram to the layer with the Quarter Stream
-//! ID of the stream, without waiting, while the writer has not closed the
-//! sending side of the stream; a receiver gives the payloads that came for
-//! the stream, in order, until its reader closed the receiving side and the
-//! queue is empty.
+//! reader. These handles can be cloned and moved before the application
+//! decides whether the request supports HTTP datagrams. Make that decision
+//! once, on either handle. Both directions share it. Until then, sending
+//! and receiving report [`DatagramUseError::Undeclared`].
+//!
+//! A sender hands a datagram to the layer with the Quarter Stream ID of
+//! the stream, without waiting. A receiver gives the payloads that came
+//! for the stream, in order. All receivers take from one queue.
 //!
 //! ```
 //! # use std::{cell::RefCell, rc::Rc};
@@ -49,11 +52,12 @@
 //! #     ConnectionDriver, ConnectionHandle, Http, LayerChoices, quic::BidirectionalStream,
 //! #     test_support::MemoryLayer,
 //! # };
-//! use hatate_connection_datagram::{DatagramReceiveExt as _, DatagramSendExt as _, Part};
+//! use hatate_connection_datagram::{DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _, Part};
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
 //!
-//! /// Sends back each HTTP datagram of the next request.
+//! /// Echoes datagrams on a connection dedicated to an extension that
+//! /// supports them on every request.
 //! async fn echo(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
 //!     let Ok(BidirectionalStream { receive, send }) = handle.accept_request().await else {
 //!         return;
@@ -62,7 +66,10 @@
 //!     else {
 //!         return;
 //!     };
-//!     while let Some(payload) = receiver.receive().await {
+//!     if receiver.declare(DatagramDeclaration::Use).is_err() {
+//!         return;
+//!     }
+//!     while let Ok(Some(payload)) = receiver.receive().await {
 //!         if sender.send(payload).is_err() {
 //!             return;
 //!         }
@@ -70,24 +77,45 @@
 //! }
 //! ```
 //!
-//! The connection receives the datagrams of the peer and keeps each for the
-//! request stream its Quarter Stream ID names ([RFC 9297 §2.1]), within the
-//! bounds of [`Config`]: in the queue of a stream the application took over,
-//! or, for a stream that has not reached the application yet, in a buffer
-//! the connection shares among such streams, from which they move to the
-//! stream when it does. A stream has not reached the application while it
-//! waits to be accepted, or while it is further than the last one the
-//! application took over. A datagram for a stream the application is done
-//! with, or whose receiving side is closed, is dropped silently
-//! ([RFC 9297 §2.1]), and so is every datagram while this endpoint has not
-//! sent SETTINGS_H3_DATAGRAM with the value 1. So is one for a request
-//! stream of a client that has not reached the queue of requests while a
-//! later stream was accepted first: a server queues the requests in the
-//! order their first frames are read, and does not tell such a stream from
-//! one it is done with. A datagram
-//! that is too short for its Quarter Stream ID, or whose Quarter Stream ID
-//! exceeds 2^60 − 1, fails the connection with H3_DATAGRAM_ERROR
+//! The connection reads the Quarter Stream ID ([RFC 9297 §2.1]). A
+//! missing or incomplete ID, or one exceeding 2^60 − 1, fails the
+//! connection with H3_DATAGRAM_ERROR
 //! ([`ConnectionError::Datagram`](hatate_connection::error::ConnectionError::Datagram)).
+//! Datagrams are silently dropped if this endpoint did not send
+//! SETTINGS_H3_DATAGRAM with the value 1, or the request's receiving side
+//! has closed.
+//!
+//! A datagram that arrives before the request has declared its semantics
+//! shares the connection's [`Config::unclaimed`] buffer with other pending
+//! requests. This includes streams waiting to be accepted and those above
+//! the highest request stream taken by the application. Older streams
+//! with no pending request or retained record are ignored. To make room,
+//! the oldest datagrams are evicted. An oversized payload is dropped
+//! without evicting anything.
+//!
+//! A positive declaration transfers the retained datagrams in arrival
+//! order to the stream's [`Config::stream_queue`]. A payload that does
+//! not fit is dropped, including during this transfer. Receiving or
+//! sending the final response does not make a declaration.
+//!
+//! Both the [`sender`](DatagramSender::declare) and the
+//! [`receiver`](DatagramReceiver::declare) can declare [`DatagramDeclaration::Defer`]
+//! to allow sending and start queuing received datagrams without delivering them.
+//! Either handle can then [`decide`](DatagramReceiver::decide) whether
+//! to release or discard the queue. Repeating a decision that still applies
+//! succeeds. [`DatagramDecisionError`] reports any conflicting decision.
+//! If a protocol takes over the request, its handshake controls delivery
+//! of the remaining datagrams. No copy can decide for it.
+//!
+//! [`DatagramReceiver::stop_receiving`] stops new arrivals and permits
+//! all receivers to finish the queue once delivery is authorized.
+//! [`DatagramReceiver::drain`] stops new arrivals and discards any
+//! remaining datagrams immediately. Both operations leave the HTTP
+//! stream and the datagram sender available.
+//!
+//! When the connection ends, a receiver can still declare support and
+//! take the surviving undecided datagrams under the same queue limits.
+//! A deferred queue still awaiting authorization is discarded.
 //!
 //! # Moving the stream and its datagrams separately
 //!
@@ -119,30 +147,28 @@
 //! }
 //! ```
 //!
-//! A split declares datagram semantics. Reuniting keeps that declaration,
-//! any queued datagrams and every outstanding copy. A failed split returns
-//! the supplied end, and a failed reunion returns both parts.
+//! Splitting and reuniting preserve the current decision and outstanding
+//! copies. A failed split returns the supplied end. A failed reunion
+//! returns both parts.
 //!
 //! # Requests without datagram semantics
 //!
-//! Taking a sender or a receiver declares that the request has semantics
-//! for HTTP datagrams. A request whose final response is reached without
-//! that has none ([RFC 9297 §2]): for a server, when its writer writes the
-//! final response; for a client, when its reader reads it. Informational
-//! responses do not count. Such a request that has datagrams, or receives
-//! one later while its receiving side is open, is aborted with
-//! H3_DATAGRAM_ERROR: the sending part of the
-//! stream is reset, and the receiving part stopped. A server whose writer
-//! finds datagrams at the final response does not write it, and the write
-//! fails; otherwise the reader and the writer carry the abort out at their
-//! next operation, which fails
-//! ([`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics),
-//! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)),
-//! or when they are reset, stopped, given up or dropped. No sender or
-//! receiver is taken for such a request ([`NoDatagramSemanticsError`]), for
-//! as long as the application holds its reader or its writer. An
-//! application that serves only requests without datagram semantics does
-//! nothing.
+//! Each application that selects this part must decide which requests
+//! support HTTP datagrams. For an ordinary GET, for example, call
+//! [`declare`](DatagramSender::declare) with [`DatagramDeclaration::WithoutSemantics`]
+//! before handing the request
+//! to code unaware of datagrams. Request streams with no declaration
+//! do not deliver any datagrams.
+//!
+//! A datagram for a request without semantics causes a request abort
+//! ([RFC 9297 §2]). If a datagram arrived earlier, the declaration
+//! triggers that abort. Otherwise the first datagram to arrive while
+//! the receiving side is open triggers it. The reader and writer carry
+//! out the abort separately with H3_DATAGRAM_ERROR at their next
+//! operation or on release. A read or write reports
+//! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)
+//! or [`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics).
+//! Acquiring a new sender or receiver fails with [`NoDatagramSemanticsError`].
 //!
 //! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html
 //! [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
@@ -163,6 +189,7 @@ extern crate alloc;
 extern crate std;
 
 mod connection;
+mod decision;
 mod driver;
 mod ownership;
 mod receiver;
@@ -187,13 +214,16 @@ use hatate_wire::{
 use hatate_wire_datagram::H3Datagram;
 use nitori_driver::id::Numbered;
 
-pub use connection::NoDatagramSemanticsError;
 #[doc(hidden)]
 pub use connection::{DatagramConnection, DatagramNeeds};
+pub use connection::{
+    DatagramUseError, DatagramsRejectedError, NoDatagramSemanticsError, TakeDatagramsError,
+};
+pub use decision::{DatagramDecision, DatagramDecisionError, DatagramDeclaration};
 #[doc(hidden)]
 pub use driver::DatagramDriverArgs;
 #[doc(hidden)]
-pub use receiver::delivery::{DeferredDatagrams, Delivery, DeliveryNeeds};
+pub use receiver::delivery::{DeferredDatagrams, Delivery, DeliveryNeeds, read_response_with};
 pub use receiver::{DatagramReceiveExt, DatagramReceiver};
 pub use sender::{DatagramLimits, DatagramSendExt, DatagramSender, SendHttpDatagramError};
 pub use split::{DatagramParts, ReuniteDatagramsError, SplitDatagramsError, SplitStream};
@@ -295,12 +325,11 @@ pub struct Config {
     ///
     /// [RFC 9297 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1
     pub h3_datagram: Option<H3Datagram>,
-    /// The bounds of the queue of each request stream the application took
-    /// over: a datagram that does not fit is dropped.
+    /// Per-request limits after a positive declaration. An arriving
+    /// datagram that does not fit is dropped.
     pub stream_queue: QueueBounds,
-    /// The bounds of the buffer of the datagrams for request streams that
-    /// have not reached the application: the oldest are dropped to make room
-    /// for one that comes.
+    /// Connection-wide limits before declaration. The oldest datagrams
+    /// are dropped to make room for new ones.
     pub unclaimed: QueueBounds,
 }
 

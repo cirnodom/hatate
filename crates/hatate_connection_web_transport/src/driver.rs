@@ -123,7 +123,9 @@ impl<T: LendsWebTransportSessions> PartKeeps<T> for crate::Part {
 
     fn take_kept(driver: &mut ConnectionDriver<T>) -> Self::Kept {
         driver
-            .lend::<SessionNeeds<T>, _>(|list_pat![sessions, _peer, _quic]| sessions.take_remains())
+            .lend::<SessionNeeds<T>, _>(|list_pat![sessions, _peer, _quic, _datagrams]| {
+                sessions.take_remains()
+            })
             .unwrap_or_default()
     }
 }

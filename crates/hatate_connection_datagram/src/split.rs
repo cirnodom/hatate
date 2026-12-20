@@ -48,7 +48,7 @@ pub struct SplitStream<T> {
     origin: Origin,
 }
 
-/// The request reached its final response without datagram semantics.
+/// The application declared that this request has no datagram semantics.
 #[derive(Snafu)]
 #[snafu(display("could not split the datagrams from the request stream"))]
 pub struct SplitDatagramsError<T> {

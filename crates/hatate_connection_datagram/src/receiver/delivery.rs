@@ -53,9 +53,14 @@ impl<S: DatagramConnection> DeferredDatagrams<S> {
         let receiver = reader.datagram_receiver()?;
         let stream = receiver.stream;
         lend_datagrams(&receiver.connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![queues, _, _]) => queues.defer(stream),
-            ConnectionLoan::Ended(ended) => ended.kept.defer(stream),
-        });
+            ConnectionLoan::Live(list_pat![queues, _, _]) => {
+                queues.declare(stream).map(|()| queues.defer(stream))
+            }
+            ConnectionLoan::Ended(ended) => ended
+                .kept
+                .declare(stream)
+                .map(|()| ended.kept.defer(stream)),
+        })?;
         Ok(Self(receiver))
     }
 
@@ -94,4 +99,61 @@ impl<S: DatagramConnection> DeferredDatagrams<S> {
                 },
             )
     }
+}
+
+use hatate_connection::{
+    BuildHeaders, Client, DecoderOrigins, DecoderOriginsOf, ReadRequestStreamError,
+    ReceivedFieldLine, ReceivedStart, SharedConnection,
+    protocol::{ReadRequest, Selected},
+    quic::{Metadata, ReceiveError},
+};
+type OriginLine<S> = <DecoderOriginsOf<<S as SharedConnection>::Choices> as DecoderOrigins<
+    Metadata<LayerOf<<S as SharedConnection>::Choices>>,
+>>::Line;
+type Head<'a, S, R> = ReceivedStart<
+    R,
+    Metadata<LayerOf<<S as SharedConnection>::Choices>>,
+    OriginLine<S>,
+    &'a Metadata<LayerOf<<S as SharedConnection>::Choices>>,
+>;
+
+/// Read one response for an extension that owns the client request.
+/// Grant only the owning component and the queue of this exact request.
+#[doc(hidden)]
+pub async fn read_response_with<S, B, C>(
+    reader: &mut RequestStreamReader<S, Client>,
+    proof: C::Authority,
+    mut settled: impl for<'a> FnMut(
+        Delivery<'a, LayerOf<S::Choices>, C>,
+        iku_semantics::status::StatusCode,
+    ),
+) -> Result<Result<B::Output, B::Error>, ReadRequestStreamError<ReceiveError<LayerOf<S::Choices>>>>
+where
+    S: DatagramConnection,
+    B: BuildHeaders,
+    C: ExternalAuthority + 'static,
+    B::Start: for<'a> From<Head<'a, S, B::Request>>,
+    B::Line: From<ReceivedFieldLine<OriginLine<S>>>,
+    Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
+    <S::Composition as ConnectionComposition>::Driver: Lend<
+            RootOf<<S::Composition as ConnectionComposition>::Driver>,
+            DeliveryNeeds<S::Composition, C>,
+        >,
+{
+    let stream = reader.id();
+    hatate_connection::protocol::read_response_with::<S, B, DeliveryNeeds<S::Composition, C>>(
+        reader,
+        list![proof, DatagramAuthority::grant()],
+        |list_pat![owner, queues], status| {
+            settled(
+                Delivery {
+                    owner,
+                    queues,
+                    stream,
+                },
+                status,
+            );
+        },
+    )
+    .await
 }

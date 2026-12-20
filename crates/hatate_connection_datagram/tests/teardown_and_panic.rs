@@ -23,8 +23,8 @@ use hatate_connection::{
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_connection_datagram::{
-    Config, DatagramReceiveExt as _, DatagramSendExt as _, NoDatagramSemanticsError, Part,
-    SendHttpDatagramError, StreamDatagramsRemains,
+    Config, DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
+    NoDatagramSemanticsError, Part, SendHttpDatagramError, StreamDatagramsRemains,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::{
@@ -166,7 +166,9 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
         };
 
         let receiver = client_reader.datagram_receiver().unwrap();
+        receiver.declare(DatagramDeclaration::Use).unwrap();
         let sender = server_writer.datagram_sender().unwrap();
+        sender.declare(DatagramDeclaration::Use).unwrap();
         sender.send(Bytes::from_static(b"first")).unwrap();
         sender.send(Bytes::from_static(b"second")).unwrap();
         settle(&client_shared, &server_shared);
@@ -188,13 +190,13 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
 
         // Retained outside the tree: both queued datagrams drain in order, then None.
         let cloned = receiver.clone();
-        let Poll::Ready(Some(one)) =
+        let Poll::Ready(Ok(Some(one))) =
             pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("first datagram retained");
         };
         assert_eq!(payload_bytes(one), b"first");
-        let Poll::Ready(Some(two)) =
+        let Poll::Ready(Ok(Some(two))) =
             pin!(cloned.receive()).poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("second datagram retained");
@@ -202,7 +204,7 @@ fn queued_datagrams_drain_after_clean_close_and_driver_dropped() {
         assert_eq!(payload_bytes(two), b"second");
         assert!(matches!(
             pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(None)
+            Poll::Ready(Ok(None))
         ));
         drop(cloned);
         drop(receiver);
@@ -229,6 +231,7 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
 
     let sender = client_writer.datagram_sender().unwrap();
     let receiver = client_reader.datagram_receiver().unwrap();
+    sender.declare(DatagramDeclaration::Use).unwrap();
     let (rx_woken, rx_waker) = counting_waker();
     let mut rx_fut = pin!(receiver.receive());
     assert!(
@@ -250,7 +253,7 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     assert!(rx_woken.woken() >= 1);
     assert!(matches!(
         rx_fut.as_mut().poll(&mut Context::from_waker(&rx_waker)),
-        Poll::Ready(None)
+        Poll::Ready(Ok(None))
     ));
 
     assert_eq!(
@@ -276,7 +279,7 @@ fn panic_teardown_wakes_receiver_and_returns_structured_errors_without_cascading
     );
     assert!(matches!(
         pin!(late_receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
-        Poll::Ready(None)
+        Poll::Ready(Ok(None))
     ));
     let _ = server;
 }
@@ -307,9 +310,15 @@ fn reader_held_without_receiver_retains_queued_datagrams_after_clean_teardown() 
             panic!("server accepts request");
         };
 
+        client_writer
+            .datagram_sender()
+            .unwrap()
+            .declare(DatagramDeclaration::Use)
+            .unwrap();
         // Server sends datagrams before client takes datagram_receiver(), so
-        // at teardown `reader_held == true` and `receivers == 0`.
+        // at teardown the complete reader still holds the receive capability.
         let sender = server_writer.datagram_sender().unwrap();
+        sender.declare(DatagramDeclaration::Use).unwrap();
         sender.send(Bytes::from_static(b"queued-1")).unwrap();
         sender.send(Bytes::from_static(b"queued-2")).unwrap();
         settle(&client_shared, &server_shared);
@@ -331,13 +340,13 @@ fn reader_held_without_receiver_retains_queued_datagrams_after_clean_teardown() 
 
         // Taking datagram_receiver() after teardown still drains the retained queue.
         let receiver = client_reader.datagram_receiver().unwrap();
-        let Poll::Ready(Some(one)) =
+        let Poll::Ready(Ok(Some(one))) =
             pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("expected first retained datagram");
         };
         assert_eq!(payload_bytes(one), b"queued-1");
-        let Poll::Ready(Some(two)) =
+        let Poll::Ready(Ok(Some(two))) =
             pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop()))
         else {
             panic!("expected second retained datagram");
@@ -345,7 +354,7 @@ fn reader_held_without_receiver_retains_queued_datagrams_after_clean_teardown() 
         assert_eq!(payload_bytes(two), b"queued-2");
         assert!(matches!(
             pin!(receiver.receive()).poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(None)
+            Poll::Ready(Ok(None))
         ));
     }
 }
@@ -376,7 +385,7 @@ fn without_semantics_entry_reclaimed_after_ended_when_reader_and_writer_released
         panic!("server accepts request");
     };
 
-    // Final response without declaring datagram semantics puts the stream in `Without`.
+    // The final response leaves the decision to the application.
     let response: Headers = Headers {
         pseudo: PseudoHeaders::Response(marked(StatusCode::new(200).unwrap())),
         fields: FieldSection::new(),
@@ -386,6 +395,11 @@ fn without_semantics_entry_reclaimed_after_ended_when_reader_and_writer_released
         Poll::Ready(Ok(()))
     ));
 
+    server_writer
+        .datagram_sender()
+        .unwrap()
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
     server.close(ErrorCode::H3_NO_ERROR).unwrap();
     settle(&client_shared, &server_shared);
     assert_eq!(

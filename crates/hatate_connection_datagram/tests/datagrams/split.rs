@@ -2,12 +2,14 @@
 use bytes::Bytes;
 use hatate_connection::{IsExclusive, RequestStreamFrame};
 use hatate_connection_datagram::{
-    DatagramReceiveExt as _, DatagramSendExt as _, NoDatagramSemanticsError, SendHttpDatagramError,
+    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _, DatagramUseError,
+    NoDatagramSemanticsError, SendHttpDatagramError,
 };
 use hatate_wire::error_code::ErrorCode;
 
 use super::{
-    bytes, complete, default_pair, read_to_end, request, request_streams, response, settle,
+    bytes, complete, declared_sender, default_pair, read_to_end, request, request_streams,
+    response, settle,
 };
 
 #[test]
@@ -23,6 +25,18 @@ fn shared_handles_survive_reuniting_and_splitting_again() {
     assert!(!send.datagrams.is_exclusive());
     assert!(!receive.datagrams.is_exclusive());
 
+    assert_eq!(
+        sender.send(Bytes::from_static(b"undeclared")),
+        Err(SendHttpDatagramError::Declaration {
+            source: DatagramUseError::Undeclared,
+        })
+    );
+    assert_eq!(
+        complete(&client, &server, receiver.receive()),
+        Err(DatagramUseError::Undeclared)
+    );
+    send.datagrams.declare(DatagramDeclaration::Use).unwrap();
+    receive.datagrams.declare(DatagramDeclaration::Use).unwrap();
     sender.send(Bytes::from_static(b"queued")).unwrap();
     settle(&client, &server);
     let writer = send.stream.reunite(send.datagrams).unwrap();
@@ -43,13 +57,17 @@ fn shared_handles_survive_reuniting_and_splitting_again() {
     assert!(!send.datagrams.is_exclusive());
     assert!(!receive.datagrams.is_exclusive());
     send.datagrams.send(Bytes::from_static(b"later")).unwrap();
-    let queued = complete(&client, &server, receiver.receive()).unwrap();
+    let queued = complete(&client, &server, receiver.receive())
+        .unwrap()
+        .unwrap();
     assert_eq!(bytes(queued), b"queued");
     drop(sender);
     drop(receiver);
     assert!(send.datagrams.is_exclusive());
     assert!(receive.datagrams.is_exclusive());
-    let later = complete(&client, &server, receive.datagrams.receive()).unwrap();
+    let later = complete(&client, &server, receive.datagrams.receive())
+        .unwrap()
+        .unwrap();
     assert_eq!(bytes(later), b"later");
 
     let head = complete(
@@ -161,16 +179,23 @@ fn a_matching_stream_id_on_another_connection_does_not_reunite() {
             b"second".as_slice(),
         ),
     ] {
-        let sender = write.datagram_sender().unwrap();
+        let sender = declared_sender(&write);
         let receiver = read.datagram_receiver().unwrap();
+        assert_eq!(
+            complete(client, server, receiver.receive()),
+            Err(DatagramUseError::Undeclared)
+        );
+        receiver.declare(DatagramDeclaration::Use).unwrap();
         sender.send(Bytes::from_static(payload)).unwrap();
-        let received = complete(client, server, receiver.receive()).unwrap();
+        let received = complete(client, server, receiver.receive())
+            .unwrap()
+            .unwrap();
         assert_eq!(bytes(received), payload);
     }
 }
 
 #[test]
-fn splitting_too_late_returns_both_usable_stream_ends() {
+fn splitting_after_declaring_no_datagrams_returns_both_usable_stream_ends() {
     let (client, server) = default_pair();
     let mut request = request_streams(&client, &server, request());
     // Checking ownership must not declare datagram semantics.
@@ -182,11 +207,20 @@ fn splitting_too_late_returns_both_usable_stream_ends() {
         request.server_writer.write_headers(response(200)),
     )
     .unwrap();
+    let receiver = request.server_reader.datagram_receiver().unwrap();
+    assert_eq!(
+        complete(&client, &server, receiver.receive()),
+        Err(DatagramUseError::Undeclared)
+    );
+    receiver
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
+    drop(receiver);
     let Err(mut read) = request.server_reader.split_datagrams() else {
-        panic!("split the receiver after the final response")
+        panic!("split the receiver after declaring no datagrams")
     };
     let Err(write) = request.server_writer.split_datagrams() else {
-        panic!("split the sender after the final response")
+        panic!("split the sender after declaring no datagrams")
     };
     assert_eq!(read.source, NoDatagramSemanticsError);
     assert_eq!(write.source, NoDatagramSemanticsError);
@@ -204,7 +238,8 @@ fn the_last_copy_is_exclusive_when_the_original_end_is_released() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, request());
     let receiver = streams.server_reader.datagram_receiver().unwrap();
-    let sender = streams.client_writer.datagram_sender().unwrap();
+    receiver.declare(DatagramDeclaration::Use).unwrap();
+    let sender = declared_sender(&streams.client_writer);
     sender.send(Bytes::from_static(b"before fin")).unwrap();
     settle(&client, &server);
     streams.client_writer.finish().unwrap();
@@ -213,9 +248,15 @@ fn the_last_copy_is_exclusive_when_the_original_end_is_released() {
     assert!(!receiver.is_exclusive());
     drop(streams.server_reader);
     assert!(receiver.is_exclusive());
-    let queued = complete(&client, &server, receiver.receive()).unwrap();
+    let queued = complete(&client, &server, receiver.receive())
+        .unwrap()
+        .unwrap();
     assert_eq!(bytes(queued), b"before fin");
-    assert!(complete(&client, &server, receiver.receive()).is_none());
+    assert!(
+        complete(&client, &server, receiver.receive())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -225,10 +266,8 @@ fn a_split_end_keeps_its_identity_and_queue_across_connection_end() {
     let receive = streams.client_reader.split_datagrams().unwrap();
     let receiver = receive.datagrams.clone();
     let sender = streams.client_writer.datagram_sender().unwrap();
-    streams
-        .server_writer
-        .datagram_sender()
-        .unwrap()
+    receiver.declare(DatagramDeclaration::Use).unwrap();
+    declared_sender(&streams.server_writer)
         .send(Bytes::from_static(b"retained"))
         .unwrap();
     settle(&client, &server);
@@ -242,9 +281,15 @@ fn a_split_end_keeps_its_identity_and_queue_across_connection_end() {
     assert!(!receive_again.datagrams.is_exclusive());
     drop(receive.datagrams);
     assert!(receive_again.datagrams.is_exclusive());
-    let payload = complete(&client, &server, receive_again.datagrams.receive()).unwrap();
+    let payload = complete(&client, &server, receive_again.datagrams.receive())
+        .unwrap()
+        .unwrap();
     assert_eq!(bytes(payload), b"retained");
-    assert!(complete(&client, &server, receive_again.datagrams.receive()).is_none());
+    assert!(
+        complete(&client, &server, receive_again.datagrams.receive())
+            .unwrap()
+            .is_none()
+    );
 
     let send = streams.client_writer.split_datagrams().unwrap();
     assert!(!sender.is_exclusive());

@@ -19,6 +19,9 @@ use iku_semantics::status::StatusCode;
 use nitori_driver::nitori_hetero::list::{FullList, List, NonEmpty, for_list_shapes};
 use nitori_io::Value;
 
+#[doc(hidden)]
+pub use crate::request_reader::read_response_with;
+
 /// A choice of implementations and a list of protocol parts.
 ///
 /// A choice of implementations on its own is one: HTTP/3 without

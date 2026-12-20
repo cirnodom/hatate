@@ -101,9 +101,9 @@ fn an_early_datagram_survives_driver_drop_as_soon_as_the_response_is_visible() {
     assert_eq!(session.state(), SessionState::Established);
     assert_eq!(
         poll(incoming.as_mut()),
-        Poll::Ready(Some(Bytes::from_static(b"early")))
+        Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
     );
-    assert_eq!(poll(pin!(receiver.receive())), Poll::Ready(None));
+    assert_eq!(poll(pin!(receiver.receive())), Poll::Ready(Ok(None)));
 }
 
 #[test]
@@ -189,16 +189,16 @@ fn normal_connection_end_preserves_only_the_queue_of_a_completed_success() {
             assert_eq!(rig.session.state(), SessionState::Established);
             assert_eq!(
                 poll(incoming.as_mut()),
-                Poll::Ready(Some(Bytes::from_static(b"early")))
+                Poll::Ready(Ok(Some(Bytes::from_static(b"early"))))
             );
             assert_eq!(
                 poll(pin!(receiver.receive())),
-                Poll::Ready(Some(Bytes::from_static(b"prefix")))
+                Poll::Ready(Ok(Some(Bytes::from_static(b"prefix"))))
             );
         } else {
             assert_eq!(rig.session.state(), SessionState::Declared);
-            assert_eq!(poll(incoming.as_mut()), Poll::Ready(None));
+            assert_eq!(poll(incoming.as_mut()), Poll::Ready(Ok(None)));
         }
-        assert_eq!(poll(pin!(receiver.receive())), Poll::Ready(None));
+        assert_eq!(poll(pin!(receiver.receive())), Poll::Ready(Ok(None)));
     }
 }

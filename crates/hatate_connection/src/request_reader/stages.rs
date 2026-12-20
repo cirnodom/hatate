@@ -5,7 +5,7 @@ use hatate_wire::{
     Role,
     stream::{FrameStream, FrameStreamParts, ReadFirstFrameError},
 };
-use iku_semantics::status::StatusClass;
+use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_call::OnReceiver;
 
 use super::{
@@ -26,6 +26,7 @@ use crate::{
 impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     pub(super) async fn step<B: BuildHeaders>(
         &mut self,
+        settled: impl FnMut(&mut ConnectionDriver<S::Composition>, StatusCode),
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
     where
         B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
@@ -59,7 +60,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
                 Err(self.stream.fail_connection(Breach::FrameOrder(error)))
             }
             Head::Data { length } => self.stream.data(length),
-            Head::Headers => self.headers::<B>().await,
+            Head::Headers => self.headers::<B>(settled).await,
             Head::PushPromise => Err(self.stream.fail_connection(Breach::PushNotAllowed)),
             Head::End => self.stream.end(),
         }
@@ -102,6 +103,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// trailers.
     async fn headers<B: BuildHeaders>(
         &mut self,
+        mut settled: impl FnMut(&mut ConnectionDriver<S::Composition>, StatusCode),
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
     where
         B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
@@ -120,11 +122,26 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
             return Err(ReadRequestStreamError::Failed);
         };
         self.stream.reading_section = true;
+        let id = self.stream.id;
+        let request = &self.stream.request;
+        let mut abort = None;
         let read = read_section::<S, B>(
             self.stream.connection.shared(),
-            self.stream.id,
+            id,
             frames,
             kind,
+            |driver, section| {
+                if let head::Message::Response(status) = section.message
+                    && status.class() != StatusClass::Informational
+                {
+                    if ConnectionDriver::<S::Composition>::TRACKS {
+                        abort = driver.final_response(id, StreamSide::Receive, status, request);
+                    }
+                    if abort.is_none() {
+                        settled(driver, status);
+                    }
+                }
+            },
         )
         .await;
         self.stream.reading_section = false;
@@ -145,18 +162,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
                 self.stream.content = response_content(method, status, section.length);
                 self.stream.stage = Stage::Content;
                 response.final_response = Some(status);
-                // The final response, which the parts that track the
-                // request streams learn with its status: a request without
-                // datagram semantics that has datagrams is aborted ([RFC
-                // 9297 §2]), and the response is not given.
-                //
-                // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-                let id = self.stream.id;
-                if ConnectionDriver::<S::Composition>::TRACKS
-                    && let Some(reason) = self.stream.connection.shared().with(|driver| {
-                        driver.final_response(id, StreamSide::Receive, status, &self.stream.request)
-                    })
-                {
+                if let Some(reason) = abort {
                     self.stream.stop(reason.code());
                     return Err(ReadRequestStreamError::aborted(reason));
                 }
