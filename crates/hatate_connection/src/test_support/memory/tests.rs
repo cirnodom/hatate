@@ -13,6 +13,7 @@ use nitori_io::{PollReadExt as _, PollWriteExt as _};
 use sakuya_var_int::VarInt;
 
 use super::{layer::*, pipe::*};
+use crate::IsExclusive;
 use crate::quic::{
     DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream, SendDatagramError, SendStream,
     StreamId,
@@ -60,6 +61,28 @@ fn write(stream: &mut MemorySendStream, bytes: &'static [u8]) -> Result<(), Memo
         Poll::Ready(Err(error)) => Err(error),
         Poll::Pending => panic!("a write does not wait"),
     }
+}
+
+#[test]
+fn a_layer_clone_cannot_reacquire_an_end_already_handed_out() {
+    let (client, server) = memory_layers();
+    let client_again = client.clone();
+    let server_again = server.clone();
+    let mut local = client.open_bidirectional();
+    let mut peer = server.accept_bidirectional().unwrap();
+    assert!(server_again.accept_bidirectional().is_none());
+    assert!(client_again.accept_bidirectional().is_none());
+    assert!(local.send.is_exclusive());
+    assert!(local.receive.is_exclusive());
+    assert!(peer.send.is_exclusive());
+    assert!(peer.receive.is_exclusive());
+
+    write(&mut local.send, b"body").unwrap();
+    local.send.finish().unwrap();
+    assert_eq!(read(&mut peer.receive), Poll::Ready(Some(b"body".to_vec())));
+    assert_eq!(read(&mut peer.receive), Poll::Ready(None));
+    assert!(local.send.is_exclusive());
+    assert!(peer.receive.is_exclusive());
 }
 
 #[test]

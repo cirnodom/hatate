@@ -20,6 +20,7 @@ mod composition;
 mod config;
 mod entry;
 pub mod error;
+mod exclusive;
 mod handle;
 mod head;
 mod headers;
@@ -62,6 +63,7 @@ pub use config::{
     LayerChoices, LayerOf, QpackConfig,
 };
 pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
+pub use exclusive::IsExclusive;
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,

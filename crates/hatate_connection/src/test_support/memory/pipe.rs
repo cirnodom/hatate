@@ -14,7 +14,10 @@ use nitori_call::family_receiver;
 use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSegment};
 use snafu::Snafu;
 
-use crate::quic::{ReceiveStream, SendStream, StreamId};
+use crate::{
+    IsExclusive,
+    quic::{ReceiveStream, SendStream, StreamId},
+};
 
 /// A pipe: the bytes one end writes and the other reads.
 #[derive(Default)]
@@ -111,6 +114,13 @@ pub enum MemoryWriteError {
 pub struct MemoryReceiveStream {
     pub(super) id: StreamId,
     pub(super) pipe: SharedPipe,
+}
+
+// Only this end can take bytes out of the pipe.
+impl IsExclusive for MemoryReceiveStream {
+    fn is_exclusive(&self) -> bool {
+        true
+    }
 }
 
 impl core::fmt::Debug for MemoryReceiveStream {
@@ -256,6 +266,13 @@ impl MemoryReceiveStream {
 pub struct MemorySendStream {
     pub(super) id: StreamId,
     pub(super) pipe: SharedPipe,
+}
+
+// The shared pipe has a single writer, even when the layer is cloned.
+impl IsExclusive for MemorySendStream {
+    fn is_exclusive(&self) -> bool {
+        true
+    }
 }
 
 impl core::fmt::Debug for MemorySendStream {
