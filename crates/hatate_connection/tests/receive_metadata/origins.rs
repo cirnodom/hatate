@@ -21,7 +21,7 @@ use hatate_connection::{
 };
 use hatate_qpack::{
     encoder_instruction::{EncoderInstruction, NameReference},
-    field_line::FieldLine as QpackLine,
+    field_line::{FieldLine as QpackLine, write_field_line},
 };
 use hatate_wire::Role;
 use iku_semantics::field::WithIndexing;
@@ -42,6 +42,7 @@ const REQUEST: [u8; 21] = [
     b'c', 0x80,
 ];
 const PSEUDO: [&[u8]; 4] = [b":method", b":scheme", b":path", b":authority"];
+const FIELD_RANGES: [Range<u64>; 7] = [12..13, 13..14, 14..15, 15..16, 16..17, 17..20, 20..21];
 
 struct Peer {
     send: MemorySendStream,
@@ -270,14 +271,18 @@ impl<P, B: BuildHeaders<Output = B, Error = ()>> ReceiveFrame<P> for Chosen<B> {
     }
 }
 
-fn check_head(full: &Full<Source>, id: StreamId, enc_id: StreamId, width: usize) {
-    let start = &full.start;
+fn check_start<O>(start: &ReceivedStart<RequestPseudoHeaders, Marks, O>) {
     assert!(matches!(start.pseudo, PseudoHeaders::Request(_)));
     assert_eq!(start.header.r#type.metadata.0, [0x40, 1]);
     assert_eq!(start.header.length.metadata.0, [0x80, 0, 0, 11]);
     assert_eq!(start.header.r#type.value.width(), VarIntWidth::Two);
     assert_eq!(start.header.length.value.width(), VarIntWidth::Four);
     assert_eq!(start.prefix.metadata.0, [5, 0]);
+}
+
+fn check_head(full: &Full<Source>, id: StreamId, enc_id: StreamId, width: usize) {
+    let start = &full.start;
+    check_start(start);
     assert_eq!(
         start
             .lines
@@ -294,7 +299,6 @@ fn check_head(full: &Full<Source>, id: StreamId, enc_id: StreamId, width: usize)
         .map(|l| &l.origin)
         .chain(full.lines.iter().map(|l| &l.origin))
         .collect::<Vec<_>>();
-    let expected = [12..13, 13..14, 14..15, 15..16, 16..17, 17..20, 20..21];
     assert_eq!(
         all.iter().map(|o| o.name.as_slice()).collect::<Vec<_>>(),
         [
@@ -307,7 +311,7 @@ fn check_head(full: &Full<Source>, id: StreamId, enc_id: StreamId, width: usize)
             b"x"
         ]
     );
-    for (source, range) in all.iter().zip(expected) {
+    for (source, range) in all.iter().zip(FIELD_RANGES) {
         assert_eq!(source.stream, id);
         assert_eq!(source.range, range);
         let mut cursor = range.start;
@@ -498,6 +502,68 @@ fn ranges_and_duplicate_counts_without_read_segments() {
             );
         });
     }
+}
+
+#[test]
+fn the_default_decoder_keeps_the_head_and_ordinary_lines_without_pseudo_sources() {
+    with_dynamic_request::<()>(3, false, async |mut reader, _peer| {
+        let Chosen(full) = reader
+            .next_frame::<Chosen<Full<()>>>()
+            .await
+            .unwrap()
+            .unwrap();
+        check_start(&full.start);
+        assert!(full.start.lines.is_empty());
+        assert_eq!(full.lines.len(), 3);
+        let mut encoded = Vec::new();
+        for line in full.lines {
+            write_field_line(&mut encoded, QpackLine::from(&line.wire)).unwrap();
+        }
+        assert_eq!(encoded, &REQUEST[16..]);
+    });
+}
+
+#[test]
+fn ranges_only_keeps_pseudo_sources_even_with_unit_records() {
+    thread_local! {
+        static FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[derive(Default)]
+    struct Ranges;
+
+    impl DecoderOrigins<Marks> for Ranges {
+        type Entry = ();
+        type Line = ();
+        type Capture = RangesOnly;
+
+        fn insert<S: AsRef<[u8]>>(&mut self, _: Insertion<'_, S, Marks, ()>) {}
+
+        fn field(&mut self, input: DecodedField<'_, Marks, ()>) {
+            assert!(input.reads.is_none());
+            let i = FIELDS.get();
+            assert_eq!(input.range, FIELD_RANGES[i]);
+            FIELDS.set(i + 1);
+        }
+    }
+
+    with_dynamic_request::<Ranges>(3, false, async |mut reader, _peer| {
+        FIELDS.set(0);
+        let Chosen(full) = reader
+            .next_frame::<Chosen<Full<()>>>()
+            .await
+            .unwrap()
+            .unwrap();
+        check_start(&full.start);
+        assert_eq!(FIELDS.get(), FIELD_RANGES.len());
+        assert_eq!(full.start.lines.len(), PSEUDO.len());
+        let mut encoded = Vec::new();
+        for (line, name) in full.start.lines.iter().zip(PSEUDO) {
+            assert_eq!(line.name.as_ref(), name);
+            write_field_line(&mut encoded, QpackLine::from(&line.wire)).unwrap();
+        }
+        assert_eq!(encoded, &REQUEST[12..16]);
+    });
 }
 
 #[test]

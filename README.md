@@ -40,6 +40,8 @@ A custom recorder gets the stream range of each compressed line and the original
 
 Set `BuildHeaders::Start` and `BuildHeaders::Line` to choose what reaches `begin` and `push`. The reader converts `ReceivedStart` and `ReceivedFieldLine` with `From`. The start includes the HEADERS frame header, the QPACK prefix and any recorded pseudo-headers in wire order. The conversion borrows the frame's type and length metadata. Choosing the owned `ReceivedStart` clones those two values and moves the rest. The [field origin tests](crates/hatate_connection/tests/receive_metadata/origins.rs) show both full and selective collection.
 
+Choosing `ReceivedStart` alone gives you the frame header and prefix even with the default decoder, which leaves `lines` empty. To retain the pseudo-header names and QPACK representations in wire order without per-entry history or read segments, use a custom recorder with `Capture = RangesOnly`, `Entry = ()` and `Line = ()`.
+
 A builder chooses a storage scheme via `StorageFor` and the request forms corresponding to the selected parts. Each field can use its own storage. The built-in decoders require storage that can take a complete `Bytes` value and provide a default replacement. The reader keeps enough information to check a later Host line and hands its value and policy to `finish` only when there is no explicit authority. Builder callbacks run synchronously and must not reenter the same shared connection.
 
 The application receives a local construction error with the consumed HEADERS frame and can keep reading. The reader independently enforces the HTTP/3 message rules.

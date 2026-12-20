@@ -31,6 +31,11 @@ pub struct ReceivedStart<R, M, O, H = M> {
     /// The recorded pseudo-headers in wire order. Empty with the unit
     /// recorder and for trailers. A Host fallback has no pseudo-header
     /// on the wire and appears only in [`BuildHeaders::finish`](crate::BuildHeaders::finish).
+    ///
+    /// To keep just the names and QPACK representations, select a custom
+    /// [`DecoderOrigins`](crate::DecoderOrigins) with [`RangesOnly`](crate::RangesOnly)
+    /// and use `()` for both `Entry` and `Line`. This records the order without
+    /// retaining a history per dynamic entry or a list of read segments.
     pub lines: Vec<PseudoHeaderSource<O>>,
 }
 
