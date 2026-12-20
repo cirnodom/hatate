@@ -1,6 +1,8 @@
 //! Follow QPACK references from application fields back to both streams.
 #[path = "origins/eviction.rs"]
 mod eviction;
+#[path = "origins/resume.rs"]
+mod resume;
 
 use super::{CLONES, LIMIT, MarkedLayer, Marks, drive};
 use crate::common::{
