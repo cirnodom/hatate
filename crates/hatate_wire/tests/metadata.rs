@@ -23,8 +23,10 @@ use hatate_wire::{
         set::{Settings, SettingsOf},
     },
     stream::{
-        FrameStream, FrameStreamParts, ReceivedStream, class::ServerInitiatedUnidirectional,
-        codec::ReceivedUnidirectionalStream, http3::Http3UnidirectionalStream,
+        FrameStream, FrameStreamParts, ReceivedStream,
+        class::{ClientInitiatedBidirectional, ServerInitiatedUnidirectional},
+        codec::{ReceivedBidirectionalStream, ReceivedUnidirectionalStream},
+        http3::Http3UnidirectionalStream,
         kind::RequestStreamKind,
     },
 };
@@ -224,6 +226,68 @@ fn a_setting_parameter_keeps_the_metadata_of_its_fields() {
     };
     assert_eq!(unknown.identifier().get().get(), 0x21);
     assert_eq!(unknown.value().get().get(), 1);
+}
+
+#[test]
+fn the_value_identifying_a_request_stream_is_the_first_frame_type() {
+    #[derive(Clone, Default)]
+    struct Offsets(Vec<usize>);
+
+    impl Combine for Offsets {
+        fn combine(mut self, next: Self) -> Self {
+            self.0.extend(next.0);
+            self
+        }
+    }
+
+    // The reserved payload repeats the HEADERS type. The HEADERS payload
+    // and the following empty DATA frame also have identical bytes.
+    let reserved = [0x21, 2, 0x40, 1];
+    let frames = [0x40, 1, 0x80, 0, 0, 2, 0, 0, 0, 0];
+    for prefix in [&[][..], &reserved[..]] {
+        let start = prefix.len();
+        let wire = [prefix, &frames].concat();
+        let io = PacedSlice::new(&wire).with_metadata(|i| Offsets(vec![i]));
+        let stream = run(<ReceivedBidirectionalStream<
+            Parts,
+            ClientInitiatedBidirectional,
+            _,
+            Offsets,
+        > as DecodeFrom<_, OnReceiver>>::decode_from(io))
+        .unwrap();
+        let ReceivedStream::Known(known) = stream else {
+            panic!("expected a request stream")
+        };
+        let Coproduct::Inl(mut request) = known.into_stream();
+        let mut head = request.frame_ref();
+        assert_eq!(head.frame_type().value(), Http3FrameType::Headers.value());
+        assert_eq!(head.r#type().width(), VarIntWidth::Two);
+        assert_eq!(head.length().width(), VarIntWidth::Four);
+        assert_eq!(head.length().get().get(), 2);
+        assert_eq!(head.type_metadata().0, [start, start + 1]);
+        assert_eq!(
+            head.length_metadata().0,
+            [start + 2, start + 3, start + 4, start + 5]
+        );
+        let first = run(head
+            .payload()
+            .decode::<Value<VarInt, Offsets>, OnReceiver>())
+        .unwrap();
+        assert_eq!(first.value.get(), 0);
+        assert_eq!(first.metadata.0, [start + 6]);
+        assert_eq!(request.payload_remaining(), 1);
+
+        let data = run(request.next_frame::<OnReceiver, _>()).unwrap().unwrap();
+        assert_eq!(data.frame_type().value(), Http3FrameType::Data.value());
+        assert_eq!(data.type_metadata().0, [start + 8]);
+        assert_eq!(data.length_metadata().0, [start + 9]);
+        assert_eq!(data.length().get().get(), 0);
+        assert!(
+            run(request.next_frame::<OnReceiver, _>())
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]
