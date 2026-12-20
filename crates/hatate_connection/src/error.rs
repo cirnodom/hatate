@@ -10,10 +10,13 @@ use hatate_wire::{
 use hatate_wire_qpack::QpackErrorCode;
 use snafu::Snafu;
 
-use crate::quic::{LayerEnd, StreamId};
 pub use crate::{
     head::MalformedMessageError,
     qpack_table::{DecoderInstructionError, EncoderInstructionError},
+};
+use crate::{
+    protocol::StreamSide,
+    quic::{LayerEnd, StreamId},
 };
 
 /// A critical stream, of which each endpoint opens one and the peer opens at
@@ -42,6 +45,16 @@ pub enum SingleStreamKind {
 #[derive(Clone, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum ConnectionError {
+    /// The local QUIC layer handed over a unidirectional stream with
+    /// another holder. The connection cannot read its type or write the
+    /// start of a critical stream exclusively.
+    #[snafu(display("the QUIC layer shared the {side:?} end of unidirectional stream {stream:?}"))]
+    SharedStream {
+        /// The stream the layer opened or accepted.
+        stream: StreamId,
+        /// The local direction that was shared.
+        side: StreamSide,
+    },
     /// The start of a unidirectional stream of the peer is not valid.
     #[snafu(display("a unidirectional stream of the peer does not start validly ({code})"))]
     StreamStart {
@@ -225,6 +238,7 @@ impl ConnectionError {
     /// The code the connection is closed with.
     pub fn code(&self) -> ErrorCode {
         match self {
+            Self::SharedStream { .. } => ErrorCode::H3_INTERNAL_ERROR,
             Self::StreamStart { code }
             | Self::ControlStream { code }
             | Self::QpackEncoderStream { code }

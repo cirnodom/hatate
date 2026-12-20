@@ -34,9 +34,9 @@ use nitori_io::calls::WriteAllHostExt as _;
 use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
-    ConnectionComposition, LayerOf,
+    ConnectionComposition, IsExclusive, LayerOf,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
-    protocol::{FrameSetting, SettingList as Settings},
+    protocol::{FrameSetting, SettingList as Settings, StreamSide},
     qpack_table::QpackTablesOf,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
     state::{CloseReason, Closing, LocalSide, Quic},
@@ -225,16 +225,23 @@ async fn run_local_streams<
     }
 }
 
-/// Opens the unidirectional stream of `kind`, or fails if the layer cannot:
-/// it has ended.
+/// Opens the unidirectional stream of `kind` and checks the new end before
+/// writing even the stream type.
 async fn open<Y: QuicLayer>(
     layer: &Y,
     kind: SingleStreamKind,
 ) -> Result<Y::SendStream, ConnectionError> {
-    layer
+    let stream = layer
         .open_unidirectional()
         .await
-        .map_err(|_| ConnectionError::LocalStreamClosed { kind })
+        .map_err(|_| ConnectionError::LocalStreamClosed { kind })?;
+    if !stream.is_exclusive() {
+        return Err(ConnectionError::SharedStream {
+            stream: stream.stream_id(),
+            side: StreamSide::Send,
+        });
+    }
+    Ok(stream)
 }
 
 #[export_needs(export)]
@@ -442,6 +449,7 @@ where
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Accept<T> {
     type Needs = List![
         Mut<Quic<LayerOf<T::Choices>>>,
+        Mut<Closing>,
         Requests<NodeRequest<Connection<T>, Connection<T>>>
     ];
     type Plan = Declared<Self>;
@@ -453,6 +461,7 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
 
 /// Accepts the unidirectional streams the peer opens, and has the
 /// connection add a node to read each ([RFC 9114 §6.2]).
+/// A shared end from the layer fails the connection before dispatch.
 ///
 /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 #[call]
@@ -464,14 +473,24 @@ pub async fn accept<
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
     let layer = host.with(|mut view| {
-        let list_pat![quic, _] = view.needs();
+        let list_pat![quic, _, _] = view.needs();
         quic.layer.clone()
     });
     // A stream the future did not give stays for the next accept.
     while let Ok(stream) = layer.accept_unidirectional().await {
+        let id = stream.stream_id();
+        if !stream.is_exclusive() {
+            host.with(|mut view| {
+                let list_pat![_, closing, _] = view.needs();
+                closing.fail(ConnectionError::SharedStream {
+                    stream: id,
+                    side: StreamSide::Receive,
+                });
+            });
+            return;
+        }
         host.with(|mut view| {
-            let list_pat![_, requests] = view.needs();
-            let id = crate::quic::ReceiveStream::stream_id(&stream);
+            let list_pat![_, _, requests] = view.needs();
             requests.push(NodeRequest::new(
                 KeyAddress::here(),
                 ConnectionAsk::PeerUnidirectional { id, stream },

@@ -138,6 +138,12 @@ impl Skip for Marked {
     }
 }
 
+impl hatate_connection::IsExclusive for Marked {
+    fn is_exclusive(&self) -> bool {
+        hatate_connection::IsExclusive::is_exclusive(&self.stream)
+    }
+}
+
 impl ReceiveStream for Marked {
     fn stream_id(&self) -> StreamId {
         self.stream.stream_id()

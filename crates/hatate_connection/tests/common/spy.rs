@@ -18,6 +18,7 @@ use hatate_connection::{
     LayerChoices, NameListPolicy, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
     RequestStreamReader, SharedConnectionDriver,
     error::ConnectionEnd,
+    protocol::StreamSide,
     quic::{BidirectionalStream, LayerEnd, QuicLayer, ReceiveStream, SendStream, StreamId},
     test_support::{
         MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture,
@@ -52,6 +53,8 @@ struct WriteLimit {
 
 #[derive(Default)]
 struct SpyState {
+    shared_end: Option<(StreamId, StreamSide)>,
+    shared_end_used: bool,
     uni_order: Vec<StreamId>,
     uni_writes: BTreeMap<StreamId, Vec<u8>>,
     uni_write_counts: BTreeMap<StreamId, usize>,
@@ -66,6 +69,13 @@ struct SpyState {
 }
 
 impl SpyState {
+    fn record_use(shared: &Arc<Mutex<Self>>, stream: StreamId, side: StreamSide) {
+        let mut state = Self::lock(shared);
+        if state.shared_end == Some((stream, side)) {
+            state.shared_end_used = true;
+        }
+    }
+
     fn lock(shared: &Arc<Mutex<Self>>) -> std::sync::MutexGuard<'_, Self> {
         shared
             .lock()
@@ -85,6 +95,18 @@ impl SpyLayer {
             inner,
             state: Arc::new(Mutex::new(SpyState::default())),
         }
+    }
+
+    /// Report one end as shared when the connection takes it from the layer.
+    pub fn with_shared_end(inner: MemoryLayer, stream: StreamId, side: StreamSide) -> Self {
+        let layer = Self::new(inner);
+        SpyState::lock(&layer.state).shared_end = Some((stream, side));
+        layer
+    }
+
+    /// Whether the connection attempted I/O or closed the shared end itself.
+    pub fn shared_end_used(&self) -> bool {
+        SpyState::lock(&self.state).shared_end_used
     }
 
     pub fn encoder_bytes(&self) -> Vec<u8> {
@@ -202,6 +224,7 @@ impl Write<()> for SpySendStream {
     {
         let this = host.get_pin_mut().get_mut();
         let id = this.inner.stream_id();
+        SpyState::record_use(&this.state, id, StreamSide::Send);
         let mut available = input.remaining();
         if this.is_uni {
             let mut state = SpyState::lock(&this.state);
@@ -292,16 +315,25 @@ impl Write<()> for SpySendStream {
     }
 }
 
+impl hatate_connection::IsExclusive for SpySendStream {
+    fn is_exclusive(&self) -> bool {
+        SpyState::lock(&self.state).shared_end != Some((self.stream_id(), StreamSide::Send))
+            && hatate_connection::IsExclusive::is_exclusive(&self.inner)
+    }
+}
+
 impl SendStream for SpySendStream {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()
     }
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
+        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Send);
         self.inner.finish()
     }
 
     fn reset(&mut self, code: ErrorCode) {
+        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Send);
         self.inner.reset(code);
     }
 }
@@ -317,6 +349,7 @@ family_receiver!(impl [] for SpyReceiveStream);
 
 impl SpyReceiveStream {
     fn should_delay(&self, cx: &Context<'_>) -> bool {
+        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Receive);
         if !self.is_uni || self.is_encoder != Some(true) {
             return false;
         }
@@ -417,12 +450,20 @@ impl Skip for SpyReceiveStream {
     }
 }
 
+impl hatate_connection::IsExclusive for SpyReceiveStream {
+    fn is_exclusive(&self) -> bool {
+        SpyState::lock(&self.state).shared_end != Some((self.stream_id(), StreamSide::Receive))
+            && hatate_connection::IsExclusive::is_exclusive(&self.inner)
+    }
+}
+
 impl ReceiveStream for SpyReceiveStream {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()
     }
 
     fn stop_sending(&mut self, code: ErrorCode) {
+        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Receive);
         self.inner.stop_sending(code);
     }
 }

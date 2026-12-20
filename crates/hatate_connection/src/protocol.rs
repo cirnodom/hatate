@@ -341,15 +341,12 @@ pub(crate) fn start_parts<T: ConnectionComposition>(
     }
 }
 
-/// A side of a request stream, as the protocol parts that track request
-/// streams are told of it ([`TrackRequestStreams`]). Not stable.
-#[doc(hidden)]
+/// A direction of a QUIC stream at this endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamSide {
-    /// The receiving part of the stream, which the application reads with
-    /// the reader of the stream.
+    /// This endpoint reads what its peer sends.
     Receive,
-    /// The sending part, which it writes with the writer.
+    /// This endpoint writes what its peer receives.
     Send,
 }
 

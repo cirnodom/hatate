@@ -504,6 +504,12 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_m
         }
     }
 
+    impl crate::IsExclusive for WriteZeroSendStream {
+        fn is_exclusive(&self) -> bool {
+            crate::IsExclusive::is_exclusive(&self.inner)
+        }
+    }
+
     impl SendStream for WriteZeroSendStream {
         fn stream_id(&self) -> StreamId {
             self.inner.stream_id()

@@ -326,6 +326,12 @@ impl nitori_io::Write<()> for TrickleSendStream {
     }
 }
 
+impl crate::IsExclusive for TrickleSendStream {
+    fn is_exclusive(&self) -> bool {
+        crate::IsExclusive::is_exclusive(&self.inner)
+    }
+}
+
 impl crate::quic::SendStream for TrickleSendStream {
     fn stream_id(&self) -> StreamId {
         self.inner.stream_id()

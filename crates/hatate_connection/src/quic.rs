@@ -24,6 +24,8 @@ use nitori_io::{Combine, Read, ReadChunk, Skip, Write};
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
+use crate::IsExclusive;
+
 /// The identifier of a QUIC stream ([RFC 9000 §2.1]).
 ///
 /// [RFC 9000 §2.1]: https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1
@@ -98,6 +100,14 @@ pub struct BidirectionalStream<R, W> {
 /// What waits is a future of its own, with its own waker, so any number of
 /// them may wait at once, on the same method or on different ones.
 ///
+/// # Ownership of stream ends
+///
+/// Opening or accepting a stream hands over exclusive access to each
+/// local end. The ends must pass [`IsExclusive`] on handover, before
+/// HTTP/3 reads, writes or dispatches the stream. A layer
+/// can share transport state without giving another handle access to the
+/// same direction. A protocol that takes over an end may share it later.
+///
 /// # Cancellation
 ///
 /// A future that accepts or opens a stream and is dropped before it gave the
@@ -122,10 +132,10 @@ pub trait QuicLayer: Clone + 'static {
     type Error: fmt::Debug;
     /// The receiving end of a stream the peer opened, unidirectional or
     /// bidirectional, and of a bidirectional stream this endpoint opened.
-    type ReceiveStream: ReceiveStream;
+    type ReceiveStream: ReceiveStream + IsExclusive;
     /// The sending end of a stream this endpoint opened, unidirectional or
     /// bidirectional, and of a bidirectional stream the peer opened.
-    type SendStream: SendStream;
+    type SendStream: SendStream + IsExclusive;
 
     /// The future of [`accept_unidirectional`](Self::accept_unidirectional).
     type AcceptUnidirectional<'a>: Future<Output = Result<Self::ReceiveStream, Self::Error>>
