@@ -46,7 +46,6 @@ use hatate_wire::{
     poisonable::Poisonable,
     stream::{FrameStream, FrameStreamParts},
 };
-use iku_semantics::method::Method;
 use nitori_codec::staged::MapIo;
 
 pub use data_stream::{DataFrames, DataFramesSource, DataStream, DataStreamReader, NextDataFrame};
@@ -60,14 +59,14 @@ pub(crate) use received::{ReceivedLineOf, StartOf};
 pub use released::ReleasedReceiveStream;
 
 use crate::{
-    ConnectionDriver, ConnectionHandle, LayerOf, SharedConnection,
+    Client, ConnectionHandle, LayerOf, RequestStreamRole, SharedConnection,
     codeless::{CodelessReceiveStream, StoppedOnDrop},
     error::StreamReadError,
     head::MalformedMessageError,
     message::{CancelOnDrop, connection_ended},
-    method_slot::MethodSlot,
     protocol::{ReadRequest, Selected, StreamSide},
     quic::{QuicLayer, ReceiveError, StreamId},
+    request_record::RequestRecord,
     state::RequestFrames,
 };
 use content::{Content, request_content, response_content};
@@ -215,10 +214,16 @@ pub(crate) const fn stop_on_drop(role: Role) -> ErrorCode {
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-pub struct RequestStreamReader<S: SharedConnection> {
+pub struct RequestStreamReader<S: SharedConnection, R: RequestStreamRole> {
+    stream: MessageReader<S>,
+    message: R::Incoming,
+}
+
+/// Stream state used by both roles, including the shared request record.
+struct MessageReader<S: SharedConnection> {
+    request: RequestRecord,
     connection: ConnectionHandle<S>,
     id: StreamId,
-    role: Role,
     /// What the reader has of the stream.
     input: Input<S::Composition>,
     stage: Stage,
@@ -226,18 +231,9 @@ pub struct RequestStreamReader<S: SharedConnection> {
     content: Content,
     /// The octets of the DATA frames so far, as their lengths say.
     received: u64,
-    /// The method of the request a client sent, which says whether the
-    /// response has content, when it is not learned from `method_slot`.
-    request_method: Option<Method>,
-    /// Where the method of the request is noted: the reader of a server notes
-    /// it for the writer of the response, and the reader of a client learns
-    /// it from the writer of the request.
-    method_slot: Option<MethodSlot>,
     /// A field section is being read: set while a read waits in one, so that
     /// a read dropped there is found.
     reading_section: bool,
-    /// The final response status code read on this stream (client only), if any.
-    final_response: Option<iku_semantics::status::StatusCode>,
     /// Tells the peer's QPACK encoder, when dropped, that the stream is no
     /// longer read; disarmed when the stream ended or the connection fails.
     cancellation: CancelOnDrop<S>,
@@ -250,39 +246,40 @@ pub struct RequestStreamReader<S: SharedConnection> {
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-impl<S: SharedConnection> Drop for RequestStreamReader<S> {
+impl<S: SharedConnection> Drop for MessageReader<S> {
     fn drop(&mut self) {
         if self.payload_truncated() {
             drop(self.fail_connection(Breach::Truncated));
         } else {
-            self.aborted();
+            let _ = self.aborted();
         }
     }
 }
 
 /// Includes independent receivers for this request, such as copies of
 /// its HTTP datagram receiver. The sending side is independent.
-impl<S: SharedConnection> crate::IsExclusive for RequestStreamReader<S> {
+impl<S: SharedConnection, R: RequestStreamRole> crate::IsExclusive for RequestStreamReader<S, R> {
     fn is_exclusive(&self) -> bool {
         crate::protocol::request_end_is_exclusive(
-            self.connection.shared(),
-            self.id,
+            self.stream.connection.shared(),
+            self.stream.id,
             StreamSide::Receive,
         )
     }
 }
 
-impl<S: SharedConnection> RequestStreamReader<S> {
+impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// The reader of the stream `id` for an endpoint in `role`, whose `frames`
     /// are at the first frame that the dispatch of the stream read, and
     /// whose receiving end stops the peer with [`stop_on_drop`] when dropped.
     pub(crate) fn new(
         shared: S,
         id: StreamId,
-        role: Role,
+        _role: R,
         frames: RequestFrames<S::Composition>,
+        request: RequestRecord,
     ) -> Self {
-        Self::with_input(shared, id, role, Input::First(frames))
+        Self::with_input(shared, id, request, Input::First(frames))
     }
 
     /// The reader of the stream `id` for an endpoint in `role`, which has
@@ -292,55 +289,50 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     pub(crate) fn unread(
         shared: S,
         id: StreamId,
-        role: Role,
+        _role: R,
         receive: <LayerOf<S::Choices> as QuicLayer>::ReceiveStream,
+        request: RequestRecord,
     ) -> Self {
-        let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), stop_on_drop(role));
-        Self::with_input(shared, id, role, Input::Unread(Poisonable::new(io)))
+        let io = StoppedOnDrop::new(CodelessReceiveStream::new(receive), stop_on_drop(R::ROLE));
+        Self::with_input(shared, id, request, Input::Unread(Poisonable::new(io)))
     }
 
-    fn with_input(shared: S, id: StreamId, role: Role, input: Input<S::Composition>) -> Self {
+    fn with_input(
+        shared: S,
+        id: StreamId,
+        request: RequestRecord,
+        input: Input<S::Composition>,
+    ) -> Self {
         Self {
-            cancellation: CancelOnDrop::new(shared.clone(), id),
-            connection: ConnectionHandle::new(shared),
-            id,
-            role,
-            input,
-            stage: Stage::Head,
-            content: Content::Message { announced: None },
-            received: 0,
-            request_method: None,
-            method_slot: None,
-            reading_section: false,
-            final_response: None,
+            message: R::Incoming::default(),
+            stream: MessageReader {
+                request,
+                cancellation: CancelOnDrop::new(shared.clone(), id),
+                connection: ConnectionHandle::new(shared),
+                id,
+                input,
+                stage: Stage::Head,
+                content: Content::Message { announced: None },
+                received: 0,
+                reading_section: false,
+            },
         }
     }
 
-    /// The reader that shares the method of the request with the writer of
-    /// the same stream, through `slot`: a server's reader notes it when it
-    /// reads the head of the request, and a client's reader takes it when it
-    /// reads the final response.
-    pub(crate) fn with_method_slot(mut self, slot: MethodSlot) -> Self {
-        self.method_slot = Some(slot);
-        self
-    }
-
-    pub(crate) fn shares_method_slot(&self, slot: &MethodSlot) -> bool {
-        self.method_slot
-            .as_ref()
-            .is_some_and(|own| own.same_request(slot))
+    pub(crate) fn shares_request(&self, slot: &RequestRecord) -> bool {
+        self.stream.request.same_request(slot)
     }
 
     /// The identifier of the request stream ([RFC 9114 §6.1]).
     ///
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
     pub const fn id(&self) -> StreamId {
-        self.id
+        self.stream.id
     }
 
     /// The connection handle of this request stream.
     pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
-        &self.connection
+        &self.stream.connection
     }
 
     /// Whether the reader is past the head of its message: a client's
@@ -349,14 +341,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// part that acts only before. Not stable.
     #[doc(hidden)]
     pub const fn past_head(&self) -> bool {
-        !matches!(self.stage, Stage::Head)
-    }
-
-    /// The final response status code read on this stream, if a client reader
-    /// has already read one. For extensions; not stable.
-    #[doc(hidden)]
-    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
-        self.final_response
+        !matches!(self.stream.stage, Stage::Head)
     }
 
     /// The next frame of the message, or `None` when the stream ended at a
@@ -408,6 +393,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Step::Headers(result) => Ok(Some(F::headers(result))),
             Step::Data => {
                 let frames = self
+                    .stream
                     .input
                     .frames_mut()
                     // invariant: a DATA frame was just given, which only a
@@ -428,19 +414,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn stop_sending(&mut self, code: ErrorCode) {
-        if !self.aborted() {
-            self.stop(code);
+        if self.stream.aborted().is_none() {
+            self.stream.stop(code);
         }
-    }
-
-    /// Stops the peer from sending on the stream with `code`, as
-    /// [`stop_sending`](Self::stop_sending) does.
-    fn stop(&mut self, code: ErrorCode) {
-        self.stage = Stage::Failed;
-        if let Some(io) = self.input.take_io() {
-            io.stop(code);
-        }
-        self.cancellation.cancel_now();
     }
 
     /// Gives the receiving end of the stream up, which the connection no
@@ -466,11 +442,23 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     pub fn into_stream(
         mut self,
     ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
-        self.take_stream()
+        self.stream.take_stream()
+    }
+}
+
+impl<S: SharedConnection> MessageReader<S> {
+    /// Stops the peer from sending on the stream with `code`, as
+    /// [`RequestStreamReader::stop_sending`] does.
+    fn stop(&mut self, code: ErrorCode) {
+        self.stage = Stage::Failed;
+        if let Some(io) = self.input.take_io() {
+            io.stop(code);
+        }
+        self.cancellation.cancel_now();
     }
 
     /// Gives the receiving end of the stream up, as
-    /// [`into_stream`](Self::into_stream) does, and keeps the reader, which
+    /// [`RequestStreamReader::into_stream`] does, and keeps the reader, which
     /// has no stream after it.
     fn take_stream(
         &mut self,
@@ -481,7 +469,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             drop(self.fail_connection(Breach::Truncated));
             return None;
         }
-        if self.aborted() {
+        if self.aborted().is_some() {
             return None;
         }
         self.cancellation.cancel_now();
@@ -499,13 +487,6 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             }
             Input::Gone => None,
         }
-    }
-
-    /// The reader of a client learns the method of the request, which says
-    /// whether the response has content.
-    #[cfg(test)]
-    pub(crate) fn set_request_method(&mut self, method: Method) {
-        self.request_method = Some(method);
     }
 
     /// What reading a field section failed with.
@@ -579,24 +560,13 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         }
     }
 
-    /// Whether a protocol part aborted the stream because an HTTP datagram
-    /// came for a request without datagram semantics ([RFC 9297 §2]): the
-    /// receiving part is stopped with H3_DATAGRAM_ERROR now, and the read
-    /// that asks fails.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    fn aborted(&mut self) -> bool {
-        let id = self.id;
-        if ConnectionDriver::<S::Composition>::TRACKS
-            && self
-                .connection
-                .shared()
-                .with(|driver| driver.take_stream_abort(id, StreamSide::Receive))
-        {
-            self.stop(hatate_wire_datagram::H3_DATAGRAM_ERROR);
-            return true;
-        }
-        false
+    /// Stop this direction once and let the requesting read report why.
+    fn aborted(&mut self) -> Option<crate::protocol::RequestAbort> {
+        let reason = self
+            .request
+            .pending_abort(self.connection.shared(), StreamSide::Receive)?;
+        self.stop(reason.code());
+        Some(reason)
     }
 
     /// An earlier read was dropped before it completed: the stream is given
@@ -609,5 +579,14 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         drop(self.input.take_io());
         self.cancellation.cancel_now();
         ReadRequestStreamError::Interrupted
+    }
+}
+
+impl<S: SharedConnection> RequestStreamReader<S, Client> {
+    /// The final response status code, once received. Informational responses
+    /// do not count. For extensions; not stable.
+    #[doc(hidden)]
+    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        self.message.final_response
     }
 }

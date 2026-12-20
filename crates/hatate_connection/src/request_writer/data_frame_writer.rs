@@ -23,7 +23,7 @@ use nitori_codec::Widen;
 use nitori_io::{Flush, WithPayload, Write, WriteUnit};
 use sakuya_var_int::{VarInt, VarIntField};
 
-use super::{RequestStreamWriter, WriteRequestStreamError};
+use super::{MessageWriter, RequestStreamWriter, WriteRequestStreamError};
 use crate::{
     LayerOf, SharedConnection,
     message::SendFailure,
@@ -42,7 +42,7 @@ type DataFrameError<S> = WriteRequestStreamError<SendErrorOf<S>>;
 type SendFamily<S> =
     <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family;
 
-impl<S: SharedConnection> RequestStreamWriter<S> {
+impl<S: SharedConnection, R: crate::RequestStreamRole> RequestStreamWriter<S, R> {
     /// The sink that writes each payload lent to it as one DATA frame,
     /// through this writer and with its checks ([`DataFrameWriter`]). It
     /// borrows the writer, and allocates nothing.
@@ -51,7 +51,9 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// with storage of the size of the largest payload to buffer the content
     /// in: see [the type](RequestStreamWriter#buffered-data-frames).
     pub const fn data_frame_writer(&mut self) -> DataFrameWriter<'_, S> {
-        DataFrameWriter { writer: self }
+        DataFrameWriter {
+            writer: &mut self.stream,
+        }
     }
 }
 
@@ -65,13 +67,13 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
 /// writer and has nothing to hand on, as the QUIC layer keeps nothing to be
 /// flushed. Both fail with [`WriteRequestStreamError`].
 pub struct DataFrameWriter<'a, S: SharedConnection> {
-    writer: &'a mut RequestStreamWriter<S>,
+    writer: &'a mut MessageWriter<S>,
 }
 
 impl<S: SharedConnection> core::fmt::Debug for DataFrameWriter<'_, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DataFrameWriter")
-            .field("id", &self.writer.id())
+            .field("id", &self.writer.id)
             .finish_non_exhaustive()
     }
 }
@@ -82,7 +84,7 @@ pub struct DataFramesSink<S>(PhantomData<fn(S) -> S>);
 
 /// The view of [`DataFramesSink`]: the writer, borrowed.
 pub struct DataFrameWriterView<'v, S: SharedConnection> {
-    writer: &'v mut RequestStreamWriter<S>,
+    pub(super) writer: &'v mut MessageWriter<S>,
 }
 
 impl<S: SharedConnection> ReceiverFamily for DataFramesSink<S> {
@@ -222,12 +224,12 @@ enum Stopped<W> {
     Stream(W),
 }
 
-impl<S: SharedConnection> RequestStreamWriter<S> {
+impl<S: SharedConnection> MessageWriter<S> {
     /// The checks of a flush: those of
     /// [`write_data`](Self::write_data) on the writer, before it writes.
     fn check_flush(&mut self) -> Result<(), DataFrameError<S>> {
-        if self.aborted() {
-            return Err(WriteRequestStreamError::DatagramWithoutSemantics);
+        if let Some(reason) = self.aborted() {
+            return Err(WriteRequestStreamError::aborted(reason));
         }
         if self.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
@@ -242,7 +244,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// [`send_data`](Self::send_data) does, and begins writing it.
     fn begin_data_frame(&mut self, length: usize) -> Result<DataFrameProgress, DataFrameError<S>> {
         self.check_flush()?;
-        self.checks.data(self.stage)?;
+        super::checks::data(self.stage)?;
         let wide = Widen::<u64>::widen(length);
         let encoded_length = VarInt::new(wide)
             .map_err(|_| WriteRequestStreamError::PayloadTooLong { length: wide })?;

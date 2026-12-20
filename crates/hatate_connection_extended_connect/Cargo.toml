@@ -14,7 +14,6 @@ iku_pseudo_headers_extended_connect.workspace = true
 iku_semantics.workspace = true
 iku_semantics_extended_connect.workspace = true
 bytes.workspace = true
-frunk_core.workspace = true
 hatate_wire.workspace = true
 nitori_driver.workspace = true
 

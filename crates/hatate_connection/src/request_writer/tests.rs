@@ -14,30 +14,30 @@ use iku_uri::{Authority, PathAndQuery, Scheme};
 
 use super::*;
 use crate::{
-    HeadersKind, ReadRequestStreamError, RequestPseudoHeaders,
-    method_slot::MethodSlot,
+    Client, HeadersKind, ReadRequestStreamError, RequestPseudoHeaders,
     request_reader::tests::{Rig, Seen, Shared, marked, read_frame},
+    request_record::RequestRecord,
     test_support::{
         MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream, MemoryWriteError,
     },
 };
 
-pub(crate) type Writer = RequestStreamWriter<Shared>;
+pub(crate) type Writer<R> = RequestStreamWriter<Shared, R>;
 /// The failure of a write of a request stream on the in-memory layer.
 pub(crate) type WriteError = WriteRequestStreamError<MemoryWriteError>;
 
 /// A writer of `role` on a stream the test opened, and the ends of the stream
 /// the peer holds: it reads what the writer wrote, and writes the other
 /// direction.
-pub(crate) struct Opened {
-    pub(crate) writer: Writer,
+pub(crate) struct Opened<R: RequestStreamRole> {
+    pub(crate) writer: Writer<R>,
     pub(crate) peer_receive: MemoryReceiveStream,
     pub(crate) _peer_send: MemorySendStream,
     /// The receiving end of the stream of this endpoint, which stays open.
     pub(crate) _receive: MemoryReceiveStream,
 }
 
-impl Opened {
+impl<R: RequestStreamRole> Opened<R> {
     /// What the peer has read since it last did.
     pub(crate) fn written(&self) -> Vec<u8> {
         self.peer_receive.read_available()
@@ -46,7 +46,11 @@ impl Opened {
 
 impl Rig {
     /// A writer of `role` on a new stream, sharing the method through `slot`.
-    pub(crate) fn writer_sharing(&mut self, role: Role, slot: Option<MethodSlot>) -> Opened {
+    pub(crate) fn writer_sharing<R: RequestStreamRole>(
+        &mut self,
+        role: R,
+        slot: RequestRecord,
+    ) -> Opened<R> {
         let MemoryBidirectionalStream { receive, send } = self.own.open_bidirectional();
         let peer = self
             .peer
@@ -61,8 +65,8 @@ impl Rig {
     }
 
     /// A writer of `role` on a new stream.
-    pub(crate) fn writer(&mut self, role: Role) -> Opened {
-        self.writer_sharing(role, None)
+    pub(crate) fn writer<R: RequestStreamRole>(&mut self, role: R) -> Opened<R> {
+        self.writer_sharing(role, RequestRecord::new())
     }
 }
 
@@ -132,7 +136,7 @@ pub(crate) fn data(bytes: &'static [u8]) -> nitori_call::DirectAccess<Bytes> {
 
 /// The frames of `bytes`, read by a reader of `role`, to the end of the
 /// stream.
-pub(crate) fn read_back(rig: &mut Rig, role: Role, bytes: &[u8]) -> Vec<Seen> {
+pub(crate) fn read_back<R: RequestStreamRole>(rig: &mut Rig, role: R, bytes: &[u8]) -> Vec<Seen> {
     let (mut reader, peer) = rig.reader_on(role, bytes);
     peer.end();
     let mut seen = Vec::new();

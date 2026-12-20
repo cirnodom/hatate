@@ -7,9 +7,9 @@ use common::{
 };
 use hatate_connection_web_transport::{DeclareSessionError, Session, SessionState};
 use hatate_wire::error_code::ErrorCode;
-use std::{mem::swap, pin::pin};
+use std::mem::swap;
 
-fn mismatched(request: Request<Wt>) -> Request<Wt> {
+fn mismatched<R: hatate_connection::RequestStreamRole>(request: Request<Wt, R>) -> Request<Wt, R> {
     assert!(!request.send.is_paired_with(&request.receive));
     let Err(DeclareSessionError::MismatchedRequest { request }) = Session::declare(request) else {
         panic!("expected a mismatched request")
@@ -18,7 +18,10 @@ fn mismatched(request: Request<Wt>) -> Request<Wt> {
 }
 
 // Both declarations must return the supplied ends, ready to pair again.
-fn cross_and_restore(mut a: Request<Wt>, mut b: Request<Wt>) -> (Request<Wt>, Request<Wt>) {
+fn cross_and_restore<R: hatate_connection::RequestStreamRole>(
+    mut a: Request<Wt, R>,
+    mut b: Request<Wt, R>,
+) -> (Request<Wt, R>, Request<Wt, R>) {
     swap(&mut a.receive, &mut b.receive);
     a = mismatched(a);
     b = mismatched(b);
@@ -37,40 +40,33 @@ fn equal_ids_and_methods_on_distinct_connections_do_not_pair() {
     assert_eq!(a.client.send.id(), b.client.receive.id());
     let (left, right) = cross_and_restore(a.client, b.client);
     let (first, second) = cross_and_restore(a.server, b.server);
-    let mut left = pin!(Session::declare(left).unwrap());
-    let mut right = pin!(Session::declare(right).unwrap());
-    let mut first = pin!(Session::declare(first).unwrap());
-    let mut second = pin!(Session::declare(second).unwrap());
-    write_response(&[&client, &server], first.as_mut(), response(200));
-    write_response(
-        &[&other_client, &other_server],
-        second.as_mut(),
-        response(403),
-    );
-    assert_eq!(read_response(&client, &server, left.as_mut()), 200);
-    assert_eq!(
-        read_response(&other_client, &other_server, right.as_mut()),
-        403
-    );
+    let mut left = Session::declare(left).unwrap();
+    let mut right = Session::declare(right).unwrap();
+    let mut first = Session::declare(first).unwrap();
+    let mut second = Session::declare(second).unwrap();
+    write_response(&[&client, &server], &mut first, response(200));
+    write_response(&[&other_client, &other_server], &mut second, response(403));
+    assert_eq!(read_response(&client, &server, &mut left), 200);
+    assert_eq!(read_response(&other_client, &other_server, &mut right), 403);
     assert_eq!(left.state(), SessionState::Established);
     assert_eq!(right.state(), SessionState::Rejected);
 }
 
 #[test]
-fn opposite_endpoints_of_the_same_stream_do_not_pair() {
+fn opposite_endpoints_have_the_same_id_but_different_roles() {
     let (client, server) = default_pair();
     let stream = request_streams(&client, &server, connect("/session"));
-    let (local, remote) = cross_and_restore(stream.client, stream.server);
-    let _client = Session::declare(local).unwrap();
-    let _server = Session::declare(remote).unwrap();
+    assert_eq!(stream.client.send.id(), stream.server.receive.id());
+    let _client: Session<_, hatate_connection::Client> = Session::declare(stream.client).unwrap();
+    let _server: Session<_, hatate_connection::Server> = Session::declare(stream.server).unwrap();
 }
 
 #[test]
 fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
     let (client, server) = default_pair();
     let active = request_streams(&client, &server, connect("/active"));
-    let mut local = pin!(Session::declare(active.client).unwrap());
-    let mut remote = pin!(Session::declare(active.server).unwrap());
+    let mut local = Session::declare(active.client).unwrap();
+    let mut remote = Session::declare(active.server).unwrap();
     let a = request_streams(&client, &server, connect("/a"));
     let b = request_streams(&client, &server, connect("/b"));
     assert_ne!(a.server.send.id(), b.server.receive.id());
@@ -78,8 +74,8 @@ fn a_mismatch_cannot_reset_other_requests_or_displace_the_declared_session() {
     let ends = [&client, &server];
     complete(&ends, a.send.write_headers(response(404))).unwrap();
     complete(&ends, b.send.write_headers(response(404))).unwrap();
-    write_response(&ends, remote.as_mut(), response(200));
-    assert_eq!(read_response(&client, &server, local.as_mut()), 200);
+    write_response(&ends, &mut remote, response(200));
+    assert_eq!(read_response(&client, &server, &mut local), 200);
     assert_eq!(remote.state(), SessionState::Established);
 }
 

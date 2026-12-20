@@ -246,14 +246,14 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M> TypedStream for ControlStream<L, I,
 mod tests {
     use super::*;
     use crate::{Part, Role, frame::GoawayId, stream::FrameStreamParts, test_support::PacedSlice};
-    use frunk_core::HList;
     use nitori_call::__private::run_sync;
+    use nitori_hetero::List;
     use nitori_io::Value;
     use sakuya_var_int::VarIntField;
 
     #[test]
     fn control_frames_advance_on_a_receiver() {
-        type Parts = HList![Part];
+        type Parts = List![Part];
         // SETTINGS, a reserved frame, GOAWAY 4, then EOF.
         let bytes = [0x04, 0x00, 0x21, 0x01, 0xaa, 0x07, 0x01, 0x04];
         let mut io = Poisonable::new(CriticalStream::new(PacedSlice::new(&bytes)));

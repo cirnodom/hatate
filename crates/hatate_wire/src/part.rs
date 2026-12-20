@@ -9,8 +9,8 @@ use crate::{
     stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
     stream_type::StreamTypePart,
 };
-use frunk_core::HList;
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
+use nitori_hetero::List;
 use sakuya_var_int::VarInt;
 
 /// The part of RFC 9114: its frame types, its settings and QPACK's, its
@@ -46,7 +46,7 @@ impl FramePartOn<PushStreamKind> for Part {
 }
 
 impl SettingsPart for Part {
-    type Settings = HList![
+    type Settings = List![
         QpackMaxTableCapacity,
         MaxFieldSectionSize,
         QpackBlockedStreams

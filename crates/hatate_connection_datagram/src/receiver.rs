@@ -2,7 +2,7 @@
 use core::future::{Future, poll_fn};
 
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamReader,
+    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamReader, RequestStreamRole,
     protocol::StreamSide,
     quic::{DatagramLayer, StreamId},
 };
@@ -13,6 +13,8 @@ use crate::{
     connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams},
     ownership::{Acquisition, Share},
 };
+
+pub mod delivery;
 
 /// Takes the receiver of HTTP datagrams of a request stream from its reader.
 pub trait DatagramReceiveExt<S: DatagramConnection> {
@@ -44,7 +46,9 @@ pub trait DatagramReceiveExt<S: DatagramConnection> {
         Self: Sized;
 }
 
-impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
+impl<S: DatagramConnection, R: RequestStreamRole> DatagramReceiveExt<S>
+    for RequestStreamReader<S, R>
+{
     fn datagram_receiver(&self) -> Result<DatagramReceiver<S>, NoDatagramSemanticsError> {
         DatagramReceiver::acquire(self, Acquisition::Copy)
     }
@@ -61,7 +65,7 @@ impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
 
 impl<S: DatagramConnection> DatagramReceiver<S> {
     fn acquire(
-        reader: &RequestStreamReader<S>,
+        reader: &RequestStreamReader<S, impl RequestStreamRole>,
         how: Acquisition,
     ) -> Result<Self, NoDatagramSemanticsError> {
         let connection = reader.connection_handle();

@@ -30,8 +30,8 @@ use crate::{
     error::{ConnectionEnd, ConnectionEndedError, ConnectionError, SendGoawayError},
     peer::{__nitori_CallKind_PeerStream, PeerStream},
     protocol::{
-        PartDriverArgs, PartListStart, PartLocals, SettingList, StartedParts, StreamSide,
-        TrackRequestStreams, start_parts,
+        FinalResponse, PartDriverArgs, PartListStart, PartLocals, RequestAbort, SettingList,
+        StartedParts, StreamSide, TrackRequestStreams, start_parts,
     },
     qpack_table::{QpackTables, QpackTablesOf},
     quic::{QuicLayer, StreamId},
@@ -427,16 +427,17 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         stream: StreamId,
         side: StreamSide,
         status: iku_semantics::status::StatusCode,
-    ) -> bool {
-        Self::TRACKS
-            && <T::Protocol as TrackRequestStreams<T>>::final_response(self, stream, side, status)
-    }
-
-    /// Whether a protocol part aborted `side` of the request stream `stream`
-    /// for its reader or writer to carry out
-    /// ([`TrackRequestStreams::take_abort`]).
-    pub(crate) fn take_stream_abort(&mut self, stream: StreamId, side: StreamSide) -> bool {
-        Self::TRACKS && <T::Protocol as TrackRequestStreams<T>>::take_abort(self, stream, side)
+        request: &crate::request_record::RequestRecord,
+    ) -> Option<RequestAbort> {
+        <T::Protocol as TrackRequestStreams<T>>::final_response(
+            self,
+            FinalResponse {
+                stream,
+                side,
+                status,
+                request,
+            },
+        )
     }
 
     /// The role of this endpoint.

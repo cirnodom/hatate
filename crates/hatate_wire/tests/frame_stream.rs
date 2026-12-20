@@ -8,7 +8,6 @@ mod common;
 mod host_failure;
 
 use common::{Ty, known, read_some, run, ty};
-use frunk_core::HList;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -32,6 +31,7 @@ use hatate_wire::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{DecodeFrom as _, Encode as _, payload::Buffered};
+use nitori_hetero::List;
 use nitori_io::{Read, Skip, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -42,7 +42,7 @@ fn var_int(value: u64, width: VarIntWidth) -> Vec<u8> {
     bytes[..len].to_vec()
 }
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 hatate_wire::assert_claims_valid!(Parts);
 
 /// What was seen of one frame: its type, and the payload bytes read.

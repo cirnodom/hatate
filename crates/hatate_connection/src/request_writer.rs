@@ -23,6 +23,7 @@
 //! [RFC 9114 §4.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.2
 //! [RFC 9114 §4.3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3
 mod checks;
+mod data;
 mod data_frame_writer;
 mod error;
 pub mod frame;
@@ -31,32 +32,25 @@ mod headers;
 mod tests;
 
 use hatate_wire::{
-    Role,
     error_code::ErrorCode,
-    frame::{
-        Frame, Http3FrameType, NewFrameError,
-        codec::{
-            EncodeFrameError,
-            length_check::{FramePayloadSink, PayloadWriteLimit},
-        },
-    },
+    frame::codec::length_check::{FramePayloadSink, PayloadWriteLimit},
 };
 use nitori_call::{IntoReceiverAccess, ProvideAccess, Receiver, ReceiverAccess, ReceiverSlot};
-use nitori_codec::{EncodeInto, Widen, host::EncodeHostExt as _};
+use nitori_codec::{EncodeInto, Widen};
 use nitori_io::{AtEnd, ExactLen, calls::WriteAllError};
 use sakuya_var_int::stream::WriteVarIntError;
 
+use checks::Stage;
 pub(crate) use checks::method_class;
-use checks::{Checks, Stage};
 pub use data_frame_writer::{DataFrameWriter, DataFramesSink, WriteDataFrame};
 pub use error::{ConnectionSpecificFieldName, FinishRequestStreamError, WriteRequestStreamError};
 
 use crate::{
-    ConnectionDriver, ConnectionHandle, Headers, LayerOf, PseudoHeaders, SharedConnection,
+    ConnectionHandle, Headers, LayerOf, PseudoHeaders, RequestStreamRole, Server, SharedConnection,
     message::{SendEnd, SendFailure},
-    method_slot::{MethodClass, MethodSlot},
     protocol::StreamSide,
     quic::{QuicLayer, SendError, SendStream, StreamId},
+    request_record::{MethodClass, RequestRecord},
 };
 
 /// Why writing an integer failed, as a failure of writing to the sending end.
@@ -199,57 +193,53 @@ pub type DataPayloadSink<'s, 'a, S> = FramePayloadSink<
 /// [RFC 9114 §4.5]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5
 /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-pub struct RequestStreamWriter<S: SharedConnection> {
+pub struct RequestStreamWriter<S: SharedConnection, R: RequestStreamRole> {
+    stream: MessageWriter<S>,
+    message: R::Outgoing,
+}
+
+/// DATA and finishing the stream depend on the message stage alone.
+struct MessageWriter<S: SharedConnection> {
     connection: ConnectionHandle<S>,
     id: StreamId,
-    role: Role,
     /// The sending end of the stream, until the stream is given up.
     send: SendEnd<S>,
-    checks: Checks,
     stage: Stage,
-    /// Where the method of the request is noted: a client notes it for the
-    /// reader of the response, and a server learns it from the reader of the
-    /// request.
-    method: Option<MethodSlot>,
-    /// The final response status code taken by this writer (server only), if any.
-    final_response: Option<iku_semantics::status::StatusCode>,
 }
 
 /// Includes independent senders for this request, such as copies of
 /// its HTTP datagram sender. The receiving side is independent.
-impl<S: SharedConnection> crate::IsExclusive for RequestStreamWriter<S> {
+impl<S: SharedConnection, R: RequestStreamRole> crate::IsExclusive for RequestStreamWriter<S, R> {
     fn is_exclusive(&self) -> bool {
         crate::protocol::request_end_is_exclusive(
-            self.connection.shared(),
-            self.id,
+            self.stream.connection.shared(),
+            self.stream.id,
             StreamSide::Send,
         )
     }
 }
 
-impl<S: SharedConnection> RequestStreamWriter<S> {
+impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     /// The writer of the stream `send` is the sending end of, for an
     /// endpoint in `role`.
     ///
-    /// `method` is shared with the reader of the same stream, if it is
-    /// built with one: a client's writer notes the method of the request in
-    /// it, and a server's writer reads it.
+    /// The two ends share the method of the request. A client's writer
+    /// publishes it, and a server's writer reads it.
     pub(crate) fn new(
         shared: S,
         send: <LayerOf<S::Choices> as QuicLayer>::SendStream,
-        role: Role,
-        method: Option<MethodSlot>,
+        _role: R,
+        request: RequestRecord,
     ) -> Self {
         let id = send.stream_id();
         Self {
-            send: SendEnd::new(send, &shared),
-            connection: ConnectionHandle::new(shared),
-            id,
-            role,
-            checks: Checks::new(role),
-            stage: Stage::Head,
-            method,
-            final_response: None,
+            message: R::Outgoing::default(),
+            stream: MessageWriter {
+                send: SendEnd::new(send, &shared, request),
+                connection: ConnectionHandle::new(shared),
+                id,
+                stage: Stage::Head,
+            },
         }
     }
 
@@ -257,7 +247,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     ///
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
     pub const fn id(&self) -> StreamId {
-        self.id
+        self.stream.id
     }
 
     /// Whether this writer and `reader` were returned together by one call to
@@ -266,17 +256,27 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// The stream identifiers must match, and the ends must share the same
     /// request at this endpoint. Different connections can use the same
     /// stream identifier, even for requests with the same method.
-    pub fn is_paired_with(&self, reader: &crate::RequestStreamReader<S>) -> bool {
-        self.id == reader.id()
-            && self
-                .method
-                .as_ref()
-                .is_some_and(|slot| reader.shares_method_slot(slot))
+    ///
+    /// Ends from opposite roles cannot form a pair.
+    ///
+    /// ```compile_fail,E0308
+    /// use hatate_connection::{
+    ///     Client, RequestStreamReader, RequestStreamWriter, Server, SharedConnection,
+    /// };
+    /// fn pair<S: SharedConnection>(
+    ///     writer: &RequestStreamWriter<S, Client>,
+    ///     reader: &RequestStreamReader<S, Server>,
+    /// ) -> bool {
+    ///     writer.is_paired_with(reader)
+    /// }
+    /// ```
+    pub fn is_paired_with(&self, reader: &crate::RequestStreamReader<S, R>) -> bool {
+        self.stream.id == reader.id() && reader.shares_request(&self.stream.send.request)
     }
 
     /// The connection handle of this request stream.
     pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
-        &self.connection
+        &self.stream.connection
     }
 
     /// Whether the writer is past the head of its message: a server's
@@ -284,14 +284,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// request. For a protocol part that acts only before. Not stable.
     #[doc(hidden)]
     pub fn past_head(&self) -> bool {
-        self.stage != Stage::Head
-    }
-
-    /// The final response status code taken by this writer, if a server writer
-    /// has already reached one. For extensions; not stable.
-    #[doc(hidden)]
-    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
-        self.final_response
+        self.stream.stage != Stage::Head
     }
 
     /// Whether the request of the stream is an extended CONNECT request
@@ -303,31 +296,7 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
     #[doc(hidden)]
     pub fn request_is_extended_connect(&self) -> bool {
-        self.method.as_ref().and_then(MethodSlot::get) == Some(MethodClass::ExtendedConnect)
-    }
-
-    /// Whether the stream was aborted because an HTTP datagram came for a
-    /// request without datagram semantics ([RFC 9297 §2]), which only a
-    /// protocol part that tracks the request streams does: the sending part
-    /// is reset with H3_DATAGRAM_ERROR now, if it was not before, and the
-    /// operation that asks fails.
-    ///
-    /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    fn aborted(&mut self) -> bool {
-        if self.send.aborted() {
-            return true;
-        }
-        let id = self.id;
-        if ConnectionDriver::<S::Composition>::TRACKS
-            && self
-                .connection
-                .shared()
-                .with(|driver| driver.take_stream_abort(id, StreamSide::Send))
-        {
-            self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
-            return true;
-        }
-        false
+        self.stream.send.request.get() == Some(MethodClass::ExtendedConnect)
     }
 
     /// Writes one [`frame::Headers`] or [`frame::Data`] on this stream.
@@ -395,68 +364,6 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         self.write_frame(frame::Data(payload)).await
     }
 
-    async fn send_data<P, O, E>(
-        &mut self,
-        payload: P,
-    ) -> Result<
-        (),
-        WriteRequestStreamError<
-            SendError<LayerOf<S::Choices>>,
-            <P::AccessFamily as AtEnd>::RemainderError,
-            E,
-        >,
-    >
-    where
-        P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
-        for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
-    {
-        if self.aborted() {
-            return Err(WriteRequestStreamError::DatagramWithoutSemantics);
-        }
-        if self.send.abandoned() {
-            return Err(WriteRequestStreamError::Interrupted);
-        }
-        if let Some(ended) = crate::message::connection_ended(self.connection.shared()) {
-            return Err(ended.into());
-        }
-        self.checks.data(self.stage)?;
-        let frame = Frame::new_async(Http3FrameType::Data, payload)
-            .await
-            .map_err(|error| match error {
-                NewFrameError::Length { source } => {
-                    WriteRequestStreamError::PayloadLengthUnknown { source }
-                }
-                NewFrameError::TooLong { length } => {
-                    WriteRequestStreamError::PayloadTooLong { length }
-                }
-                // invariant: DATA is a type of HTTP/3, not of HTTP/2.
-                NewFrameError::Http2Type { .. } => {
-                    unreachable!("DATA is not a frame type of HTTP/2")
-                }
-            })?;
-        let stream = self.send.begin().map_err(|failure| {
-            failure.into_error::<_, WriteRequestStreamError<_, _, E>>(self.connection.shared())
-        })?;
-        match stream.encode_unpin(frame).await {
-            Ok(_) => {
-                self.send.complete();
-                Ok(())
-            }
-            Err(EncodeFrameError::Type { source } | EncodeFrameError::Length { source }) => {
-                // The stream cannot be written any more.
-                self.send.complete();
-                Err(var_int_failure(source)
-                    .into_error::<_, WriteRequestStreamError<_, _, E>>(self.connection.shared()))
-            }
-            Err(EncodeFrameError::ShortPayload { source }) => {
-                Err(WriteRequestStreamError::PayloadLength { source })
-            }
-            Err(EncodeFrameError::Payload { source }) => {
-                Err(WriteRequestStreamError::Payload { source })
-            }
-        }
-    }
-
     /// Ends the message: the stream is finished, and the peer reads it to its
     /// end ([RFC 9114 §4.1]).
     ///
@@ -478,15 +385,15 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     pub fn finish(
         mut self,
     ) -> Result<(), FinishRequestStreamError<SendError<LayerOf<S::Choices>>>> {
-        if self.aborted() {
-            return Err(FinishRequestStreamError::DatagramWithoutSemantics);
+        if let Some(reason) = self.stream.aborted() {
+            return Err(FinishRequestStreamError::aborted(reason));
         }
-        let Self {
+        let MessageWriter {
             connection,
             send,
             stage,
             ..
-        } = self;
+        } = self.stream;
         if send.abandoned() {
             return Err(FinishRequestStreamError::Interrupted);
         }
@@ -508,8 +415,8 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn reset(mut self, code: ErrorCode) {
         // An aborted end is reset already, and is not reset again.
-        self.aborted();
-        self.send.reset(code);
+        let _ = self.stream.aborted();
+        self.stream.send.reset(code);
     }
 
     /// Gives the sending end up as it is, which the connection no longer
@@ -523,11 +430,55 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn into_send_stream(mut self) -> <LayerOf<S::Choices> as QuicLayer>::SendStream {
-        self.aborted();
-        self.send
+        let _ = self.stream.aborted();
+        self.stream
+            .send
             .into_stream()
             // invariant: the stream is taken by the methods that consume the
             // writer, and this is another one.
             .expect("a writer that is not consumed has its stream")
+    }
+}
+
+impl<S: SharedConnection> RequestStreamWriter<S, Server> {
+    /// The final response status code accepted for writing, even when its
+    /// HEADERS frame is not complete. For extensions; not stable.
+    #[doc(hidden)]
+    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        self.message.final_response
+    }
+}
+
+impl<S: SharedConnection> MessageWriter<S> {
+    /// Execute an outstanding abort, or repeat the earlier failure
+    /// without resetting this direction again.
+    fn aborted(&mut self) -> Option<crate::protocol::RequestAbort> {
+        if let Some(reason) = self.send.aborted() {
+            return Some(reason);
+        }
+        let reason = self
+            .send
+            .request
+            .pending_abort(self.connection.shared(), StreamSide::Send)?;
+        self.send.abort(reason);
+        Some(reason)
+    }
+
+    async fn send_data<P, O, E>(
+        &mut self,
+        payload: P,
+    ) -> Result<
+        (),
+        WriteRequestStreamError<
+            SendError<LayerOf<S::Choices>>,
+            <P::AccessFamily as AtEnd>::RemainderError,
+            E,
+        >,
+    >
+    where
+        P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
+        for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+    {
+        data::send_data(self, payload).await.map(drop)
     }
 }

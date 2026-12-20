@@ -5,7 +5,7 @@ use super::*;
 fn the_first_frame_is_handed_out_and_the_frames_follow() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"hello"), trailers(&[("x-t", "v")])].concat();
-    let (mut reader, peer) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, peer) = rig.reader_on(Server, &bytes);
     peer.end();
     let (method, path) = expect_request(rig.run(read_frame(&mut reader)).unwrap());
     assert_eq!((method, path.as_slice()), (Method::GET, &b"/"[..]));
@@ -45,7 +45,7 @@ fn the_authority_of_a_request_is_the_one_its_authority_pseudo_header_field_had()
         (get(), true, false),
     ] {
         let mut rig = Rig::new();
-        let (mut reader, _peer) = rig.reader_on(Role::Server, &bytes);
+        let (mut reader, _peer) = rig.reader_on(Server, &bytes);
         let Seen::Headers(Headers {
             pseudo:
                 PseudoHeaders::Request(RequestPseudoHeaders::Standard {
@@ -81,7 +81,7 @@ fn reserved_and_unknown_frames_are_skipped_whether_first_or_between() {
         data_frame(b"cd"),
     ]
     .concat();
-    let (mut reader, peer) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, peer) = rig.reader_on(Server, &bytes);
     peer.end();
     let (method, _) = expect_request(rig.run(read_frame(&mut reader)).unwrap());
     assert_eq!(method, Method::GET);
@@ -100,7 +100,7 @@ fn reserved_and_unknown_frames_are_skipped_whether_first_or_between() {
 fn what_is_left_of_a_payload_is_skipped_by_the_next_frame() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"abcdef"), data_frame(b"xyz")].concat();
-    let (mut reader, peer) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, peer) = rig.reader_on(Server, &bytes);
     peer.end();
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
@@ -136,7 +136,7 @@ fn a_stream_that_ends_inside_a_frame_fails_the_connection() {
         [get(), vec![0x01, 0x20, 0x00, 0x00]].concat(),
     ] {
         let mut rig = Rig::new();
-        let (mut reader, peer) = rig.reader_on(Role::Server, &tail);
+        let (mut reader, peer) = rig.reader_on(Server, &tail);
         peer.end();
         rig.run(read_frame(&mut reader)).unwrap();
         let error = rig.run(async {
@@ -163,7 +163,7 @@ fn a_stream_that_ends_inside_a_frame_fails_the_connection() {
 
 /// A reader whose application read the DATA payload of a stream that ended
 /// inside it to the failure, which the payload reports to it.
-fn read_to_truncation(rig: &mut Rig, reader: &mut Reader) {
+fn read_to_truncation(rig: &mut Rig, reader: &mut Reader<Server>) {
     rig.run(async {
         let Some(RequestStreamFrame::Data(Data(mut payload))) =
             reader.next_frame::<RequestStreamFrame<_>>().await.unwrap()
@@ -189,10 +189,7 @@ fn read_to_truncation(rig: &mut Rig, reader: &mut Reader) {
 #[test]
 fn a_payload_the_application_read_to_its_truncation_fails_the_connection_at_the_next_read() {
     let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(
-        Role::Server,
-        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
-    );
+    let (mut reader, peer) = rig.reader_on(Server, &[get(), vec![0x00, 0x05, b'h', b'e']].concat());
     peer.end();
     rig.run(read_frame(&mut reader)).unwrap();
     read_to_truncation(&mut rig, &mut reader);
@@ -218,10 +215,7 @@ fn a_payload_the_application_read_to_its_truncation_fails_the_connection_at_the_
 #[test]
 fn a_reader_dropped_after_its_payload_was_read_to_its_truncation_fails_the_connection() {
     let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(
-        Role::Server,
-        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
-    );
+    let (mut reader, peer) = rig.reader_on(Server, &[get(), vec![0x00, 0x05, b'h', b'e']].concat());
     peer.end();
     rig.run(read_frame(&mut reader)).unwrap();
     read_to_truncation(&mut rig, &mut reader);
@@ -240,10 +234,7 @@ fn a_reader_dropped_after_its_payload_was_read_to_its_truncation_fails_the_conne
 #[test]
 fn a_stream_given_up_after_its_payload_was_read_to_its_truncation_fails_the_connection() {
     let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(
-        Role::Server,
-        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
-    );
+    let (mut reader, peer) = rig.reader_on(Server, &[get(), vec![0x00, 0x05, b'h', b'e']].concat());
     peer.end();
     rig.run(read_frame(&mut reader)).unwrap();
     read_to_truncation(&mut rig, &mut reader);
@@ -255,7 +246,7 @@ fn a_stream_given_up_after_its_payload_was_read_to_its_truncation_fails_the_conn
 #[test]
 fn a_stream_the_peer_reset_is_a_failure_of_the_stream_and_no_more_is_read() {
     let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(Role::Server, &[get(), vec![0x00, 0x05]].concat());
+    let (mut reader, peer) = rig.reader_on(Server, &[get(), vec![0x00, 0x05]].concat());
     rig.run(read_frame(&mut reader)).unwrap();
     peer.fail_transport(ErrorCode::H3_INTERNAL_ERROR);
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
@@ -278,7 +269,7 @@ fn a_stream_the_peer_reset_gives_the_code_of_the_peer_through_the_source() {
     use crate::{error::StreamReadError, quic::SendStream as _};
 
     let mut rig = Rig::new();
-    let (mut reader, mut peer) = rig.reader_on(Role::Client, &response("200", &[]));
+    let (mut reader, mut peer) = rig.reader_on(Client, &response("200", &[]));
     rig.run(read_frame(&mut reader)).unwrap();
     // A server that turns the request away resets the stream with the code
     // that says it may be tried again (RFC 9114 §4.1.1).
@@ -307,10 +298,8 @@ fn a_stream_the_peer_reset_inside_a_payload_gives_the_code_of_the_peer_through_t
     use crate::{error::StreamReadError, quic::SendStream as _};
 
     let mut rig = Rig::new();
-    let (mut reader, mut peer) = rig.reader_on(
-        Role::Server,
-        &[get(), vec![0x00, 0x05, b'h', b'e']].concat(),
-    );
+    let (mut reader, mut peer) =
+        rig.reader_on(Server, &[get(), vec![0x00, 0x05, b'h', b'e']].concat());
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
         let Some(RequestStreamFrame::Data(Data(mut payload))) =

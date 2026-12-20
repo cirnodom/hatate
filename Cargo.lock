@@ -9,12 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "frunk_core"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bd3c9ba2e323e8b19e77f15873f60974a7d82f89b80e50c53be44b8b92927c1"
-
-[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -42,7 +36,6 @@ name = "hatate_connection"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "frunk_core",
  "hatate_connection",
  "hatate_qpack",
  "hatate_wire",
@@ -69,7 +62,6 @@ name = "hatate_connection_datagram"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "frunk_core",
  "hatate_connection",
  "hatate_connection_extended_connect",
  "hatate_wire",
@@ -88,7 +80,6 @@ name = "hatate_connection_extended_connect"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "frunk_core",
  "hatate_connection",
  "hatate_qpack",
  "hatate_wire",
@@ -107,7 +98,6 @@ name = "hatate_connection_web_transport"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "frunk_core",
  "hatate_connection",
  "hatate_connection_datagram",
  "hatate_connection_extended_connect",
@@ -126,6 +116,7 @@ dependencies = [
  "nitori_codec",
  "nitori_driver",
  "nitori_io",
+ "nitori_sync",
  "pin-project-lite",
  "sakuya_var_int",
  "snafu",
@@ -150,12 +141,12 @@ name = "hatate_wire"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "frunk_core",
  "hatate_qpack",
  "hatate_wire",
  "hatate_wire_qpack",
  "nitori_call",
  "nitori_codec",
+ "nitori_hetero",
  "nitori_io",
  "pin-project-lite",
  "sakuya_var_int",
@@ -167,12 +158,12 @@ name = "hatate_wire_datagram"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "frunk_core",
  "hatate_wire",
  "hatate_wire_extended_connect",
  "hatate_wire_qpack",
  "nitori_call",
  "nitori_codec",
+ "nitori_hetero",
  "nitori_io",
  "sakuya_var_int",
  "snafu",
@@ -182,9 +173,9 @@ dependencies = [
 name = "hatate_wire_extended_connect"
 version = "0.0.0"
 dependencies = [
- "frunk_core",
  "hatate_wire",
  "nitori_call",
+ "nitori_hetero",
  "nitori_io",
  "sakuya_var_int",
  "snafu",
@@ -208,13 +199,13 @@ dependencies = [
 name = "hatate_wire_web_transport"
 version = "0.0.0"
 dependencies = [
- "frunk_core",
  "hatate_wire",
  "hatate_wire_datagram",
  "hatate_wire_extended_connect",
  "hatate_wire_qpack",
  "nitori_call",
  "nitori_codec",
+ "nitori_hetero",
  "nitori_io",
  "sakuya_var_int",
  "snafu",

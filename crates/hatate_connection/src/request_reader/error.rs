@@ -167,6 +167,16 @@ pub enum ReadRequestStreamError<E> {
 /// stream with ([`Incomplete`](ReadRequestStreamError::Incomplete)); none for
 /// a failure of the stream itself, a connection that ended, and a reader that
 /// reads no more.
+impl<E> ReadRequestStreamError<E> {
+    pub(super) fn aborted(reason: crate::protocol::RequestAbort) -> Self {
+        match reason {
+            crate::protocol::RequestAbort::DatagramWithoutSemantics => {
+                Self::DatagramWithoutSemantics
+            }
+        }
+    }
+}
+
 impl<E> ErrorCodeOf<ErrorCode> for ReadRequestStreamError<E> {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {

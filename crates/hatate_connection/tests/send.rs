@@ -15,9 +15,9 @@ use std::{
 use bytes::{Buf as _, Bytes};
 use common::{request_headers, response_headers};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DynamicTablePolicy, Headers,
-    InsertCandidate, LayerChoices, QpackConfig, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter, SharedConnectionDriver,
+    Client, ConnectionConfig, ConnectionDriver, ConnectionHandle, Data, DynamicTablePolicy,
+    Headers, InsertCandidate, LayerChoices, QpackConfig, RequestStreamFrame, RequestStreamReader,
+    RequestStreamRole, RequestStreamWriter, Server, SharedConnectionDriver,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
@@ -30,8 +30,8 @@ use sakuya_var_int::VarInt;
 fn assert_send<T: Send>(_: &T) {}
 
 type Shared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-type Reader = RequestStreamReader<Shared>;
-type Writer = RequestStreamWriter<Shared>;
+type Reader<R> = RequestStreamReader<Shared, R>;
+type Writer<R> = RequestStreamWriter<Shared, R>;
 
 #[derive(Clone, Default)]
 struct CustomSendPolicy {
@@ -49,8 +49,8 @@ impl DynamicTablePolicy for CustomSendPolicy {
 }
 
 type CustomShared = Arc<Mutex<ConnectionDriver<LayerChoices<MemoryLayer, CustomSendPolicy>>>>;
-type CustomReader = RequestStreamReader<CustomShared>;
-type CustomWriter = RequestStreamWriter<CustomShared>;
+type CustomReader<R> = RequestStreamReader<CustomShared, R>;
+type CustomWriter<R> = RequestStreamWriter<CustomShared, R>;
 
 #[test]
 fn the_driver_of_a_connection_is_send() {
@@ -74,7 +74,7 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
     assert_send(&handle.open_request());
 
     // The ends of a stream, and what they do.
-    fn takes_ends(stream: BidirectionalStream<Reader, Writer>) {
+    fn takes_ends<R: RequestStreamRole>(stream: BidirectionalStream<Reader<R>, Writer<R>>) {
         let BidirectionalStream {
             receive: mut reader,
             send: mut writer,
@@ -96,11 +96,13 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
             chunk_maximum: core::num::NonZeroUsize::MIN,
         }));
     }
-    let _ = takes_ends;
+    let _ = (takes_ends::<Client>, takes_ends::<Server>);
 
     // The reader of the data stream, the buffer of DATA frames, and what
     // they do.
-    fn takes_data_stream_ends(stream: BidirectionalStream<Reader, Writer>) {
+    fn takes_data_stream_ends<R: RequestStreamRole>(
+        stream: BidirectionalStream<Reader<R>, Writer<R>>,
+    ) {
         let BidirectionalStream {
             receive: reader,
             send: mut writer,
@@ -118,7 +120,10 @@ fn what_a_handle_gives_is_send_when_the_connection_is_shared_with_a_mutex() {
         assert_send(&buffer.as_mut().write_all(&b"payload"[..], ()));
         assert_send(&buffer.as_mut().flush());
     }
-    let _ = takes_data_stream_ends;
+    let _ = (
+        takes_data_stream_ends::<Client>,
+        takes_data_stream_ends::<Server>,
+    );
 }
 
 /// Polls `task` and the driver of the connection on this thread until the
@@ -151,7 +156,7 @@ fn block_on<T>(driver: &mut SharedConnectionDriver<Shared>, task: impl Future<Ou
     }
 }
 
-async fn read_to_end(reader: &mut Reader) -> (Vec<Headers>, Vec<u8>) {
+async fn read_to_end<R: RequestStreamRole>(reader: &mut Reader<R>) -> (Vec<Headers>, Vec<u8>) {
     let mut heads = Vec::new();
     let mut content = Vec::new();
     while let Some(frame) = reader.next_frame::<RequestStreamFrame<_>>().await.unwrap() {
@@ -275,7 +280,9 @@ fn connection_with_config_and_custom_send_policy_is_send() {
     assert_send(&handle.accept_request());
     assert_send(&handle.open_request());
 
-    fn takes_custom_ends(stream: BidirectionalStream<CustomReader, CustomWriter>) {
+    fn takes_custom_ends<R: RequestStreamRole>(
+        stream: BidirectionalStream<CustomReader<R>, CustomWriter<R>>,
+    ) {
         let BidirectionalStream {
             receive: mut reader,
             send: mut writer,
@@ -297,5 +304,5 @@ fn connection_with_config_and_custom_send_policy_is_send() {
             chunk_maximum: core::num::NonZeroUsize::MIN,
         }));
     }
-    let _ = takes_custom_ends;
+    let _ = (takes_custom_ends::<Client>, takes_custom_ends::<Server>);
 }

@@ -2,7 +2,7 @@
 //! why one could not be sent ([`SendHttpDatagramError`]).
 use bytes::{Bytes, BytesMut};
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamWriter,
+    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamRole, RequestStreamWriter,
     error::ConnectionEndedError,
     protocol::StreamSide,
     quic::{DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError, StreamId},
@@ -48,7 +48,7 @@ pub trait DatagramSendExt<S: DatagramConnection> {
         Self: Sized;
 }
 
-impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
+impl<S: DatagramConnection, R: RequestStreamRole> DatagramSendExt<S> for RequestStreamWriter<S, R> {
     fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError> {
         DatagramSender::acquire(self, Acquisition::Copy)
     }
@@ -71,25 +71,34 @@ impl<S: DatagramConnection> IsExclusive for DatagramSender<S> {
 
 impl<S: DatagramConnection> DatagramSender<S> {
     fn acquire(
-        writer: &RequestStreamWriter<S>,
+        writer: &RequestStreamWriter<S, impl RequestStreamRole>,
         how: Acquisition,
     ) -> Result<Self, NoDatagramSemanticsError> {
         let connection = writer.connection_handle();
         let stream = writer.id();
-        let (layer, share) =
+        let (limits, share) =
             lend_datagrams(connection, |loan| -> Result<_, NoDatagramSemanticsError> {
-                let (layer, attached) = match loan {
+                let (limits, attached) = match loan {
                     ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
                         datagrams.declare(stream)?;
-                        (Some(datagrams.layer().clone()), datagrams.attached(stream))
+                        (
+                            datagrams.layer().datagram_frame_limits(),
+                            datagrams.attached(stream),
+                        )
                     }
                     ConnectionLoan::Ended(ended) => {
                         ended.kept.declare(stream)?;
-                        (None, ended.kept.attached(stream))
+                        (
+                            DatagramFrameLimits {
+                                guaranteed: 0,
+                                peer: 0,
+                            },
+                            ended.kept.attached(stream),
+                        )
                     }
                 };
                 let share = Share::acquire(attached, StreamSide::Send, how);
-                Ok((layer, share))
+                Ok((limits, share))
             })?;
         Ok(DatagramSender {
             share,
@@ -102,7 +111,7 @@ impl<S: DatagramConnection> DatagramSender<S> {
                     // Quarter Stream ID.
                     .expect("a request stream has a Quarter Stream ID"),
             ),
-            layer,
+            limits,
         })
     }
 }
@@ -124,7 +133,7 @@ pub struct DatagramSender<S: DatagramConnection> {
     /// The Quarter Stream ID of the stream, in its shortest encoding, which
     /// begins each datagram.
     quarter_stream_id: VarIntField<QuarterStreamId>,
-    layer: Option<LayerOf<S::Choices>>,
+    limits: DatagramFrameLimits,
 }
 
 impl<S: DatagramConnection> Clone for DatagramSender<S> {
@@ -134,7 +143,7 @@ impl<S: DatagramConnection> Clone for DatagramSender<S> {
             connection: self.connection.clone(),
             stream: self.stream,
             quarter_stream_id: self.quarter_stream_id,
-            layer: self.layer.clone(),
+            limits: self.limits,
         }
     }
 }
@@ -146,6 +155,11 @@ impl<S: DatagramConnection> DatagramSender<S> {
     ///
     /// `Ok` says only that the layer took it: a datagram may be dropped on
     /// the way ([RFC 9221 §5.4]).
+    ///
+    /// The layer receives the datagram in the same connection operation
+    /// that checks the sending side. Closing a session cannot intervene
+    /// between that check and the handoff. A payload owner is released
+    /// outside the operation.
     ///
     /// # Errors
     ///
@@ -184,17 +198,20 @@ impl<S: DatagramConnection> DatagramSender<S> {
                 if !datagrams.send_side_open(stream) {
                     return Err(SendHttpDatagramError::SendSideClosed);
                 }
-                Ok(())
+                // Keep the check and the handoff in the same operation.
+                // Borrow the bytes so an application-supplied payload owner
+                // is released only once we have returned the connection.
+                self.submit(datagrams.layer(), &payload)
             }
-        })?;
-        // invariant: `self.layer` is `None` only when `datagram_sender` ran
-        // after the connection had already ended, in which case
-        // `lend_datagrams` above already observed `ConnectionLoan::Ended` and
-        // returned.
-        let Some(layer) = &self.layer else {
-            unreachable!("live connection must have cloned layer in datagram_sender")
-        };
-        let peer = layer.datagram_frame_limits().peer;
+        })
+    }
+
+    fn submit(
+        &self,
+        layer: &LayerOf<S::Choices>,
+        payload: &[u8],
+    ) -> Result<(), SendHttpDatagramError<<LayerOf<S::Choices> as QuicLayer>::Error>> {
+        let peer = self.limits.peer;
         if peer == 0 {
             // No datagram is taken, whatever its size: the layer's own
             // failure, reported as it does ([RFC 9221 §3]).
@@ -225,13 +242,7 @@ impl<S: DatagramConnection> DatagramSender<S> {
     /// ID that begins each datagram. Returns zero limits if taken after the
     /// connection had already ended.
     pub fn limits(&self) -> DatagramLimits {
-        let Some(layer) = &self.layer else {
-            return DatagramLimits {
-                guaranteed: 0,
-                peer: 0,
-            };
-        };
-        let DatagramFrameLimits { guaranteed, peer } = layer.datagram_frame_limits();
+        let DatagramFrameLimits { guaranteed, peer } = self.limits;
         let prefix = self.quarter_stream_id.encoded_len();
         DatagramLimits {
             guaranteed: guaranteed.saturating_sub(prefix),

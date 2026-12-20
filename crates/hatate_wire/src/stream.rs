@@ -30,9 +30,9 @@
 //! refusing every read ([`NextFrameError::Refused`]).
 //!
 //! [RFC 9114 §6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6
-use frunk_core::coproduct::{CNil, Coproduct};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
 use nitori_codec::staged::MapIo;
+use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
 use nitori_io::{Infinite, Min, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
 
@@ -56,20 +56,29 @@ pub trait TypedStream {
     fn stream_type(&self) -> VarInt;
 }
 
-impl TypedStream for CNil {
+impl TypedStream for Sum0 {
     fn stream_type(&self) -> VarInt {
         match *self {}
     }
 }
 
-impl<H: TypedStream, T: TypedStream> TypedStream for Coproduct<H, T> {
-    fn stream_type(&self) -> VarInt {
-        match self {
-            Coproduct::Inl(stream) => stream.stream_type(),
-            Coproduct::Inr(stream) => stream.stream_type(),
+macro_rules! typed_stream {
+    (empty $empty:path) => {};
+    (segment $root:ident::sum::$shape:ident; $rest:ident $next:ident;
+        $(($item:ident $value:ident $variant:ident))+) => {
+        impl<$($item: TypedStream,)+ $rest: FullSum + TypedStream> TypedStream
+            for $root::sum::$shape<$($item,)+ $rest>
+        {
+            fn stream_type(&self) -> VarInt {
+                match self {
+                    $(Self::$variant($value) => $value.stream_type(),)+
+                    Self::$next(rest) => rest.stream_type(),
+                }
+            }
         }
-    }
+    };
 }
+for_sum_shapes!(typed_stream);
 
 /// A stream as the parts of a connection read its start: one a part claims,
 /// `S`, in the form of that part, or one no part claims, `U`.
@@ -292,23 +301,53 @@ impl<S, U, M> UnidirectionalStream<ReceivedStream<S, U>, M> {
     }
 }
 
-impl<H, T, M> UnidirectionalStream<Coproduct<H, T>, M> {
-    /// The stream, with the width of its type and the metadata of its bytes,
-    /// as the stream of the part that claims it.
-    pub fn transpose(self) -> Coproduct<UnidirectionalStream<H, M>, UnidirectionalStream<T, M>> {
-        let Self {
-            width,
-            type_metadata,
-            stream,
-        } = self;
-        match stream {
-            Coproduct::Inl(stream) => {
-                Coproduct::Inl(UnidirectionalStream::read(stream, width, type_metadata))
-            }
-            Coproduct::Inr(stream) => {
-                Coproduct::Inr(UnidirectionalStream::read(stream, width, type_metadata))
+/// Distributes the original Stream Type width and metadata over the
+/// alternatives of a stream sum without duplicating either field.
+#[doc(hidden)]
+pub trait StreamAlternatives<M>: nitori_hetero::sum::Sum {
+    type Streams: nitori_hetero::sum::Sum;
+    fn distribute(stream: UnidirectionalStream<Self, M>) -> Self::Streams;
+}
+
+impl<M> StreamAlternatives<M> for Sum0 {
+    type Streams = Sum0;
+    fn distribute(stream: UnidirectionalStream<Self, M>) -> Sum0 {
+        match stream.stream {}
+    }
+}
+
+macro_rules! stream_alternatives {
+    (empty $empty:path) => {};
+    (segment $root:ident::sum::$shape:ident; $rest:ident $next:ident;
+        $(($item:ident $value:ident $variant:ident))+) => {
+        impl<M, $($item,)+ $rest> StreamAlternatives<M>
+            for $root::sum::$shape<$($item,)+ $rest>
+        where
+            $rest: FullSum + StreamAlternatives<M, Streams: FullSum>,
+        {
+            type Streams =
+                $root::sum::$shape<$(UnidirectionalStream<$item, M>,)+ $rest::Streams>;
+
+            fn distribute(input: UnidirectionalStream<Self, M>) -> Self::Streams {
+                let UnidirectionalStream { width, type_metadata, stream } = input;
+                match stream {
+                    $(Self::$variant(value) => $root::sum::$shape::$variant(
+                        UnidirectionalStream::read(value, width, type_metadata),
+                    ),)+
+                    Self::$next(rest) => $root::sum::$shape::$next($rest::distribute(
+                        UnidirectionalStream::read(rest, width, type_metadata),
+                    )),
+                }
             }
         }
+    };
+}
+for_sum_shapes!(stream_alternatives);
+
+impl<S: StreamAlternatives<M>, M> UnidirectionalStream<S, M> {
+    /// Gives the part's stream with its original type width and metadata.
+    pub fn transpose(self) -> S::Streams {
+        S::distribute(self)
     }
 }
 

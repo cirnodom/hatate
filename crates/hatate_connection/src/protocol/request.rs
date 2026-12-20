@@ -1,7 +1,7 @@
 //! Typed boundary between the selected request forms and the HTTP/3 stream.
 use crate::{
     Http, RequestPseudoHeaders, ResponsePseudoHeaders, error::MalformedMessageError,
-    method_slot::MethodClass,
+    request_record::MethodClass,
 };
 use bytes::{Buf, Bytes};
 use iku_pseudo_headers::{

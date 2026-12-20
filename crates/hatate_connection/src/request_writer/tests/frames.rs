@@ -24,7 +24,7 @@ fn a_late_invalid_line_consumes_a_one_pass_source_but_keeps_the_writer_usable() 
     }
 
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let lines = Cell::new(0);
     let result = rig.run(open.writer.write_headers(Request { lines: &lines }));
     assert!(matches!(
@@ -37,7 +37,7 @@ fn a_late_invalid_line_consumes_a_one_pass_source_but_keeps_the_writer_usable() 
     let head = get(&[]);
     rig.run(open.writer.write_headers(&head)).unwrap();
     assert_eq!(
-        read_back(&mut rig, Role::Server, &open.written()),
+        read_back(&mut rig, Server, &open.written()),
         [Seen::Headers(head)]
     );
 }
@@ -45,7 +45,7 @@ fn a_late_invalid_line_consumes_a_one_pass_source_but_keeps_the_writer_usable() 
 #[test]
 fn adapters_consume_owned_input_or_a_reference_and_share_the_writer_checks() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let head = get(&[("x-test", "borrowed")]);
     let tail = trailers(&[("x-test", "owned")]);
     let expected_tail = tail.clone();
@@ -74,7 +74,7 @@ fn adapters_consume_owned_input_or_a_reference_and_share_the_writer_checks() {
     });
     let bytes = open.written();
     assert_eq!(
-        read_back(&mut rig, Role::Server, &bytes),
+        read_back(&mut rig, Server, &bytes),
         [
             Seen::Headers(head),
             Seen::Data(b"body".to_vec()),
@@ -125,15 +125,15 @@ fn the_writer_accepts_segmented_field_lines_and_keeps_the_never_indexed_policy()
     expected.fields.iter_mut().next().unwrap().indexing = FieldIndexing::Never;
 
     let mut rig = Rig::new();
-    let mut borrowed = rig.writer(Role::Client);
-    let mut owned = rig.writer(Role::Client);
+    let mut borrowed = rig.writer(Client);
+    let mut owned = rig.writer(Client);
     rig.run(async {
         borrowed.writer.write_headers(&input).await.unwrap();
         owned.writer.write_headers(input).await.unwrap();
     });
     for bytes in [borrowed.written(), owned.written()] {
         assert_eq!(
-            read_back(&mut rig, Role::Server, &bytes),
+            read_back(&mut rig, Server, &bytes),
             [Seen::Headers(expected.clone())]
         );
     }
@@ -142,7 +142,7 @@ fn the_writer_accepts_segmented_field_lines_and_keeps_the_never_indexed_policy()
 #[test]
 fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let head = get(&[("accept", "*/*"), ("x-custom", "value")]);
     let tail = trailers(&[("x-trailer", "done")]);
     rig.run(async {
@@ -155,7 +155,7 @@ fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
         open.writer.write_headers(&tail).await.unwrap();
     });
     let bytes = open.written();
-    let seen = read_back(&mut rig, Role::Server, &bytes);
+    let seen = read_back(&mut rig, Server, &bytes);
     assert_eq!(
         seen,
         [
@@ -170,7 +170,7 @@ fn a_client_writes_a_request_and_a_server_reads_the_same_frames_back() {
 #[test]
 fn a_server_writes_responses_and_a_client_reads_the_same_frames_back() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     let frames = [
         response(103, &[("link", "</style.css>; rel=preload")]),
         response(200, &[("content-type", "text/plain")]),
@@ -186,7 +186,7 @@ fn a_server_writes_responses_and_a_client_reads_the_same_frames_back() {
     let bytes = open.written();
     open.writer.finish().unwrap();
     assert!(open.peer_receive.finished());
-    let seen = read_back(&mut rig, Role::Client, &bytes);
+    let seen = read_back(&mut rig, Client, &bytes);
     let [interim, last] = frames;
     assert_eq!(
         seen,
@@ -202,7 +202,7 @@ fn a_server_writes_responses_and_a_client_reads_the_same_frames_back() {
 #[test]
 fn the_bytes_on_the_wire_are_a_frame_head_and_a_static_field_section() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(async {
         open.writer
             .write_headers(&response(200, &[]))
@@ -228,7 +228,7 @@ fn the_bytes_on_the_wire_are_a_frame_head_and_a_static_field_section() {
 #[test]
 fn a_request_head_is_written_with_its_pseudo_header_fields_first() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     // `:method: GET`, `:scheme: https`, `:path: /` are static entries 17, 23
     // and 1, and `:authority` is a Huffman-encoded literal after the name of
@@ -253,13 +253,10 @@ fn the_other_forms_of_a_request_are_written_and_read_back() {
         fields: fields(&[]),
     };
     for head in [asterisk, connect()] {
-        let mut open = rig.writer(Role::Client);
+        let mut open = rig.writer(Client);
         rig.run(open.writer.write_headers(&head)).unwrap();
         let bytes = open.written();
-        assert_eq!(
-            read_back(&mut rig, Role::Server, &bytes),
-            [Seen::Headers(head)]
-        );
+        assert_eq!(read_back(&mut rig, Server, &bytes), [Seen::Headers(head)]);
     }
 }
 
@@ -287,10 +284,10 @@ fn the_head_that_a_head_of_iku_makes_is_written_without_the_fields_http3_lacks()
         ]),
     };
     let headers = Headers::from(&head);
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&headers)).unwrap();
     let bytes = open.written();
-    let [Seen::Headers(read)] = &read_back(&mut rig, Role::Server, &bytes)[..] else {
+    let [Seen::Headers(read)] = &read_back(&mut rig, Server, &bytes)[..] else {
         panic!("one HEADERS frame");
     };
     assert_eq!(read, &headers);
@@ -306,7 +303,7 @@ fn the_head_that_a_head_of_iku_makes_is_written_without_the_fields_http3_lacks()
 #[test]
 fn a_payload_is_a_frame_of_the_length_it_tells_and_is_written_as_it_is() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let body = [7u8; 300];
     rig.run(async {
         open.writer.write_headers(&get(&[])).await.unwrap();
@@ -325,7 +322,7 @@ fn a_payload_is_a_frame_of_the_length_it_tells_and_is_written_as_it_is() {
 #[test]
 fn only_data_frames_follow_the_head_of_a_connect_request() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(async {
         open.writer.write_headers(&connect()).await.unwrap();
         open.writer.write_data(data(b"tunnel")).await.unwrap();
@@ -334,7 +331,7 @@ fn only_data_frames_follow_the_head_of_a_connect_request() {
     let bytes = open.written();
     open.writer.finish().unwrap();
     assert_eq!(
-        read_back(&mut rig, Role::Server, &bytes),
+        read_back(&mut rig, Server, &bytes),
         [
             Seen::Headers(connect()),
             Seen::Data(b"tunnel".to_vec()),
@@ -384,12 +381,12 @@ fn borrowed_and_owned_pseudo_headers_keep_segmented_method_path_and_policies() {
         fields: fields(&[]),
     };
     let mut rig = Rig::new();
-    let mut borrowed = rig.writer(Role::Client);
-    let mut owned = rig.writer(Role::Client);
+    let mut borrowed = rig.writer(Client);
+    let mut owned = rig.writer(Client);
     rig.run(borrowed.writer.write_headers(&input)).unwrap();
     rig.run(owned.writer.write_headers(input)).unwrap();
     for bytes in [borrowed.written(), owned.written()] {
-        let seen = read_back(&mut rig, Role::Server, &bytes);
+        let seen = read_back(&mut rig, Server, &bytes);
         let [
             Seen::Headers(Headers {
                 pseudo:
@@ -418,7 +415,7 @@ fn borrowed_and_owned_pseudo_headers_keep_segmented_method_path_and_policies() {
 #[test]
 fn data_from_values_and_accesses() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let head = get(&[]);
     let mut body = *b"e";
     let mut source = nitori_call::DirectAccess(Bytes::from_static(b"hi"));
@@ -455,7 +452,7 @@ fn data_from_values_and_accesses() {
     });
     assert!(source.0.is_empty());
     assert_eq!(
-        read_back(&mut rig, Role::Server, &open.written()),
+        read_back(&mut rig, Server, &open.written()),
         [
             Seen::Headers(head),
             Seen::Data(vec![b'a']),

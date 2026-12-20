@@ -1,7 +1,7 @@
 //! Declaration can take over only a request with no external datagram handles.
 mod common;
 
-use std::{mem::swap, pin::pin};
+use std::mem::swap;
 
 use bytes::Bytes;
 use common::{
@@ -16,7 +16,7 @@ use hatate_connection_web_transport::{
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 
-fn shared(request: Request<Wt>) -> Request<Wt> {
+fn shared<R: hatate_connection::RequestStreamRole>(request: Request<Wt, R>) -> Request<Wt, R> {
     let id = request.send.id();
     let Err(DeclareSessionError::SharedRequest { request }) = Session::declare(request) else {
         panic!("expected the shared request back")
@@ -63,12 +63,12 @@ fn direct_and_reunited_handles_keep_the_queue_and_allow_an_immediate_retry() {
 
         drop(sender);
         assert!(local.send.is_exclusive());
-        let mut local = pin!(Session::declare(local).unwrap());
+        let mut local = Session::declare(local).unwrap();
         drop(receiver);
         assert!(remote.receive.is_exclusive());
-        let mut remote = pin!(Session::declare(remote).unwrap());
-        write_response(&ends, remote.as_mut(), response(200));
-        assert_eq!(read_response(&client, &server, local.as_mut()), 200);
+        let mut remote = Session::declare(remote).unwrap();
+        write_response(&ends, &mut remote, response(200));
+        assert_eq!(read_response(&client, &server, &mut local), 200);
         assert_eq!(remote.state(), SessionState::Established);
         assert_eq!(local.state(), SessionState::Established);
     }

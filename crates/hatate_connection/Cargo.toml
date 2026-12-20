@@ -15,7 +15,6 @@ test-support = ["std"]
 
 [dependencies]
 bytes.workspace = true
-frunk_core.workspace = true
 hatate_qpack.workspace = true
 hatate_wire.workspace = true
 hatate_wire_datagram.workspace = true

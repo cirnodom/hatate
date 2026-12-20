@@ -7,14 +7,18 @@ use std::{
     future::Future,
     pin::{Pin, pin},
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
 };
 
 use bytes::Buf;
 use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
+    Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
     LayerChoices, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, RequestStreamReader,
-    RequestStreamWriter,
+    RequestStreamWriter, Server,
     error::StreamReadError,
     protocol::PartLocals,
     quic::BidirectionalStream,
@@ -71,7 +75,22 @@ hatate_connection::composition!(
 pub type Shared<T> = Rc<RefCell<ConnectionDriver<T>>>;
 
 /// A session of [`Wt`].
-pub type WtSession = Session<Shared<Wt>>;
+pub type WtSession<R> = Session<Shared<Wt>, R>;
+pub type Sync = nitori_sync::RefCellSynchronization;
+
+/// Poll the session and the application task in the same context. The
+/// driver may finish before the application consumes its final event.
+pub async fn drive<D: Future + Unpin, F: Future>(driver: &mut D, future: F) -> F::Output {
+    let mut task = std::pin::pin!(future);
+    let mut ended = false;
+    std::future::poll_fn(|cx| {
+        if !ended {
+            ended = Pin::new(&mut *driver).poll(cx).is_ready();
+        }
+        task.as_mut().poll(cx)
+    })
+    .await
+}
 
 /// One end of a connection: its driver, a handle on it, and its layer.
 pub struct End<T: ConnectionComposition> {
@@ -231,13 +250,13 @@ pub fn response(status: u16) -> Headers {
     }
 }
 
-pub type Request<T> =
-    BidirectionalStream<RequestStreamReader<Shared<T>>, RequestStreamWriter<Shared<T>>>;
+pub type Request<T, R> =
+    BidirectionalStream<RequestStreamReader<Shared<T>, R>, RequestStreamWriter<Shared<T>, R>>;
 
 /// The two ends of a request stream at a client and a server.
 pub struct Streams<T: ConnectionComposition> {
-    pub client: Request<T>,
-    pub server: Request<T>,
+    pub client: Request<T, Client>,
+    pub server: Request<T, Server>,
 }
 
 /// The client opens a request stream and writes `request`, and the server
@@ -301,40 +320,28 @@ pub fn reset_code<E: core::fmt::Debug>(
     }
 }
 
-/// Reads the final response on the CONNECT stream of the client's
-/// `session`, and gives it.
-pub fn read_response_head(ends: &[&End<Wt>], session: Pin<&mut WtSession>) -> Headers {
-    let mut stream = session
-        .connect_stream()
-        .expect("the session is not established");
-    let frame = complete(ends, stream.reader.next_frame::<RequestStreamFrame<_>>()).unwrap();
-    let Some(RequestStreamFrame::Headers(headers)) = frame else {
-        panic!("expected the final response");
-    };
-    headers
-}
-
-/// Reads the final response on the CONNECT stream of the client's
-/// `session`, and gives its status.
-pub fn read_response(client: &End<Wt>, server: &End<Wt>, session: Pin<&mut WtSession>) -> u16 {
-    let headers = read_response_head(&[client, server], session);
-    let PseudoHeaders::Response(status) = headers.pseudo else {
-        panic!("expected a response");
-    };
-    status.value.get()
-}
-
-/// The server's `session` writes `head` as the final response.
-pub fn write_response(ends: &[&End<Wt>], session: Pin<&mut WtSession>, head: Headers) {
+/// Reads one response head, including an informational one.
+pub fn read_response_head(
+    ends: &[&End<Wt>],
+    session: &mut WtSession<Client>,
+) -> hatate_connection_extended_connect::ResponseHead {
     complete(
         ends,
-        session
-            .connect_stream()
-            .expect("the session is not established")
-            .writer
-            .write_headers(head),
+        session.read_response::<hatate_connection_web_transport::ResponseHeaders>(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Reads one response and gives its status.
+pub fn read_response(client: &End<Wt>, server: &End<Wt>, session: &mut WtSession<Client>) -> u16 {
+    read_response_head(&[client, server], session)
+        .status()
+        .get()
+}
+
+/// Writes one response head through the server session.
+pub fn write_response(ends: &[&End<Wt>], session: &mut WtSession<Server>, head: Headers) {
+    complete(ends, session.write_response(head)).unwrap();
 }
 
 /// A client and a server whose sessions on a request at `path` were
@@ -342,14 +349,17 @@ pub fn write_response(ends: &[&End<Wt>], session: Pin<&mut WtSession>, head: Hea
 pub struct EstablishedPair {
     pub client: End<Wt>,
     pub server: End<Wt>,
-    pub client_session: Pin<Box<WtSession>>,
-    pub server_session: Pin<Box<WtSession>>,
+    pub client_session: WtSession<Client>,
+    pub server_session: WtSession<Server>,
 }
 
 impl EstablishedPair {
     pub fn new() -> Self {
         let (client, server) = default_pair();
-        let (client_session, server_session) = establish(&client, &server, "/session");
+        let Sessions {
+            client_session,
+            server_session,
+        } = establish(&client, &server, "/session");
         Self {
             client,
             server,
@@ -359,19 +369,24 @@ impl EstablishedPair {
     }
 }
 
+/// The established sessions on either end of one CONNECT stream.
+pub struct Sessions {
+    pub client_session: WtSession<Client>,
+    pub server_session: WtSession<Server>,
+}
+
 /// Declares sessions on a new request at `path` at `client` and `server`,
 /// and establishes them with a 200 response.
-pub fn establish(
-    client: &End<Wt>,
-    server: &End<Wt>,
-    path: &'static str,
-) -> (Pin<Box<WtSession>>, Pin<Box<WtSession>>) {
+pub fn establish(client: &End<Wt>, server: &End<Wt>, path: &'static str) -> Sessions {
     let streams = request_streams(client, server, connect(path));
-    let mut server_session = Box::pin(Session::declare(streams.server).unwrap());
-    let mut client_session = Box::pin(Session::declare(streams.client).unwrap());
-    write_response(&[client, server], server_session.as_mut(), response(200));
-    assert_eq!(read_response(client, server, client_session.as_mut()), 200);
-    (client_session, server_session)
+    let mut server_session = Session::declare(streams.server).unwrap();
+    let mut client_session = Session::declare(streams.client).unwrap();
+    write_response(&[client, server], &mut server_session, response(200));
+    assert_eq!(read_response(client, server, &mut client_session), 200);
+    Sessions {
+        client_session,
+        server_session,
+    }
 }
 
 /// A HEADERS frame with `lines` as literal field lines, in the static mode.
@@ -481,4 +496,20 @@ pub fn data_after_head(bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
     let frames = frames(bytes);
     assert_eq!(frames[0].0, 0x01, "expected the head first");
     frames[1..].to_vec()
+}
+
+#[derive(Default)]
+pub struct Signal(AtomicBool);
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+impl Signal {
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
+    }
+    pub fn poll<F: Future>(self: &Arc<Self>, task: Pin<&mut F>) -> Poll<F::Output> {
+        task.poll(&mut Context::from_waker(&Waker::from(self.clone())))
+    }
 }

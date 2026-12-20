@@ -12,10 +12,10 @@ use crate::common::{
     qpack::{CAPACITY_220, insert_with_literal_name, insert_with_static_name},
 };
 use hatate_connection::{
-    BuildHeaders, ConnectionChoices, ConnectionDriver, ConnectionHandle, Data, DecodedField,
-    DecoderOrigins, Insertion, PseudoHeaders, RangesOnly, ReceiveFrame, ReceivedFieldLine,
-    ReceivedStart, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader,
-    SharedConnectionDriver, WithReadSegments,
+    BuildHeaders, Client, ConnectionChoices, ConnectionDriver, ConnectionHandle, Data,
+    DecodedField, DecoderOrigins, Insertion, PseudoHeaders, RangesOnly, ReceiveFrame,
+    ReceivedFieldLine, ReceivedStart, RequestPseudoHeaders, RequestStreamFrame,
+    RequestStreamReader, RequestStreamRole, Server, SharedConnectionDriver, WithReadSegments,
     quic::{SendStream, StreamId},
     test_support::{MemorySendStream, memory_layers},
 };
@@ -53,7 +53,7 @@ struct Peer {
 fn with_dynamic_request<D: DecoderOrigins<Marks> + Default + 'static>(
     width: usize,
     blocked: bool,
-    test: impl AsyncFnOnce(RequestStreamReader<Rc<RefCell<ConnectionDriver<Tracked<D>>>>>, Peer),
+    test: impl AsyncFnOnce(RequestStreamReader<Rc<RefCell<ConnectionDriver<Tracked<D>>>>, Server>, Peer),
 ) {
     let previous = LIMIT.replace(NonZeroUsize::new(width).unwrap());
     let (peer, server) = memory_layers();
@@ -422,12 +422,12 @@ fn non_sync_metadata_can_still_travel_with_a_send_reader() {
     use std::sync::{Arc, Mutex};
     type Shared = Arc<Mutex<ConnectionDriver<Tracked<History>>>>;
     fn send<T: Send>(_: &T) {}
-    fn check(mut reader: hatate_connection::RequestStreamReader<Shared>) {
+    fn check<R: RequestStreamRole>(mut reader: RequestStreamReader<Shared, R>) {
         send(&reader.next_frame::<Chosen<Full<Source>>>());
         let mut stream = pin!(reader.into_data_stream_reader());
         send(&stream.as_mut().next_frame::<Chosen<Reduced>>());
     }
-    let _ = check;
+    let _ = (check::<Client>, check::<Server>);
 }
 
 #[derive(Default)]
@@ -716,6 +716,10 @@ fn informational_and_final_responses_each_begin_with_their_own_status_source() {
                 panic!("expected a response")
             };
             assert_eq!(response.value.get(), status);
+            assert_eq!(
+                request.receive.final_response_status(),
+                (status == 200).then_some(response.value)
+            );
             assert_eq!(start.header.r#type.metadata.0, ty);
             assert_eq!(start.header.length.metadata.0, length);
             assert_eq!(start.prefix.metadata.0, [0, 0]);

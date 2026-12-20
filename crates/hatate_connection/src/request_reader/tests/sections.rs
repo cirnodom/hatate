@@ -8,7 +8,7 @@ fn a_headers_frame_longer_than_the_field_section_limit_is_still_read() {
     // 16385 bytes: a field section over the limit may take that much once it
     // is compressed, so the payload is read to be decoded and measured; none
     // of it is sent yet, and the read waits.
-    let (mut reader, raw) = rig.reader_on(Role::Server, &[0x01, 0x80, 0x00, 0x40, 0x01]);
+    let (mut reader, raw) = rig.reader_on(Server, &[0x01, 0x80, 0x00, 0x40, 0x01]);
     let mut next = Box::pin(read_frame(&mut reader));
     assert!(rig.waits(&mut next));
     assert_eq!(raw.stopped(), None);
@@ -60,7 +60,7 @@ fn a_field_section_within_the_limit_whose_encoding_is_longer_is_accepted() {
     let mut bytes = vec![0x01];
     bytes.extend((length | 0x8000_0000).to_be_bytes());
     bytes.extend(&payload);
-    let (mut reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, raw) = rig.reader_on(Server, &bytes);
     assert!(matches!(
         rig.run(read_frame(&mut reader)).unwrap(),
         Seen::Headers(_)
@@ -76,7 +76,7 @@ fn a_field_section_that_decodes_to_more_than_the_limit_is_malformed() {
     let mut payload = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 0x0b];
     payload.extend(b"example.com");
     payload.extend(core::iter::repeat_n(0xdd, 420));
-    let (mut reader, raw) = rig.reader_on(Role::Server, &headers_frame(&payload));
+    let (mut reader, raw) = rig.reader_on(Server, &headers_frame(&payload));
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
     assert!(
         matches!(
@@ -96,7 +96,7 @@ fn a_headers_frame_longer_than_the_payload_limit_is_malformed_unread() {
     let mut rig = Rig::new();
     // 65537 octets, which is more than 4 times the limit of the field
     // sections, in a four-octet Length; none of them is sent.
-    let (mut reader, raw) = rig.reader_on(Role::Server, &[0x01, 0x80, 0x01, 0x00, 0x01]);
+    let (mut reader, raw) = rig.reader_on(Server, &[0x01, 0x80, 0x01, 0x00, 0x01]);
     let error = rig.run(read_frame(&mut reader)).unwrap_err();
     assert!(
         matches!(

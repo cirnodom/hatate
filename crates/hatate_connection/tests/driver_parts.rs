@@ -38,7 +38,6 @@ mod probe {
         task::{Poll, Waker},
     };
 
-    use frunk_core::hlist::HNil;
     use hatate_connection::{
         ConnectionChoices, ConnectionComposition, LayerOf,
         driver_declarations::{Closing, Connection, ConnectionStart, PeerSide, Quic},
@@ -53,6 +52,7 @@ mod probe {
         },
     };
     use nitori_call::{LentAccess, call};
+    use nitori_driver::nitori_hetero::list::List0;
     use nitori_driver::{
         call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _},
         component::{ArgsOf, Build, Component, Part, PartList},
@@ -71,7 +71,7 @@ mod probe {
     pub struct ProbeWire;
 
     impl SettingsPart for ProbeWire {
-        type Settings = HNil;
+        type Settings = List0;
     }
 
     impl<C: ConnectionChoices> hatate_connection::protocol::Part<C, hatate_connection::Http> for Probe {
@@ -116,8 +116,8 @@ mod probe {
         type Local = ProbeLocal;
         type SettingsLocal = ();
         type DriverArgs = ProbeArgs;
-        fn local_slots((): (), _role: Role) -> <HNil as SettingList>::Slots {
-            <HNil as SettingList>::empty()
+        fn local_slots((): (), _role: Role) -> <List0 as SettingList>::Slots {
+            <List0 as SettingList>::empty()
         }
     }
 

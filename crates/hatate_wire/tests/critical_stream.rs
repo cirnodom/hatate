@@ -12,7 +12,6 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part, Role,
@@ -35,10 +34,11 @@ use hatate_wire_qpack::stream::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom;
+use nitori_hetero::List;
 use nitori_io::{Value, prelude::*};
 use sakuya_var_int::VarIntField;
 
-type Parts = HList![Part];
+type Parts = List![Part];
 
 const CLOSED: Option<ErrorCode> = Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM);
 
@@ -327,9 +327,7 @@ async fn control_failure<
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("not a stream of a part");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
@@ -644,9 +642,7 @@ async fn push_ends<
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("not a stream of a part");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Push(push) = http3.transpose() else {
         panic!("not a push stream");
     };

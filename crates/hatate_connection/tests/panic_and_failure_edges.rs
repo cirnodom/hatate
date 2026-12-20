@@ -20,7 +20,6 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use frunk_core::hlist::HNil;
 use hatate_connection::{
     AcceptRequestError, ConnectionChoices, ConnectionComposition, ConnectionConfig,
     ConnectionDriver, ConnectionHandle, Headers, Http, LayerChoices, OpenRequestError,
@@ -43,6 +42,7 @@ use iku_semantics::{
 };
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_call::{LentAccess, call};
+use nitori_driver::nitori_hetero::list::List0;
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _},
     capability::Capability,
@@ -65,7 +65,7 @@ mod tracker {
     pub struct TrackWire;
 
     impl SettingsPart for TrackWire {
-        type Settings = HNil;
+        type Settings = List0;
     }
 
     #[derive(Clone, Default)]
@@ -107,8 +107,8 @@ mod tracker {
         type SettingsLocal = ();
         type DriverArgs = TrackDriverArgs;
 
-        fn local_slots((): (), _role: Role) -> <HNil as SettingList>::Slots {
-            <HNil as SettingList>::empty()
+        fn local_slots((): (), _role: Role) -> <List0 as SettingList>::Slots {
+            <List0 as SettingList>::empty()
         }
     }
 

@@ -21,7 +21,7 @@ use super::{
 fn reset_code_after_frames(
     client: &End<Datagrams>,
     server: &End<Datagrams>,
-    reader: &mut RequestStreamReader<Shared<Datagrams>>,
+    reader: &mut RequestStreamReader<Shared<Datagrams>, impl hatate_connection::RequestStreamRole>,
 ) -> ErrorCode {
     loop {
         match complete(client, server, reader.next_frame::<RequestStreamFrame<_>>()) {

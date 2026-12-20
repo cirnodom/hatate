@@ -1,0 +1,391 @@
+//! A server accepts CONNECT only when the whole successful HEADERS frame
+//! has reached its QUIC sending end.
+#![feature(impl_trait_in_assoc_type)]
+mod common;
+mod response {
+    mod application_write;
+    mod send_and_stop;
+    mod teardown;
+}
+
+use std::{
+    cell::RefCell,
+    pin::{Pin, pin},
+    rc::Rc,
+    task::{Context, Poll, Waker},
+};
+
+use bytes::{Buf, Bytes};
+use common::{CLIENT_CONTROL, poll, response, wire_connect};
+use hatate_connection::{
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, IsExclusive, LayerChoices,
+    quic::{
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream as _,
+        ResetStreamAtLayer, SendDatagramError, SendStream, StreamId,
+    },
+    test_support::{
+        MemoryLayer, MemoryReceiveStream, MemorySendStream, MemoryWriteError, memory_layers,
+    },
+};
+use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_web_transport::{Session, SessionState};
+use hatate_wire::{Role, error_code::ErrorCode};
+use nitori_call::{Receiver, family_receiver};
+use nitori_driver::nitori_hetero::list::list;
+use nitori_io::{Write, WriteSegment};
+use nitori_sync::RefCellSynchronization;
+
+#[derive(Default)]
+struct Credit {
+    remaining: usize,
+    waiting: Option<Waker>,
+}
+
+type Window = Rc<RefCell<Credit>>;
+
+struct LimitedSend {
+    inner: MemorySendStream,
+    window: Option<Window>,
+}
+
+family_receiver!(impl [] for LimitedSend);
+
+impl Write<()> for LimitedSend {
+    type Error = MemoryWriteError;
+    type Report = ();
+
+    fn poll_write<'v, B: Buf + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        input: &mut B,
+        options: &(),
+    ) -> Poll<Result<Option<WriteSegment<()>>, Self::Error>>
+    where
+        Self: 'v,
+    {
+        let this = host.get_pin_mut().get_mut();
+        let mut view = Pin::new(&mut this.inner).view();
+        let Some(window) = &this.window else {
+            return MemorySendStream::poll_write(Pin::new(&mut view), cx, input, options);
+        };
+        let remaining = window.borrow().remaining;
+        if remaining == 0 && input.has_remaining() {
+            window.borrow_mut().waiting = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let mut prefix = Buf::take(input, remaining);
+        let result = MemorySendStream::poll_write(Pin::new(&mut view), cx, &mut prefix, options);
+        if let Poll::Ready(Ok(Some(segment))) = &result {
+            window.borrow_mut().remaining -= segment.count.get();
+        }
+        result
+    }
+}
+
+impl IsExclusive for LimitedSend {
+    fn is_exclusive(&self) -> bool {
+        self.inner.is_exclusive()
+    }
+}
+
+impl SendStream for LimitedSend {
+    fn stream_id(&self) -> StreamId {
+        self.inner.stream_id()
+    }
+
+    fn finish(&mut self) -> Result<(), MemoryWriteError> {
+        self.inner.finish()
+    }
+
+    fn reset(&mut self, code: ErrorCode) {
+        self.inner.reset(code);
+    }
+}
+
+#[derive(Clone)]
+struct LimitedLayer {
+    inner: MemoryLayer,
+    target: StreamId,
+    window: Window,
+}
+
+type Bidi = BidirectionalStream<MemoryReceiveStream, LimitedSend>;
+
+impl LimitedLayer {
+    fn wrap(&self, inner: MemorySendStream) -> LimitedSend {
+        let window = (inner.stream_id() == self.target).then(|| self.window.clone());
+        LimitedSend { inner, window }
+    }
+}
+
+impl QuicLayer for LimitedLayer {
+    type Error = <MemoryLayer as QuicLayer>::Error;
+    type SendStream = LimitedSend;
+    type ReceiveStream = MemoryReceiveStream;
+    type AcceptUnidirectional<'a> = <MemoryLayer as QuicLayer>::AcceptUnidirectional<'a>;
+    type OpenUnidirectional<'a> = impl Future<Output = Result<LimitedSend, Self::Error>> + 'a;
+    type AcceptBidirectional<'a> = impl Future<Output = Result<Bidi, Self::Error>> + 'a;
+    type OpenBidirectional<'a> = impl Future<Output = Result<Bidi, Self::Error>> + 'a;
+    type Ended<'a> = <MemoryLayer as QuicLayer>::Ended<'a>;
+
+    fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
+        QuicLayer::accept_unidirectional(&self.inner)
+    }
+
+    fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
+        async { Ok(self.wrap(QuicLayer::open_unidirectional(&self.inner).await?)) }
+    }
+
+    fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
+        async {
+            let stream = QuicLayer::accept_bidirectional(&self.inner).await?;
+            Ok(Bidi {
+                receive: stream.receive,
+                send: self.wrap(stream.send),
+            })
+        }
+    }
+
+    fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
+        async {
+            let stream = QuicLayer::open_bidirectional(&self.inner).await?;
+            Ok(Bidi {
+                receive: stream.receive,
+                send: self.wrap(stream.send),
+            })
+        }
+    }
+
+    fn close(&self, code: ErrorCode) {
+        self.inner.close(code)
+    }
+    fn ended(&self) -> Self::Ended<'_> {
+        self.inner.ended()
+    }
+}
+
+impl DatagramLayer for LimitedLayer {
+    type ReceivedDatagram = Bytes;
+    type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
+    fn datagram_frame_limits(&self) -> DatagramFrameLimits {
+        self.inner.datagram_frame_limits()
+    }
+    fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>> {
+        self.inner.send_datagram(payload)
+    }
+    fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
+        self.inner.receive_datagram()
+    }
+}
+impl ResetStreamAtLayer for LimitedLayer {
+    fn peer_advertises_reset_stream_at(&self) -> bool {
+        self.inner.peer_advertises_reset_stream_at()
+    }
+}
+
+struct LimitedWt;
+hatate_connection::composition!(
+    impl for LimitedWt: LayerChoices<LimitedLayer>,
+    [
+        Http,
+        hatate_connection_extended_connect::Part,
+        hatate_connection_datagram::Part,
+        hatate_connection_web_transport::Part,
+    ]
+);
+
+type Shared = Rc<RefCell<ConnectionDriver<LimitedWt>>>;
+
+fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
+    let mut f = pin!(future);
+    for _ in 0..100 {
+        if let Poll::Ready(result) = poll(f.as_mut()) {
+            return result;
+        }
+        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+    }
+    panic!("the operation did not complete")
+}
+
+struct Rig {
+    session: Session<Shared, hatate_connection::Server>,
+    driver: Shared,
+    peer: MemoryLayer,
+    request: MemorySendStream,
+    received: MemoryReceiveStream,
+    window: Window,
+}
+
+impl Rig {
+    fn declared() -> Self {
+        let (peer, inner) = memory_layers();
+        let stream = peer.open_bidirectional();
+        let window = Window::default();
+        let layer = LimitedLayer {
+            inner,
+            target: stream.send.stream_id(),
+            window: window.clone(),
+        };
+        let driver = Rc::new(RefCell::new(ConnectionDriver::<LimitedWt>::with_settings(
+            layer,
+            Role::Server,
+            ConnectionConfig::default(),
+            list![
+                (),
+                hatate_connection_extended_connect::Settings::default(),
+                hatate_connection_datagram::Config::default(),
+                hatate_connection_web_transport::Settings::default()
+            ],
+        )));
+        let handle = ConnectionHandle::new(driver.clone());
+        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        let control = peer.open_unidirectional();
+        control.write(&CLIENT_CONTROL);
+        let request_head = wire_connect();
+        stream.send.write(&request_head);
+        let mut request = complete(&driver, handle.accept_request()).unwrap();
+        let head = complete(
+            &driver,
+            request.receive.next_frame::<RequestStreamFrame<_>>(),
+        )
+        .unwrap();
+        assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
+        complete(&driver, handle.peer_settings(|_| ())).unwrap();
+        Self {
+            session: Session::declare(request).unwrap(),
+            driver,
+            peer,
+            request: stream.send,
+            received: stream.receive,
+            window,
+        }
+    }
+}
+
+// With no peer dynamic table, the field section is the two zero prefix
+// bytes followed by the static index of :status 200.
+const SUCCESS: &[u8] = &[1, 3, 0, 0, 0xd9];
+
+fn cancel_response(status: u16, accepted: usize, expected: SessionState) {
+    let mut rig = Rig::declared();
+    rig.window.borrow_mut().remaining = accepted;
+    {
+        let mut write = pin!(rig.session.write_response(response(status)));
+        assert!(poll(write.as_mut()).is_pending());
+        assert!(rig.window.borrow().waiting.is_some());
+        // The rejected response differs only in the last byte, still pending.
+        assert_eq!(rig.received.read_available(), &SUCCESS[..accepted]);
+    }
+    assert_eq!(rig.session.state(), expected);
+    let Err(error) = rig.session.start::<RefCellSynchronization>() else {
+        panic!("an incomplete or rejected response cannot start a session")
+    };
+    let mut session = pin!(error.session);
+    assert_eq!(session.state(), expected);
+    session
+        .as_mut()
+        .abort(ErrorCode::H3_REQUEST_CANCELLED)
+        .unwrap();
+    assert_eq!(session.state(), expected);
+}
+
+#[test]
+fn cancelling_before_any_byte_or_inside_successful_headers_leaves_the_session_declared() {
+    for accepted in 0..SUCCESS.len() {
+        cancel_response(200, accepted, SessionState::Declared);
+    }
+}
+
+#[test]
+fn rejection_takes_effect_even_before_the_first_write_completes() {
+    for accepted in [0, SUCCESS.len() - 1] {
+        cancel_response(404, accepted, SessionState::Rejected);
+    }
+}
+
+#[test]
+fn the_last_byte_of_successful_headers_establishes_the_session() {
+    let mut rig = Rig::declared();
+    assert_eq!(rig.session.state(), SessionState::Declared);
+    rig.peer
+        .send_datagram(Bytes::from_static(b"\x00early"))
+        .unwrap();
+    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    let receiver = rig.session.datagram_receiver().clone();
+    let mut incoming = pin!(receiver.receive());
+    assert!(poll(incoming.as_mut()).is_pending());
+    {
+        let mut write = pin!(rig.session.write_response(response(200)));
+        assert!(poll(write.as_mut()).is_pending());
+        assert!(rig.received.read_available().is_empty());
+        for (i, &byte) in SUCCESS.iter().enumerate() {
+            let waker = {
+                let mut credit = rig.window.borrow_mut();
+                credit.remaining = 1;
+                credit.waiting.take().expect("waiting for write credit")
+            };
+            waker.wake();
+            let progress = poll(write.as_mut());
+            assert_eq!(rig.received.read_available(), [byte]);
+            if i + 1 == SUCCESS.len() {
+                assert!(matches!(progress, Poll::Ready(Ok(()))));
+                let Poll::Ready(Some(payload)) = poll(incoming.as_mut()) else {
+                    panic!("expected receipt as soon as the response was complete")
+                };
+                assert_eq!(payload, Bytes::from_static(b"early"));
+            } else {
+                assert!(progress.is_pending());
+                assert!(poll(incoming.as_mut()).is_pending());
+            }
+        }
+    }
+    assert_eq!(rig.session.state(), SessionState::Established);
+    let mut session = pin!(rig.session);
+    assert!(session.as_mut().connect_stream().is_none());
+    session
+        .as_mut()
+        .abort(ErrorCode::H3_REQUEST_CANCELLED)
+        .unwrap();
+    assert_eq!(session.state(), SessionState::Established);
+}
+
+#[test]
+fn a_failed_successful_response_keeps_its_original_error_without_establishing() {
+    use hatate_connection::WriteRequestStreamError;
+    use hatate_connection_web_transport::WriteResponseError;
+
+    let mut rig = Rig::declared();
+    let code = ErrorCode::H3_REQUEST_CANCELLED;
+    rig.window.borrow_mut().remaining = 2;
+    {
+        let mut write = pin!(rig.session.write_response(response(200)));
+        assert!(poll(write.as_mut()).is_pending());
+        assert_eq!(rig.received.read_available(), &SUCCESS[..2]);
+        rig.received.stop_sending(code);
+        grant(&rig.window, SUCCESS.len() - 2);
+        let Poll::Ready(Err(WriteResponseError::Write {
+            source: WriteRequestStreamError::Stream { source },
+        })) = poll(write.as_mut())
+        else {
+            panic!("the peer stopped the response")
+        };
+        assert_eq!(source.source, MemoryWriteError::Stopped { code });
+    }
+    assert_eq!(rig.session.state(), SessionState::Declared);
+    let mut session = pin!(rig.session);
+    session.as_mut().abort(code).unwrap();
+    assert_eq!(session.state(), SessionState::Declared);
+}
+
+fn grant(window: &Window, bytes: usize) {
+    let waker = {
+        let mut credit = window.borrow_mut();
+        assert_eq!(credit.remaining, 0);
+        credit.remaining = bytes;
+        credit
+            .waiting
+            .take()
+            .expect("a write is waiting for credit")
+    };
+    waker.wake();
+}

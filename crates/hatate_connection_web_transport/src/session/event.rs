@@ -1,8 +1,9 @@
 //! What the capsules of the CONNECT stream say, as the session reads them
-//! ([`Session::next_event`], [`SessionEvent`]).
+//! ([`SessionReader::next_event`], [`SessionEvent`]).
 use core::{
     fmt,
     future::poll_fn,
+    ops::ControlFlow,
     pin::{Pin, pin},
     str::Utf8Error,
     task::{Context, Poll},
@@ -10,25 +11,39 @@ use core::{
 
 #[cfg(doc)]
 use hatate_connection::DataStreamReader;
-use hatate_connection::{DataStream, ReadRequestStreamError};
+use hatate_connection::{
+    DataFramesSource, NextDataFrame, ReadRequestStreamError, RequestStreamRole,
+};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
-use iku_capsule::{CapsuleHeader, ReadCapsuleHeaderHostExt as _, SkipCapsuleValueHostExt as _};
-use iku_web_transport::{
-    ApplicationErrorMessageTooLongError, CloseSession, CloseSessionHeader, CloseSessionHeaderError,
-    DrainSession, ReadCloseSessionHostExt as _, WebTransportCapsuleType,
+use iku_capsule::{
+    Capsule, CapsuleHeader, CapsuleType, ReadCapsuleHeaderExt as _, SkipCapsuleValueExt as _,
 };
-use nitori_call::{Receiver, ReceiverFamily};
+use iku_web_transport::{
+    ApplicationErrorMessageTooLongError, CloseSessionHeader, CloseSessionHeaderError, DrainSession,
+    ReadCloseSessionExt as _,
+};
+use nitori_call::{
+    CallSlot, Direct, DirectView, Emitter, LentAccess as _, LentCall, LentSlot, Operation,
+    Receiver, Segmented, Start,
+};
 #[cfg(doc)]
 use nitori_io::prelude::*;
-use nitori_io::{AtEnd, adapters::ReadLimit};
-use snafu::{ResultExt as _, Snafu};
+use nitori_io::{
+    AtEndExt as _,
+    adapters::{Joined, SegmentJoin},
+};
+use snafu::Snafu;
 
 use super::{
-    InactiveSessionError, MetadataOf, Parts, Reading, ReceiveErrorOf, Session, SessionState,
-    forget, panicked_state, terminate,
+    InactiveSessionError, MetadataOf, ReceiveErrorOf, SessionCapsuleType, SessionReader,
+    TerminatedSessionError,
+    running::{Life, Outcome, ReadTurn, Work, wake},
 };
+use nitori_sync::Synchronization;
+mod value;
 use crate::connection::WebTransportConnection;
+pub use value::{CapsuleValue, ReadCapsuleValueError};
 
 mod failure;
 mod received_close;
@@ -36,9 +51,14 @@ mod received_close;
 use failure::Failure;
 pub use received_close::ReceivedClose;
 
-/// What the capsules of the CONNECT stream of an established [`Session`]
-/// say ([`Session::next_event`]).
-pub enum SessionEvent<'a, S: WebTransportConnection> {
+/// What the capsules of the CONNECT stream of an established [`super::Session`]
+/// say ([`SessionReader::next_event`]).
+pub enum SessionEvent<
+    'a,
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization,
+> {
     /// The peer closed the session ([draft §6]). [`ReceivedClose`] distinguishes
     /// WT_CLOSE_SESSION from a FIN without a close capsule.
     ///
@@ -55,10 +75,8 @@ pub enum SessionEvent<'a, S: WebTransportConnection> {
     /// leaves its side open keeps the event waiting, as one that sends
     /// nothing does.
     ///
-    /// It is the read of an event that reads on, and nothing else: the
-    /// application that drops the read goes on with another, which gives
-    /// the event, and one that reads no more events leaves the rest of the
-    /// stream unread.
+    /// The resident driver checks the tail even when the application is
+    /// not waiting for an event. Details remain available once after it ends.
     ///
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     #[doc(alias = "WT_CLOSE_SESSION")]
@@ -71,11 +89,10 @@ pub enum SessionEvent<'a, S: WebTransportConnection> {
     /// [draft §4.7]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.7
     #[doc(alias = "WT_DRAIN_SESSION")]
     DrainRequested(CapsuleHeader<MetadataOf<S>>),
-    /// A capsule came that the session does not interpret: one of a type of
-    /// [`WebTransportCapsuleType`] other than WT_CLOSE_SESSION,
-    /// WT_DRAIN_SESSION, those of flow control, WT_MAX_STREAM_DATA and
-    /// WT_STREAM_DATA_BLOCKED, or of a type that is not one. The application
-    /// reads its value, or leaves it ([`UninterpretedCapsule`]).
+    /// A capsule outside this session's vocabulary. Its type can still be
+    /// known to the application or another version of HTTP. Interpret its
+    /// original header and read its bounded payload as needed, then call
+    /// [`FinishCapsule::finish`], even if it was empty.
     ///
     /// The capsules of flow control ([draft §5.6]: WT_MAX_DATA,
     /// WT_MAX_STREAMS, WT_DATA_BLOCKED and WT_STREAMS_BLOCKED) are not given:
@@ -87,70 +104,34 @@ pub enum SessionEvent<'a, S: WebTransportConnection> {
     ///
     /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
     /// [draft §5.6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.6
-    UninterpretedCapsuleReceived(UninterpretedCapsule<'a, S>),
+    UninterpretedCapsuleReceived(UninterpretedCapsule<'a, S, R, Y>),
 }
 
-/// A capsule that a [`Session`] does not interpret, given to the
-/// application with its header and its value
-/// ([`SessionEvent::UninterpretedCapsuleReceived`]).
-///
-/// An endpoint drops a capsule of a type it does not know ([RFC 9297 §3.2]);
-/// the application may know it, or may drop it too. What it leaves of the
-/// value is skipped when the session reads the next event.
-///
-/// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
-pub struct UninterpretedCapsule<'a, S: WebTransportConnection> {
-    /// The type and length with their original widths and field metadata.
-    pub header: CapsuleHeader<MetadataOf<S>>,
-    /// The value, borrowed from the session.
-    pub value: CapsuleValue<'a, S>,
+/// An application capsule with both original fields and the right to
+/// read just this value from the session. Change the type representation
+/// with [`Capsule::try_into_type`] without giving up that right.
+pub type UninterpretedCapsule<'a, S, R, Y> =
+    Capsule<CapsuleType, CapsuleValue<'a, S, R, Y>, MetadataOf<S>>;
+
+/// Returns the current payload to the resident session driver.
+pub trait FinishCapsule {
+    /// Return this capsule and have the driver skip any unread bytes.
+    /// Explicit return is required even for a fully consumed or empty value.
+    /// Dropping an outstanding payload cancels the read and ends the session.
+    fn finish(self);
 }
 
-/// The value of an [`UninterpretedCapsule`]: the data stream of the CONNECT
-/// stream, held to the length of the value.
-///
-/// It is a receiver of `nitori_io`, which gives [`Read`], [`ReadChunk`],
-/// [`Skip`] and [`AtEnd`], and reads as at its end at the end of the value;
-/// it is read with the extension traits of `nitori_io` that take a receiver
-/// (such as `ReadChunkHostExt::read_chunk_unpin`). Its errors are
-/// [`ReadRequestStreamError`]. What it reads is counted by the session,
-/// across reads that are dropped too, so the session skips what is left of
-/// the value and no more. Each segment carries the metadata of its own
-/// payload bytes, excluding frame and capsule headers.
-pub struct CapsuleValue<'a, S: WebTransportConnection>(ValueLimit<'a, S>);
-
-/// The data stream held to what is left of a value, counted in the session.
-type ValueLimit<'a, S> = ReadLimit<DataStream<'a, S>, u64, &'a mut u64>;
-
-impl<'a, S: WebTransportConnection> Receiver for CapsuleValue<'a, S> {
-    type Family = <ValueLimit<'a, S> as Receiver>::Family;
-
-    fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
-    where
-        Self::Family: 'v,
-    {
-        Pin::new(&mut self.get_mut().0).view()
+impl<T, M, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+    FinishCapsule for Capsule<T, CapsuleValue<'_, S, R, Y>, M>
+{
+    fn finish(self) {
+        self.payload.finish();
     }
 }
 
-impl<S: WebTransportConnection> fmt::Debug for CapsuleValue<'_, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CapsuleValue")
-            .field("unread", self.0.quota())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<S: WebTransportConnection> fmt::Debug for UninterpretedCapsule<'_, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UninterpretedCapsule")
-            .field("header", &self.header.without_metadata())
-            .field("value", &self.value)
-            .finish()
-    }
-}
-
-impl<S: WebTransportConnection> fmt::Debug for SessionEvent<'_, S> {
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> fmt::Debug
+    for SessionEvent<'_, S, R, Y>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Closed(close) => f.debug_tuple("Closed").field(close).finish(),
@@ -160,13 +141,14 @@ impl<S: WebTransportConnection> fmt::Debug for SessionEvent<'_, S> {
                 .finish(),
             Self::UninterpretedCapsuleReceived(capsule) => f
                 .debug_tuple("UninterpretedCapsuleReceived")
-                .field(capsule)
+                .field(&capsule.header.without_metadata())
+                .field(&capsule.payload)
                 .finish(),
         }
     }
 }
 
-/// Why [`Session::next_event`] gave no event. `E` is the failure of the
+/// Why [`SessionReader::next_event`] gave no event. `E` is the failure of the
 /// layer's receiving end of the CONNECT stream.
 ///
 /// A variant that says the session reset the stream: the session reset its
@@ -183,12 +165,6 @@ pub enum NextEventError<E> {
         /// Which.
         source: InactiveSessionError,
     },
-    /// An earlier read of an event was dropped in the middle of a capsule
-    /// header or of the value of a WT_CLOSE_SESSION capsule, whose bytes it
-    /// took: the session does not read on from there, and reads no more
-    /// events. It may still be closed.
-    #[snafu(display("an earlier read of an event was dropped before it completed"))]
-    Interrupted,
     /// Reading the data stream of the CONNECT stream failed, as
     /// [`DataStreamReader`] fails, the peer resetting the stream included:
     /// the session reset its side of the stream and stopped the peer from
@@ -252,374 +228,321 @@ pub enum NextEventError<E> {
     StreamDataBlockedProhibited,
 }
 
-impl<'a, S: WebTransportConnection> Parts<'a, S> {
-    /// The session acts on `failure`, and gives the error it is.
-    fn fail(&mut self, failure: Failure<ReceiveErrorOf<S>>) -> NextEventError<ReceiveErrorOf<S>> {
-        let fallback = panicked_state(&self.reader, self.writer);
-        match failure {
-            Failure::Read(source) => {
-                // A reader that read to its end, or failed, stops nothing.
-                self.reader.as_mut().stop_sending(WT_SESSION_GONE);
-                self.writer.reset(WT_SESSION_GONE);
-                terminate(self.reading, &self.reader, fallback);
-                NextEventError::Read { source }
-            }
-            Failure::Malformed(error) => {
-                self.reader
-                    .as_mut()
-                    .stop_sending(ErrorCode::H3_MESSAGE_ERROR);
-                self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
-                terminate(self.reading, &self.reader, fallback);
-                error
-            }
+type Body<S> = Joined<DataFramesSource<S>>;
+type Sources<S> = (Body<S>, Direct<u64>);
+pin_project_lite::pin_project! {
+    /// Only the resident call pins the decoder and the next DATA frame.
+    pub(super) struct Progress<S:WebTransportConnection>{
+        #[pin]
+        next: CallSlot<DataFramesSource<S>, NextDataFrame>,
+        #[pin]
+        events: LentCall<Sources<S>,ReadEvents>,
+    }
+}
+impl<S: WebTransportConnection> Progress<S> {
+    pub(super) fn new() -> Self {
+        Self {
+            next: CallSlot::new(),
+            events: LentCall::new(ReadEvents),
         }
     }
+}
+struct ReadEvents;
 
-    /// The peer ended the session with `close`: the session finishes its
-    /// side of the stream in response ([draft §6]), and is terminated.
-    ///
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-    fn closed(&mut self, close: ReceivedClose<MetadataOf<S>>) -> SessionEvent<'a, S> {
-        let fallback = panicked_state(&self.reader, self.writer);
-        self.finish_in_response();
-        terminate(self.reading, &self.reader, fallback);
-        SessionEvent::Closed(close)
-    }
+/// A close takes effect before the operation waits for FIN. The close
+/// itself stays in the operation until the stream ends or data follows.
+enum Notice<M> {
+    DrainRequested(CapsuleHeader<M>),
+    Uninterpreted(CapsuleHeader<M>),
+    CloseReceived,
+}
 
-    /// Finishes this endpoint's side of the stream in response to the end
-    /// of the session that the peer sent ([draft §6]).
-    ///
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-    fn finish_in_response(&mut self) {
-        // A stream that the peer stopped is not finished, and the writer
-        // resets it instead: either is a response.
-        let _ = self.writer.finish();
-    }
+enum End<M> {
+    AtEnd(ReceivedClose<M>),
+    TrailingData(ReceivedClose<M>),
+}
 
-    /// The stream is malformed after the peer's WT_CLOSE_SESSION capsule,
-    /// which said `close`: something came after it ([draft §6]). The
-    /// session stops the peer and resets its side with H3_MESSAGE_ERROR,
-    /// unless it finished it already, and gives the close.
-    ///
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-    fn followed_close(&mut self, close: ReceivedClose<MetadataOf<S>>) -> SessionEvent<'a, S> {
-        let fallback = panicked_state(&self.reader, self.writer);
-        self.reader
-            .as_mut()
-            .stop_sending(ErrorCode::H3_MESSAGE_ERROR);
-        self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
-        terminate(self.reading, &self.reader, fallback);
-        SessionEvent::Closed(close)
-    }
+impl<S: WebTransportConnection> Operation<Sources<S>> for ReadEvents {
+    type Output = Result<End<MetadataOf<S>>, Failure<ReceiveErrorOf<S>>>;
+    type Yield = Notice<MetadataOf<S>>;
+}
 
-    /// Whether the data stream is at its end: the peer finished its side
-    /// ([`AtEnd`]). It takes nothing from the stream.
-    fn poll_at_end(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<bool, ReadRequestStreamError<ReceiveErrorOf<S>>>> {
-        let mut stream = pin!(self.reader.as_mut().data_stream());
-        <<DataStream<'_, S> as Receiver>::Family as AtEnd>::poll_at_end(
-            pin!(stream.as_mut().view()),
-            cx,
-        )
-    }
+type Slots<'s, S> = (LentSlot<'s, Body<S>>, LentSlot<'s, Direct<u64>>);
 
-    /// The peer sent a WT_CLOSE_SESSION capsule: the session
-    /// is terminated at once, finishes its side of the stream in response,
-    /// and reads on to the end of the peer's side, which nothing may come
-    /// before ([draft §6]). What came already with the capsule is found
-    /// before the session finishes its side, which it can then reset.
-    ///
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-    async fn closed_by_capsule(
-        &mut self,
-        header: CloseSessionHeader<MetadataOf<S>>,
-        value: CloseSession<MetadataOf<S>>,
-    ) -> Result<SessionEvent<'a, S>, NextEventError<ReceiveErrorOf<S>>> {
-        match poll_fn(|cx| Poll::Ready(self.poll_at_end(cx))).await {
-            Poll::Ready(Ok(true)) => {
-                return Ok(self.closed(ReceivedClose::Capsule { header, value }));
-            }
-            Poll::Ready(Ok(false)) => {
-                return Ok(self.followed_close(ReceivedClose::Capsule { header, value }));
-            }
-            Poll::Ready(Err(source)) => return Err(self.fail(Failure::Read(source))),
-            Poll::Pending => {}
-        }
-        self.finish_in_response();
-        forget(self.reading, &self.reader, SessionState::Established);
-        *self.reading = Reading::AfterClose { header, value };
-        self.after_close().await
-    }
+impl<'s, S: WebTransportConnection> Start<'s, Slots<'s, S>> for ReadEvents {
+    type Fut = impl Future<Output = <Self as Operation<Sources<S>>>::Output>;
 
-    /// Reads on after the peer's WT_CLOSE_SESSION capsule
-    /// ([`Reading::AfterClose`]) to the end of the peer's side, and gives
-    /// the close.
-    async fn after_close(
-        &mut self,
-    ) -> Result<SessionEvent<'a, S>, NextEventError<ReceiveErrorOf<S>>> {
-        let at_end = poll_fn(|cx| self.poll_at_end(cx)).await;
-        let Reading::AfterClose { header, value } = core::mem::replace(
-            self.reading,
-            Reading::Terminated {
-                state: SessionState::Established,
-            },
-        ) else {
-            // invariant: both callers found or set `AfterClose`, which only
-            // this replaces.
-            unreachable!("the caller is after the close")
-        };
-        let close = ReceivedClose::Capsule { header, value };
-        match at_end {
-            Ok(true) => Ok(SessionEvent::Closed(close)),
-            Ok(false) => Ok(self.followed_close(close)),
-            Err(source) => Err(self.fail(Failure::Read(source))),
-        }
-    }
-
-    /// Skips what is left of the value of the last capsule given to the
-    /// application, if anything is.
-    async fn skip_value(&mut self) -> Result<(), Failure<ReceiveErrorOf<S>>> {
-        let Reading::Value { left } = &mut *self.reading else {
-            return Ok(());
-        };
-        if *left > 0 {
-            let length = *left;
-            ReadLimit::borrowing(self.reader.as_mut().data_stream(), left)
-                .skip_capsule_value_unpin(length)
-                .await?;
-        }
-        *self.reading = Reading::NEXT_HEADER;
-        Ok(())
-    }
-
-    /// Reads the value using the checked header kept in [`Reading::CloseValue`].
-    async fn close_value(
-        &mut self,
-    ) -> Result<SessionEvent<'a, S>, NextEventError<ReceiveErrorOf<S>>> {
-        let Reading::CloseValue { left, header } = &mut *self.reading else {
-            unreachable!("the caller is in the value")
-        };
-        let checked = header.without_metadata();
-        if *left != close_value_len(checked) {
-            // A read that was dropped took part of the value.
-            *self.reading = Reading::Interrupted;
-            return Err(NextEventError::Interrupted);
-        }
-        let read = ReadLimit::borrowing(self.reader.as_mut().data_stream(), left)
-            .read_close_session_unpin(checked)
-            .await;
-        match read {
-            Ok(value) => {
-                // No value bytes remain. Move the original header only now:
-                // a dropped read that took no bytes can retry with it.
-                let Reading::CloseValue { header, .. } =
-                    core::mem::replace(self.reading, Reading::NEXT_HEADER)
-                else {
-                    unreachable!("only the stream was read")
+    fn start(
+        self,
+        (mut io, mut unread): Slots<'s, S>,
+        mut out: Emitter<'s, Notice<MetadataOf<S>>>,
+    ) -> Self::Fut {
+        async move {
+            while let Some(header) = io.read_capsule_header().await? {
+                // Hold a loan of the call access, never a borrow of the
+                // request reader across a suspension.
+                let Capsule {
+                    header,
+                    mut payload,
+                } = Capsule {
+                    payload: header.value_limit(&mut io),
+                    header,
                 };
-                self.closed_by_capsule(header, value).await
+                use SessionCapsuleType as Type;
+                match Type::of(header.capsule_type()) {
+                    // Flow control is disabled (draft §5.1). Its stream-level
+                    // capsules are prohibited over HTTP/3 (draft §5.4).
+                    Some(Type::FlowControl) => {
+                        payload.skip_capsule_value(header.length().get()).await?;
+                    }
+                    Some(Type::MaxStreamData) => {
+                        return Err(Failure::Malformed(NextEventError::MaxStreamDataProhibited));
+                    }
+                    Some(Type::StreamDataBlocked) => {
+                        return Err(Failure::Malformed(
+                            NextEventError::StreamDataBlockedProhibited,
+                        ));
+                    }
+                    Some(Type::CloseSession) => {
+                        let header = CloseSessionHeader::new(header).map_err(|error| {
+                            Failure::Malformed(match error {
+                                CloseSessionHeaderError::TooShort { .. } => {
+                                    NextEventError::CloseSessionTooShort
+                                }
+                                CloseSessionHeaderError::MessageTooLong { source } => {
+                                    NextEventError::CloseMessageTooLong { source }
+                                }
+                                CloseSessionHeaderError::NotCloseSession { .. } => {
+                                    unreachable!("the type was matched above")
+                                }
+                            })
+                        })?;
+                        let value = payload
+                            .read_close_session(header.without_metadata())
+                            .await?;
+                        let close = ReceivedClose::Capsule { header, value };
+                        out.emit(Notice::CloseReceived).await;
+                        return Ok(if io.at_end().await.map_err(Failure::Read)? {
+                            End::AtEnd(close)
+                        } else {
+                            End::TrailingData(close)
+                        });
+                    }
+                    Some(Type::DrainSession) => {
+                        if DrainSession::from_header(header.without_metadata()).is_err() {
+                            return Err(Failure::Malformed(NextEventError::DrainSessionNotEmpty));
+                        }
+                        out.emit(Notice::DrainRequested(header)).await;
+                    }
+                    None => {
+                        out.emit(Notice::Uninterpreted(header)).await;
+                        // The application released its limited view. From here
+                        // the skip owns its progress, even across cancelled waits.
+                        let left = unread
+                            .with(|view| core::mem::take(view.into_pin().get_pin_mut().get_mut()));
+                        payload.skip_capsule_value(left).await?;
+                    }
+                }
             }
-            Err(error) => Err(self.fail(error.into())),
+            Ok(End::AtEnd(ReceivedClose::Fin))
         }
     }
 }
 
-/// Whether the capsule with `header` is one of flow control ([draft §5.6]),
-/// which the session ignores while it does not enable flow control.
-///
-/// [draft §5.6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.6
-fn is_flow_control<M>(header: &CapsuleHeader<M>) -> bool {
-    matches!(
-        WebTransportCapsuleType::from_capsule_type(header.capsule_type()),
-        Some(
-            WebTransportCapsuleType::MaxData
-                | WebTransportCapsuleType::MaxStreamsBidirectional
-                | WebTransportCapsuleType::MaxStreamsUnidirectional
-                | WebTransportCapsuleType::DataBlocked
-                | WebTransportCapsuleType::StreamsBlockedBidirectional
-                | WebTransportCapsuleType::StreamsBlockedUnidirectional
-        )
-    )
-}
-
-/// The session error that the capsule with `header` is, if it is one that
-/// WebTransport over HTTP/3 prohibits ([draft §5.4]).
-///
-/// [draft §5.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.4
-fn prohibited<E, M>(header: &CapsuleHeader<M>) -> Option<NextEventError<E>> {
-    match WebTransportCapsuleType::from_capsule_type(header.capsule_type())? {
-        WebTransportCapsuleType::MaxStreamData => Some(NextEventError::MaxStreamDataProhibited),
-        WebTransportCapsuleType::StreamDataBlocked => {
-            Some(NextEventError::StreamDataBlockedProhibited)
+impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
+    /// Drive the decoder up to an application decision, not past it.
+    /// A pending DATA header remains in the same slot even if the reader
+    /// finishes early while waiting for it.
+    pub(super) fn progress(
+        &mut self,
+        progress: Pin<&mut Progress<S>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        if matches!(self.life, Life::Done(_)) {
+            if self.writer.polling() {
+                self.resident = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            return Poll::Ready(());
         }
-        _ => None,
+        self.resident = Some(cx.waker().clone());
+        if matches!(self.life, Life::LocalClose) {
+            return Poll::Pending;
+        }
+        let mut progress = progress.project();
+        match &mut self.read {
+            ReadTurn::Offered(_) | ReadTurn::Drain(_) => return Poll::Pending,
+            ReadTurn::Taken { next } => {
+                if next.is_some() {
+                    let mut frames = self.reader.data_frames();
+                    let result = DataFramesSource::<S>::poll_ready(
+                        progress.next,
+                        pin!(Pin::new(&mut frames).view()),
+                        cx,
+                    );
+                    match result {
+                        Poll::Ready(Ok(())) => wake(next),
+                        Poll::Ready(Err(source)) => {
+                            self.interrupt(
+                                Outcome::Failure(NextEventError::Read { source }),
+                                WT_SESSION_GONE,
+                            );
+                            return Poll::Ready(());
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+                return Poll::Pending;
+            }
+            ReadTurn::Driver => {}
+        }
+        loop {
+            let result = {
+                let mut body = pin!(SegmentJoin::borrowing(
+                    self.reader.data_frames(),
+                    progress.next.as_mut()
+                ));
+                progress.events.as_mut().poll_with_views(
+                    (
+                        pin!(body.as_mut().view()),
+                        pin!(DirectView(Pin::new(&mut self.unread))),
+                    ),
+                    cx,
+                )
+            };
+            match result {
+                Poll::Pending => {
+                    if matches!(self.life, Life::PeerClose) {
+                        let _ = self.writer.finish();
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(ControlFlow::Continue(Notice::Uninterpreted(header))) => {
+                    self.unread = header.length().get();
+                    self.read = ReadTurn::Offered(header);
+                    wake(&mut self.reading);
+                    return Poll::Pending;
+                }
+                Poll::Ready(ControlFlow::Continue(Notice::DrainRequested(header))) => {
+                    self.read = ReadTurn::Drain(header);
+                    wake(&mut self.reading);
+                    return Poll::Pending;
+                }
+                Poll::Ready(ControlFlow::Continue(Notice::CloseReceived)) => {
+                    self.close_directions();
+                    self.life = Life::PeerClose;
+                    wake(&mut self.writing);
+                }
+                Poll::Ready(ControlFlow::Break(end)) => {
+                    match end {
+                        Ok(End::AtEnd(close)) => {
+                            self.close_directions();
+                            let _ = self.writer.finish();
+                            self.done(Outcome::Closed(close));
+                        }
+                        Ok(End::TrailingData(close)) => {
+                            self.interrupt(Outcome::Closed(close), ErrorCode::H3_MESSAGE_ERROR)
+                        }
+                        Err(Failure::Read(source)) => self.interrupt(
+                            Outcome::Failure(NextEventError::Read { source }),
+                            WT_SESSION_GONE,
+                        ),
+                        Err(Failure::Malformed(error)) => {
+                            self.interrupt(Outcome::Failure(error), ErrorCode::H3_MESSAGE_ERROR)
+                        }
+                    }
+                    return Poll::Ready(());
+                }
+            }
+        }
     }
 }
 
-/// The length of the value of a WT_CLOSE_SESSION capsule with `header`.
-fn close_value_len(header: CloseSessionHeader) -> u64 {
-    header.capsule_header().length().get()
+enum Handoff<M> {
+    Value(CapsuleHeader<M>),
+    Drain(CapsuleHeader<M>),
+    Closed(ReceivedClose<M>),
 }
 
-impl<S: WebTransportConnection> Session<S> {
-    /// Reads the next event of the session: what the next capsule of the
-    /// CONNECT stream says ([`SessionEvent`]), once the session is
-    /// established.
-    ///
-    /// The session reads the data stream of the CONNECT stream
-    /// ([`DataStreamReader::data_stream`]) capsule by capsule; nothing else
-    /// reads it, so the application keeps a read of an event under way to
-    /// learn of the end of the session (see [the type](Session)). It handles
-    /// WT_CLOSE_SESSION as [draft §6] says: it reads the code and the
-    /// message, and is terminated at once: it finishes its own side of the
-    /// stream, and its HTTP datagrams are no longer sent. It reads on to the
-    /// end of the peer's side, which nothing may come before, and then gives
-    /// [`SessionEvent::Closed`]; something that comes makes the session
-    /// reset the stream with H3_MESSAGE_ERROR, and give the event all the
-    /// same. The stream ending after a whole capsule gives the event at
-    /// once, with [`ReceivedClose::Fin`]. It gives
-    /// WT_DRAIN_SESSION as [`SessionEvent::DrainRequested`]. It skips the
-    /// capsules of flow control, with their values, as it does not enable
-    /// flow control and an endpoint without it ignores them ([draft §5.1]):
-    /// WT_MAX_DATA, WT_MAX_STREAMS, WT_DATA_BLOCKED and WT_STREAMS_BLOCKED
-    /// ([draft §5.6]), which a later version that enables flow control will
-    /// read. WT_MAX_STREAM_DATA and WT_STREAM_DATA_BLOCKED are prohibited
-    /// ([draft §5.4]), and make the session reset the stream. It gives
-    /// every other capsule as [`SessionEvent::UninterpretedCapsuleReceived`],
-    /// whose value borrows the session. What the application leaves of that
-    /// value is skipped by the next read first.
-    ///
-    /// Once the session is terminated, reads fail, except for the one that
-    /// reads on to the end of the peer's side after its WT_CLOSE_SESSION,
-    /// which goes on until it gives [`SessionEvent::Closed`].
-    ///
-    /// # Cancellation
-    ///
-    /// The read may be dropped. What it read of the data stream is counted,
-    /// so a later read goes on from where it stopped: it skips the rest of
-    /// a value, and reads a capsule header from the start when nothing of it
-    /// was read. A read dropped after it took part of a capsule header, or of
-    /// the value of WT_CLOSE_SESSION, took bytes that are gone, as reading
-    /// them with `iku_capsule` and `iku_web_transport` takes them: the
-    /// session does not read on from the middle of the capsule, and later
-    /// reads fail with [`NextEventError::Interrupted`]. A read dropped while
-    /// it waits for the end of the peer's side after WT_CLOSE_SESSION took
-    /// nothing: the next read waits on, and gives [`SessionEvent::Closed`].
+struct Waiting<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>(
+    &'a SessionReader<S, R, Y>,
+);
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+    for Waiting<'_, S, R, Y>
+{
+    fn drop(&mut self) {
+        let _ = self.0.0.visit(|work| {
+            work.reading = None;
+        });
+    }
+}
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+    SessionReader<S, R, Y>
+{
+    /// Waits for the next handoff from the resident session driver.
+    /// Until it returns, dropping this future cancels just the wait. Once
+    /// a value has been handed over, call [`FinishCapsule::finish`]
+    /// even when its length is zero. A drain is complete upon delivery.
     ///
     /// # Errors
     ///
-    /// [`NextEventError`]: the session is not established or was terminated,
-    /// an earlier read was dropped in the middle of a capsule, reading the
-    /// stream failed, or the stream is malformed, for which the session
-    /// resets it.
-    ///
-    /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
-    /// [draft §5.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.4
-    /// [draft §5.6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.6
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
+    /// Returns a failure of the CONNECT stream once, then the session's
+    /// termination reason. The same applies to a peer close after its
+    /// details have been delivered once.
     pub async fn next_event(
-        self: Pin<&mut Self>,
-    ) -> Result<SessionEvent<'_, S>, NextEventError<ReceiveErrorOf<S>>> {
-        if matches!(self.reading, Reading::AfterClose { .. }) {
-            return self.parts().after_close().await;
-        }
-        self.check_active()
-            .context(next_event_error::InactiveSnafu)?;
-        let mut parts = self.parts();
-        let header = loop {
-            if let Err(failure) = parts.skip_value().await {
-                return Err(parts.fail(failure));
-            }
-            let header = match &mut *parts.reading {
-                Reading::Header { quota } if *quota == u64::MAX => {
-                    let read = ReadLimit::borrowing(parts.reader.as_mut().data_stream(), quota)
-                        .read_capsule_header_unpin()
-                        .await;
-                    match read {
-                        Ok(header) => header,
-                        Err(error) => return Err(parts.fail(error.into())),
+        &mut self,
+    ) -> Result<SessionEvent<'_, S, R, Y>, NextEventError<ReceiveErrorOf<S>>> {
+        let wait = Waiting(&*self);
+        let handoff = poll_fn(|cx| {
+            wait.0.0.read(
+                |work| {
+                    if !matches!(work.life, Life::Live) {
+                        // A closing write is already terminal for new handoffs.
+                        // Its final cause and a peer close's details may still
+                        // need the active poll or the peer FIN to complete.
+                        work.reading = Some(cx.waker().clone());
+                        return Poll::Pending;
                     }
-                }
-                Reading::CloseValue { .. } => return parts.close_value().await,
-                // A read that was dropped took part of the header.
-                Reading::Header { .. } | Reading::Interrupted => {
-                    *parts.reading = Reading::Interrupted;
-                    return Err(NextEventError::Interrupted);
-                }
-                // invariant: `skip_value` left no value, and `check_active`
-                // found the session not terminated.
-                Reading::Value { .. } | Reading::AfterClose { .. } | Reading::Terminated { .. } => {
-                    unreachable!("a value is skipped, and a terminated session reads nothing")
-                }
-            };
-            let Some(header) = header else {
-                break None;
-            };
-            if let Some(error) = prohibited(&header) {
-                return Err(parts.fail(Failure::Malformed(error)));
-            }
-            if !is_flow_control(&header) {
-                break Some(header);
-            }
-            // The value is skipped, by the next turn of the loop.
-            *parts.reading = Reading::Value {
-                left: header.length().get(),
-            };
-        };
-        let Some(header) = header else {
-            // The stream ended between two capsules ([draft §6]).
-            return Ok(parts.closed(ReceivedClose::Fin));
-        };
-        match WebTransportCapsuleType::from_capsule_type(header.capsule_type()) {
-            Some(WebTransportCapsuleType::CloseSession) => {
-                let header = match CloseSessionHeader::new(header) {
-                    Ok(header) => header,
-                    Err(CloseSessionHeaderError::TooShort { .. }) => {
-                        let error = NextEventError::CloseSessionTooShort;
-                        return Err(parts.fail(Failure::Malformed(error)));
+                    match core::mem::replace(&mut work.read, ReadTurn::Driver) {
+                        ReadTurn::Offered(header) => {
+                            work.read = ReadTurn::Taken { next: None };
+                            Poll::Ready(Ok(Handoff::Value(header)))
+                        }
+                        ReadTurn::Drain(header) => {
+                            wake(&mut work.resident);
+                            Poll::Ready(Ok(Handoff::Drain(header)))
+                        }
+                        other => {
+                            work.read = other;
+                            work.reading = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
                     }
-                    Err(CloseSessionHeaderError::MessageTooLong { source }) => {
-                        let error = NextEventError::CloseMessageTooLong { source };
-                        return Err(parts.fail(Failure::Malformed(error)));
-                    }
-                    // invariant: the type was matched above.
-                    Err(CloseSessionHeaderError::NotCloseSession { .. }) => {
-                        unreachable!("the capsule is a WT_CLOSE_SESSION capsule")
-                    }
-                };
-                *parts.reading = Reading::CloseValue {
-                    left: close_value_len(header.without_metadata()),
+                },
+                |out| {
+                    Poll::Ready(match out.take() {
+                        Outcome::Closed(close) => Ok(Handoff::Closed(close)),
+                        Outcome::Failure(error) => Err(error),
+                        Outcome::End(end) => Err(NextEventError::Inactive {
+                            source: InactiveSessionError::Terminated {
+                                source: TerminatedSessionError { end },
+                            },
+                        }),
+                    })
+                },
+            )
+        })
+        .await?;
+        drop(wait);
+        Ok(match handoff {
+            Handoff::Value(header) => {
+                SessionEvent::UninterpretedCapsuleReceived(UninterpretedCapsule {
                     header,
-                };
-                parts.close_value().await
+                    payload: CapsuleValue::new(self),
+                })
             }
-            Some(WebTransportCapsuleType::DrainSession) => {
-                if DrainSession::from_header(header.without_metadata()).is_err() {
-                    let error = NextEventError::DrainSessionNotEmpty;
-                    return Err(parts.fail(Failure::Malformed(error)));
-                }
-                *parts.reading = Reading::NEXT_HEADER;
-                Ok(SessionEvent::DrainRequested(header))
-            }
-            _ => {
-                let Parts {
-                    reader, reading, ..
-                } = parts;
-                *reading = Reading::Value {
-                    left: header.length().get(),
-                };
-                let Reading::Value { left } = reading else {
-                    unreachable!("the value was set above")
-                };
-                Ok(SessionEvent::UninterpretedCapsuleReceived(
-                    UninterpretedCapsule {
-                        header,
-                        value: CapsuleValue(ReadLimit::borrowing(reader.data_stream(), left)),
-                    },
-                ))
-            }
-        }
+            Handoff::Drain(header) => SessionEvent::DrainRequested(header),
+            Handoff::Closed(close) => SessionEvent::Closed(close),
+        })
     }
 }

@@ -80,7 +80,7 @@ where
 #[test]
 fn a_finished_message_ends_the_stream_and_is_not_reset() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.writer.finish().unwrap();
     assert!(open.peer_receive.finished());
@@ -91,7 +91,7 @@ fn a_finished_message_ends_the_stream_and_is_not_reset() {
 fn a_message_that_is_not_complete_is_not_finished() {
     let mut rig = Rig::new();
     // A client that wrote no request head.
-    let open = rig.writer(Role::Client);
+    let open = rig.writer(Client);
     let peer = open.peer_receive;
     let error = open.writer.finish().unwrap_err();
     assert!(
@@ -101,7 +101,7 @@ fn a_message_that_is_not_complete_is_not_finished() {
     assert!(!peer.finished());
     assert_eq!(peer.reset_code(), Some(ErrorCode::H3_REQUEST_CANCELLED));
     // A server that wrote only informational responses.
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(103, &[])))
         .unwrap();
     let peer = open.peer_receive;
@@ -113,7 +113,7 @@ fn a_message_that_is_not_complete_is_not_finished() {
     assert!(!peer.finished());
     assert_eq!(peer.reset_code(), Some(ErrorCode::H3_REQUEST_CANCELLED));
     // With the final response, it is.
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(404, &[])))
         .unwrap();
     open.writer.finish().unwrap();
@@ -123,7 +123,7 @@ fn a_message_that_is_not_complete_is_not_finished() {
 #[test]
 fn a_writer_dropped_before_it_finished_resets_the_stream() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     assert_eq!(open.peer_receive.reset_code(), None);
     drop(open.writer);
@@ -137,7 +137,7 @@ fn a_writer_dropped_before_it_finished_resets_the_stream() {
 #[test]
 fn a_writer_is_reset_with_the_code_it_is_given() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     open.writer.reset(ErrorCode::H3_REQUEST_REJECTED);
@@ -150,7 +150,7 @@ fn a_writer_is_reset_with_the_code_it_is_given() {
 #[test]
 fn the_sending_end_is_given_up_as_it_is_and_the_connection_checks_no_more() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let id = open.writer.id();
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     let before = open.written();
@@ -176,7 +176,7 @@ fn the_sending_end_is_given_up_as_it_is_and_the_connection_checks_no_more() {
 #[test]
 fn a_write_dropped_in_the_middle_abandons_the_writer() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
     {
@@ -213,7 +213,7 @@ fn a_write_dropped_in_the_middle_abandons_the_writer() {
 #[test]
 fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abandoned() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
     let error = rig
@@ -233,7 +233,7 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
         "{error:?}"
     );
 
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     let error = rig
         .run(
@@ -260,7 +260,7 @@ fn a_payload_that_ends_short_or_fails_leaves_the_frame_cut_and_the_writer_abando
 #[test]
 fn a_payload_that_cannot_tell_its_length_writes_nothing() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
     let error = rig
@@ -283,7 +283,7 @@ fn a_payload_that_cannot_tell_its_length_writes_nothing() {
 #[test]
 fn a_stream_the_peer_stopped_fails_the_write_and_the_finish() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     open.peer_receive
@@ -326,7 +326,7 @@ fn a_stream_the_peer_stopped_fails_the_write_and_the_finish() {
 #[test]
 fn a_head_written_to_a_stream_the_peer_stopped_fails_with_the_code_of_the_peer() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     open.peer_receive.stop_sending(ErrorCode::H3_NO_ERROR);
     let error = rig
         .run(open.writer.write_headers(&response(200, &[])))
@@ -347,7 +347,7 @@ fn a_head_written_to_a_stream_the_peer_stopped_fails_with_the_code_of_the_peer()
 #[test]
 fn a_connection_that_ended_is_what_fails_the_write() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     rig.own.close(ErrorCode::H3_NO_ERROR);
@@ -393,9 +393,9 @@ fn the_client_tells_the_reader_of_the_response_the_method_of_its_request() {
         frame
     };
     let mut rig = Rig::new();
-    let slot = MethodSlot::new();
-    let mut open = rig.writer_sharing(Role::Client, Some(slot.clone()));
-    let (mut reader, peer) = rig.reader_on_sharing(Role::Client, &response_bytes, &slot);
+    let slot = RequestRecord::new();
+    let mut open = rig.writer_sharing(Client, slot.clone());
+    let (mut reader, peer) = rig.reader_on_sharing(Client, &response_bytes, &slot);
     peer.end();
     rig.run(
         open.writer
@@ -410,9 +410,9 @@ fn the_client_tells_the_reader_of_the_response_the_method_of_its_request() {
 
     // The same response to a GET request is a message that is short of its
     // content, and to one that was not written at all, it is taken for one.
-    let slot = MethodSlot::new();
-    let mut open = rig.writer_sharing(Role::Client, Some(slot.clone()));
-    let (mut reader, peer) = rig.reader_on_sharing(Role::Client, &response_bytes, &slot);
+    let slot = RequestRecord::new();
+    let mut open = rig.writer_sharing(Client, slot.clone());
+    let (mut reader, peer) = rig.reader_on_sharing(Client, &response_bytes, &slot);
     peer.end();
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     assert!(matches!(
@@ -443,7 +443,8 @@ impl WithMethod for Headers {
 }
 
 #[test]
-fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_method_slot_unset() {
+fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_request_record_unset()
+ {
     use alloc::rc::Rc;
     use bytes::Buf;
     use core::{
@@ -588,7 +589,8 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_m
         inner: send,
         budget: 1,
     };
-    let mut writer = RequestStreamWriter::new(driver.clone(), limited, Role::Client, None);
+    let mut writer =
+        RequestStreamWriter::new(driver.clone(), limited, Client, RequestRecord::new());
 
     let mut cx = Context::from_waker(Waker::noop());
     let head = get(&[]);
@@ -600,7 +602,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_m
         matches!(err, WriteRequestStreamError::Interrupted),
         "{err:?}"
     );
-    assert!(writer.send.abandoned());
+    assert!(writer.stream.send.abandoned());
     assert_eq!(peer_stream.receive.read_available().len(), 1);
 
     let next_err = match pin!(writer.write_headers(&head)).poll(&mut cx) {
@@ -624,10 +626,10 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_m
         Err(FinishRequestStreamError::Interrupted)
     ));
 
-    // 2. Failing before sending (ConnectionEnded) does not prematurely write MethodSlot.
+    // 2. Failing before sending (ConnectionEnded) does not prematurely write RequestRecord.
     let mut rig = Rig::new();
-    let slot = MethodSlot::new();
-    let mut open = rig.writer_sharing(Role::Client, Some(slot.clone()));
+    let slot = RequestRecord::new();
+    let mut open = rig.writer_sharing(Client, slot.clone());
     rig.own.close(ErrorCode::H3_NO_ERROR);
     rig.settle();
     let err = rig

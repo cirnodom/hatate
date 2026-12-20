@@ -1,6 +1,8 @@
 //! Mark each byte on the receiving side of a real WebTransport session.
 //! A field's metadata must reproduce its bytes and their stream offsets in wire order.
 #![feature(impl_trait_in_assoc_type)]
+#[path = "event_metadata/application.rs"]
+mod application;
 mod common;
 
 use std::{
@@ -13,9 +15,9 @@ use std::{
 };
 
 use bytes::{BufMut, Bytes};
-use common::{CLIENT_CONTROL, data_frame, poll, response, wire_connect};
+use common::{CLIENT_CONTROL, Sync, data_frame, drive, poll, response, wire_connect};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices, Server,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream,
         ResetStreamAtLayer, SendDatagramError, StreamId,
@@ -26,7 +28,10 @@ use hatate_connection::{
     },
 };
 use hatate_connection_extended_connect::RequestStreamFrame;
-use hatate_connection_web_transport::{NextEventError, ReceivedClose, Session, SessionEvent};
+use hatate_connection_web_transport::{
+    FinishCapsule as _, InactiveSessionError, NextEventError, ReceivedClose, RunningSession,
+    Session, SessionEnd, SessionEvent, TerminatedSessionError,
+};
 use hatate_wire::{Role, error_code::ErrorCode};
 use nitori_call::{Receiver, family_receiver};
 use nitori_driver::nitori_hetero::list::list;
@@ -245,7 +250,7 @@ struct Rig {
     _peer: MemoryLayer,
     stream: MemoryBidirectionalStream,
     sent: usize,
-    session: Pin<Box<Session<Shared>>>,
+    session: RunningSession<Shared, Server, Sync>,
     driver: Shared,
 }
 
@@ -289,17 +294,9 @@ impl Rig {
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
-        let mut session = Box::pin(Session::declare(request).unwrap());
-        complete(
-            &driver,
-            session
-                .as_mut()
-                .connect_stream()
-                .unwrap()
-                .writer
-                .write_headers(response(200)),
-        )
-        .unwrap();
+        let mut session = Session::declare(request).unwrap();
+        complete(&driver, session.write_response(response(200))).unwrap();
+        let session = session.start::<Sync>().unwrap();
         Self {
             _peer: peer,
             stream,
@@ -329,12 +326,19 @@ impl Rig {
 
     /// Poll the next event until it needs more input, then drop the read.
     fn cancel(&mut self) {
-        let mut event = pin!(self.session.as_mut().next_event());
+        let mut event = pin!(drive(
+            &mut self.session.driver,
+            self.session.reader.next_event()
+        ));
         assert!(poll(event.as_mut()).is_pending());
     }
 
-    fn event(&mut self) -> SessionEvent<'_, Shared> {
-        complete(&self.driver, self.session.as_mut().next_event()).unwrap()
+    fn event(&mut self) -> SessionEvent<'_, Shared, Server, Sync> {
+        complete(
+            &self.driver,
+            drive(&mut self.session.driver, self.session.reader.next_event()),
+        )
+        .unwrap()
     }
 
     fn close(&mut self) -> ReceivedClose<Marks> {
@@ -344,11 +348,28 @@ impl Rig {
         }
     }
 
-    fn interrupted(&mut self) {
+    fn assert_closed_once(&mut self) {
         assert!(matches!(
-            complete(&self.driver, self.session.as_mut().next_event()),
-            Err(NextEventError::Interrupted)
+            poll(pin!(self.session.reader.next_event())),
+            Poll::Ready(Err(NextEventError::Inactive {
+                source: InactiveSessionError::Terminated {
+                    source: TerminatedSessionError {
+                        end: SessionEnd::PeerClosed
+                    }
+                }
+            }))
         ));
+    }
+
+    /// Each byte arrives in its own DATA frame with a fresh application wait.
+    /// Use only for prefixes that cannot yet produce an event.
+    fn cancel_after_each_byte(&mut self, prefix: &[u8]) -> Vec<usize> {
+        let mut offsets = Vec::new();
+        for &byte in prefix {
+            offsets.extend(self.send(&[byte]));
+            self.cancel();
+        }
+        offsets
     }
 }
 
@@ -395,10 +416,7 @@ fn no_progress_then_after_close_then_fin() {
     rig.cancel();
     rig.stream.send.end();
     verify(rig.close(), head.chain(value));
-    assert!(matches!(
-        complete(&rig.driver, rig.session.as_mut().next_event()),
-        Err(NextEventError::Inactive { .. })
-    ));
+    rig.assert_closed_once();
 }
 
 #[test]
@@ -413,16 +431,74 @@ fn split_everywhere_and_finish_immediately() {
 }
 
 #[test]
-fn partial_header_code_or_message_is_interrupted() {
-    for split in [1, 4, 5, 7, 10, 11] {
+fn a_cancelled_close_resumes_inside_the_header_code_or_message() {
+    for split in 1..CLOSE.len() {
         let mut rig = Rig::new();
-        rig.send(&CLOSE[..split]);
+        let first = rig.send(&CLOSE[..split]);
         rig.cancel();
-        rig.send(&CLOSE[split..]);
+        rig.cancel();
+        let second = rig.send(&CLOSE[split..]);
         rig.stream.send.end();
-        rig.interrupted();
-        rig.interrupted();
+        verify(rig.close(), first.chain(second));
+        rig.assert_closed_once();
     }
+}
+
+#[test]
+fn resuming_a_partial_header_registers_the_new_waiter() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    struct Signal(AtomicBool);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let mut rig = Rig::new();
+    let first = rig.send(&[0x80, 0]);
+    rig.cancel();
+
+    // The cancelled read used the no-op waker. No more bytes have arrived
+    // when the replacement read registers its own waker.
+    let signal = Arc::new(Signal(AtomicBool::new(false)));
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut read = pin!(rig.session.reader.next_event());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+
+    // The transport wakes the resident driver. Only the driver can finish
+    // the capsule header and wake the application's new waiter.
+    let resident = Arc::new(Signal(AtomicBool::new(false)));
+    let driver_waker = Waker::from(resident.clone());
+    let mut driver_cx = Context::from_waker(&driver_waker);
+    let mut driver = Pin::new(&mut rig.session.driver);
+    assert!(driver.as_mut().poll(&mut driver_cx).is_pending());
+    resident.0.store(false, Ordering::Relaxed);
+    signal.0.store(false, Ordering::Relaxed);
+    let rest = data_frame(&[0x78, 0xae, 0]);
+    let second = rig.sent + rest.len() - 3;
+    rig.stream.send.write(&rest);
+    assert!(resident.0.load(Ordering::Relaxed));
+    assert!(driver.as_mut().poll(&mut driver_cx).is_pending());
+    assert!(signal.0.load(Ordering::Relaxed));
+    let Poll::Ready(Ok(SessionEvent::DrainRequested(header))) = read.as_mut().poll(&mut cx) else {
+        panic!("expected the original drain capsule")
+    };
+    assert_eq!(header.capsule_type.metadata.bytes, [0x80, 0, 0x78, 0xae]);
+    assert_eq!(
+        header.capsule_type.metadata.offsets,
+        [first.start, first.start + 1, second, second + 1]
+    );
+    assert_eq!(header.length.metadata.bytes, [0]);
+    assert_eq!(header.length.metadata.offsets, [second + 2]);
 }
 
 #[test]
@@ -450,12 +526,16 @@ fn trailing_data_is_rejected_without_losing_close() {
 #[test]
 fn skipped_tail_does_not_leak_into_drain() {
     let mut rig = Rig::new();
-    let driver = rig.driver.clone();
     rig.send(&[
         0x40, 5, 0x40, 3, b'a', b'b', b'c', 0x80, 0, 0x78, 0xae, 0x40, 0,
     ]);
     {
-        let SessionEvent::UninterpretedCapsuleReceived(mut capsule) = rig.event() else {
+        let session = &mut rig.session;
+        let SessionEvent::UninterpretedCapsuleReceived(mut capsule) = complete(
+            &rig.driver,
+            drive(&mut session.driver, session.reader.next_event()),
+        )
+        .unwrap() else {
             panic!("expected an uninterpreted capsule")
         };
         assert_eq!(capsule.header.capsule_type.metadata.bytes, [0x40, 5]);
@@ -464,9 +544,16 @@ fn skipped_tail_does_not_leak_into_drain() {
             capsule.header.capsule_type_field().width(),
             VarIntWidth::Two
         );
-        let first = complete(&driver, capsule.value.read_chunk_unpin(NonZeroUsize::MIN))
-            .unwrap()
-            .unwrap();
+        let first = complete(
+            &rig.driver,
+            drive(
+                &mut session.driver,
+                capsule.payload.read_chunk_unpin(NonZeroUsize::MIN),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        capsule.finish();
         assert_eq!(&first.chunk[..], b"a");
         assert_eq!(first.metadata.bytes, b"a");
     }
@@ -481,19 +568,31 @@ fn skipped_tail_does_not_leak_into_drain() {
 #[test]
 fn field_offsets_survive_fragmented_skip_and_wait_for_fin() {
     let mut rig = Rig::new();
-    let driver = rig.driver.clone();
-    let unknown = rig.fragmented(&[0x40, 5, 0x40, 4, 0, 0]);
+    let mut unknown = rig.cancel_after_each_byte(&[0x40, 5, 0x40]);
+    unknown.extend(rig.fragmented(&[4, 0, 0]));
     {
-        let SessionEvent::UninterpretedCapsuleReceived(mut capsule) = rig.event() else {
+        let session = &mut rig.session;
+        let SessionEvent::UninterpretedCapsuleReceived(mut capsule) = complete(
+            &rig.driver,
+            drive(&mut session.driver, session.reader.next_event()),
+        )
+        .unwrap() else {
             panic!("expected an uninterpreted capsule")
         };
         assert_eq!(capsule.header.capsule_type.metadata.bytes, [0x40, 5]);
         assert_eq!(capsule.header.capsule_type.metadata.offsets, &unknown[..2]);
         assert_eq!(capsule.header.length.metadata.bytes, [0x40, 4]);
         assert_eq!(capsule.header.length.metadata.offsets, &unknown[2..4]);
-        let first = complete(&driver, capsule.value.read_chunk_unpin(NonZeroUsize::MIN))
-            .unwrap()
-            .unwrap();
+        let first = complete(
+            &rig.driver,
+            drive(
+                &mut session.driver,
+                capsule.payload.read_chunk_unpin(NonZeroUsize::MIN),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+        capsule.finish();
         assert_eq!(&first.chunk[..], &[0]);
         assert_eq!(first.metadata.bytes, [0]);
         assert_eq!(first.metadata.offsets, &unknown[4..5]);
@@ -503,8 +602,11 @@ fn field_offsets_survive_fragmented_skip_and_wait_for_fin() {
     // nor a reserved frame containing identical bytes can satisfy the skip.
     rig.write_frames(&[0, 0, 0x21, 2, 0, 0]);
     rig.cancel();
-    rig.fragmented(&[0, 0]);
-    let drain = rig.fragmented(&[0x80, 0, 0x78, 0xae, 0x40, 0]);
+    // Resume the skip, then replace the read between every byte of the
+    // next header. The final byte completes the event without more input.
+    rig.cancel_after_each_byte(&[0, 0]);
+    let mut drain = rig.cancel_after_each_byte(&[0x80, 0, 0x78, 0xae, 0x40]);
+    drain.extend(rig.send(&[0]));
     let SessionEvent::DrainRequested(header) = rig.event() else {
         panic!("expected WT_DRAIN_SESSION")
     };
@@ -514,7 +616,7 @@ fn field_offsets_survive_fragmented_skip_and_wait_for_fin() {
     assert_eq!(header.length.metadata.offsets, &drain[4..]);
 
     // An unknown frame repeats the message bytes between the two DATA frames.
-    let mut positions = rig.fragmented(&CLOSE[..11]);
+    let mut positions = rig.cancel_after_each_byte(&CLOSE[..11]);
     rig.write_frames(&[0x2a, 2, b'o', b'k']);
     positions.extend(rig.fragmented(&CLOSE[11..]));
     rig.cancel();

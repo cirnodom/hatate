@@ -11,7 +11,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf as _},
@@ -27,9 +26,10 @@ use hatate_wire::{
 use hatate_wire_qpack::stream::CriticalStreamError;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom;
+use nitori_hetero::{List, sum::Sum1};
 use nitori_io::{Read, Skip};
 
-type Parts = HList![Part];
+type Parts = List![Part];
 
 /// What opening a control stream came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,9 +60,7 @@ macro_rules! open {
                     let ReceivedStream::Known(known) = stream.transpose() else {
                         panic!("not a stream of a part");
                     };
-                    let Coproduct::Inl(http3) = known.transpose() else {
-                        unreachable!("one part");
-                    };
+                    let http3 = known.transpose().extract();
                     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
                         panic!("not a control stream");
                     };
@@ -77,13 +75,13 @@ macro_rules! open {
                         unreachable!();
                     };
                     match source.into_inner() {
-                        Coproduct::Inl(Http3UnidirectionalStreamError::MissingSettings {
+                        Sum1::V0(Http3UnidirectionalStreamError::MissingSettings {
                             frame_type,
                         }) => Opened::MissingSettings {
                             frame_type: frame_type.get(),
                             code,
                         },
-                        Coproduct::Inl(Http3UnidirectionalStreamError::Control { .. }) => {
+                        Sum1::V0(Http3UnidirectionalStreamError::Control { .. }) => {
                             Opened::Head(code)
                         }
                         _ => panic!("another failure of the part"),
@@ -202,9 +200,7 @@ async fn drop_next<
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("not a stream of a part");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
@@ -302,9 +298,7 @@ async fn frames_after_the_first<
     let ReceivedStream::Known(known_stream) = stream.transpose() else {
         panic!("not a stream of a part");
     };
-    let Coproduct::Inl(http3) = known_stream.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known_stream.transpose().extract();
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };

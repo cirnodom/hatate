@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes};
 use common::{CONTROL_WITH_SETTINGS, poll_once, qpack::static_get};
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, Data, LayerChoices, ReleasedReceiveStream,
-    RequestStreamFrame, RequestStreamReader, SharedConnectionDriver,
+    RequestStreamFrame, RequestStreamReader, Server, SharedConnectionDriver,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, StreamId},
     test_support::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
@@ -190,7 +190,7 @@ impl QuicLayer for MarkedLayer {
 
 type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MarkedLayer>>>>;
 
-fn with_request(test: impl AsyncFnOnce(RequestStreamReader<Shared>, MemorySendStream)) {
+fn with_request(test: impl AsyncFnOnce(RequestStreamReader<Shared, Server>, MemorySendStream)) {
     let (peer, server) = memory_layers();
     let shared: Shared = Rc::new(RefCell::new(ConnectionDriver::new(
         MarkedLayer(server),

@@ -1,12 +1,12 @@
 //! The stream a reader reads: what it has of it, and reading the head of
 //! the next frame from it.
-use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire::{
     frame::{Frame, FrameType, RequestFrameType},
     poisonable::Poisonable,
 };
+use nitori_driver::nitori_hetero::sum::Sum1;
 
-use super::{ReaderError, RequestStreamReader, data_stream::advance};
+use super::{MessageReader, ReaderError, data_stream::advance};
 use crate::{
     ConnectionComposition, SharedConnection,
     state::{RequestFrames, RequestIo},
@@ -82,7 +82,7 @@ pub(super) enum Head {
 /// Give the first frame if it has not been looked at and is known.
 /// Otherwise skip the unread payload and any reserved or unknown frames.
 pub(super) async fn next_head<S: SharedConnection>(
-    reader: &mut RequestStreamReader<S>,
+    reader: &mut MessageReader<S>,
 ) -> Result<Head, ReaderError<S>> {
     if let Input::First(frames) = &mut reader.input
         && let Some(head) = known_head(&frames.frame_ref())
@@ -98,16 +98,16 @@ pub(super) async fn next_head<S: SharedConnection>(
 /// The head of the frame the stream is at, if it is of a type this endpoint
 /// knows.
 pub(super) fn known_head<P, M>(
-    frame: &Frame<FrameType<Coproduct<RequestFrameType, CNil>>, P, M>,
+    frame: &Frame<FrameType<Sum1<RequestFrameType>>, P, M>,
 ) -> Option<Head> {
     let (frame_type, length) = match frame.frame_type() {
         FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
         FrameType::Reserved(_) | FrameType::Unknown(_) => return None,
     };
     Some(match frame_type {
-        Coproduct::Inl(RequestFrameType::Data) => Head::Data { length },
-        Coproduct::Inl(RequestFrameType::Headers) => Head::Headers,
-        Coproduct::Inl(RequestFrameType::PushPromise) => Head::PushPromise,
-        Coproduct::Inr(none) => match none {},
+        Sum1::V0(RequestFrameType::Data) => Head::Data { length },
+        Sum1::V0(RequestFrameType::Headers) => Head::Headers,
+        Sum1::V0(RequestFrameType::PushPromise) => Head::PushPromise,
+        Sum1::Next(none) => match none {},
     })
 }

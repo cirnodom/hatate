@@ -22,7 +22,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::HList;
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Role,
@@ -44,10 +43,11 @@ use hatate_wire::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{DecodeFrom, PoisonError};
+use nitori_hetero::List;
 use nitori_io::{Read, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 
 /// Polls `future` `polls` times and drops it; `true` if it completed.
 fn poll_then_drop<T>(future: impl Future<Output = T>, polls: usize) -> bool {

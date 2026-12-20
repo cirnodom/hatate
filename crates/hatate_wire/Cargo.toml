@@ -13,7 +13,7 @@ test-support = []
 
 [dependencies]
 bytes.workspace = true
-frunk_core.workspace = true
+nitori_hetero.workspace = true
 hatate_qpack.workspace = true
 hatate_wire_qpack.workspace = true
 nitori_call.workspace = true

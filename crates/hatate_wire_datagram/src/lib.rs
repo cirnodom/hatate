@@ -20,7 +20,6 @@
 )]
 
 use bytes::{Buf, BufMut};
-use frunk_core::{HList, coproduct::CNil};
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::set::{FramePart, FramePartOn},
@@ -34,6 +33,7 @@ use hatate_wire::{
     stream_type::StreamTypePart,
 };
 use nitori_call::ReceiverAccess;
+use nitori_hetero::{List, sum::Sum0};
 use nitori_io::{Combine, Read, Value, error::IncompleteError};
 use sakuya_var_int::{
     VarInt, VarIntField,
@@ -113,7 +113,7 @@ impl H3DatagramValueError {
 }
 
 impl SettingsPart for Part {
-    type Settings = HList![H3Datagram];
+    type Settings = List![H3Datagram];
 }
 
 impl FramePart for Part {
@@ -122,7 +122,7 @@ impl FramePart for Part {
 
 /// No frame types, on any kind of stream.
 impl<K: StreamKind> FramePartOn<K> for Part {
-    type FrameType = CNil;
+    type FrameType = Sum0;
 }
 
 impl StreamTypePart for Part {
@@ -131,24 +131,24 @@ impl StreamTypePart for Part {
 
 /// No streams of its own, in any class.
 impl<C: StreamClass, L> StreamPart<C, L> for Part {
-    type Claimed = CNil;
-    type Rejection = CNil;
-    type Stream<I, M> = CNil;
-    type ReadError<E> = CNil;
+    type Claimed = Sum0;
+    type Rejection = !;
+    type Stream<I, M> = Sum0;
+    type ReadError<E> = !;
 
-    fn map_stream_io<I, U, M>(stream: CNil, _map: impl FnOnce(I) -> U) -> CNil {
+    fn map_stream_io<I, U, M>(stream: Sum0, _map: impl FnOnce(I) -> U) -> Sum0 {
         match stream {}
     }
 
-    fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<CNil, CNil> {
+    fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<Sum0, !> {
         StreamVerdict::NotClaimed
     }
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
-        claimed: CNil,
+        claimed: Sum0,
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<CNil, CNil> {
+    ) -> Result<Sum0, !> {
         match claimed {}
     }
 }

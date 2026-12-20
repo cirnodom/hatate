@@ -8,7 +8,7 @@ use hatate_connection::{
     protocol::FindPartKept,
     quic::ResetStreamAtLayer,
 };
-use hatate_connection_datagram::DatagramConnection;
+use hatate_connection_datagram::{DatagramConnection, DeliveryNeeds};
 use nitori_driver::{
     call::RootOf,
     driver::Lend,
@@ -40,6 +40,9 @@ pub trait WebTransportConnection:
             Driver: Lend<
                 RootOf<<Self::Composition as ConnectionComposition>::Driver>,
                 SessionNeeds<Self::Composition>,
+            > + Lend<
+                RootOf<<Self::Composition as ConnectionComposition>::Driver>,
+                DeliveryNeeds<Self::Composition, WebTransportSessions>,
             >,
         >,
     >
@@ -53,6 +56,9 @@ where
     <S::Composition as ConnectionComposition>::Driver: Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
             SessionNeeds<S::Composition>,
+        > + Lend<
+            RootOf<<S::Composition as ConnectionComposition>::Driver>,
+            DeliveryNeeds<S::Composition, WebTransportSessions>,
         >,
 {
 }

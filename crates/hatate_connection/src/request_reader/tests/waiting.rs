@@ -7,7 +7,7 @@ fn a_read_dropped_inside_a_field_section_abandons_the_reader() {
     let _peer = rig.open_peer();
     let decoder = rig.decoder_stream();
     decoder.read_available();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &[0x01, 0x06, 0x03, 0x00]);
+    let (mut reader, raw) = rig.reader_on(Server, &[0x01, 0x06, 0x03, 0x00]);
     {
         let mut next = Box::pin(read_frame(&mut reader));
         assert!(rig.waits(&mut next), "blocked");
@@ -33,7 +33,7 @@ fn a_read_dropped_inside_a_field_section_abandons_the_reader() {
 #[test]
 fn a_read_dropped_while_it_waits_for_a_frame_loses_nothing() {
     let mut rig = Rig::new();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &get());
+    let (mut reader, raw) = rig.reader_on(Server, &get());
     rig.run(read_frame(&mut reader)).unwrap();
     {
         let mut next = Box::pin(read_frame(&mut reader));
@@ -54,7 +54,7 @@ fn more_streams_blocked_than_the_setting_allows_fail_the_connection() {
     let maximum = usize::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap();
     let mut readers = Vec::new();
     for _ in 0..=maximum {
-        let (reader, raw) = rig.reader_on(Role::Server, &[0x01, 0x06, 0x03, 0x00]);
+        let (reader, raw) = rig.reader_on(Server, &[0x01, 0x06, 0x03, 0x00]);
         readers.push((reader, raw));
     }
     let mut waiting = Vec::new();
@@ -102,7 +102,7 @@ fn trailers_wait_for_the_table_too() {
     decoder.read_available();
     // `x-t: v` of the entry 0, inserted later.
     let trailer = headers_frame(&[0x02, 0x00, 0x80]);
-    let (mut reader, raw) = rig.reader_on(Role::Server, &[get(), trailer].concat());
+    let (mut reader, raw) = rig.reader_on(Server, &[get(), trailer].concat());
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     let mut next = Box::pin(read_frame(&mut reader));

@@ -8,11 +8,6 @@
 
 use crate::{ConnectionChoices, ConnectionDriver, Http, quic::StreamId};
 use alloc::vec::Vec;
-use core::ops::Add;
-use frunk_core::{
-    HList,
-    hlist::{HList, HNil},
-};
 use hatate_wire::{
     Role,
     settings::{
@@ -179,7 +174,7 @@ pub trait PartListStart: List {
     /// [`ConnectionDriver::with_settings`](crate::ConnectionDriver::with_settings).
     type Locals: List;
     /// The [`PartStart::Wire`] of every part, in the order of the parts.
-    type Wires: HList;
+    type Wires: List;
     /// The [`PartStart::DriverArgs`] of every part, in the order of the
     /// parts.
     #[doc(hidden)]
@@ -234,7 +229,7 @@ macro_rules! part_list_settings {
     (empty $empty:path) => {
         impl PartListStart for $empty {
             type Locals = $empty;
-            type Wires = HNil;
+            type Wires = $empty;
             type DriverArgs = $empty;
             fn default_locals() -> $empty {
                 $empty
@@ -249,12 +244,12 @@ macro_rules! part_list_settings {
         impl<$head: PartStart, $($ty: PartStart,)* $r: FullList + PartListStart>
             PartListStart for $krate::list::$shape<$head, $($ty,)* $r>
         where
-            HList![$head::Wire $(, $ty::Wire)*]: Add<$r::Wires, Output: HList>,
+            $r::Wires: FullList,
             $r::Locals: FullList,
             $r::DriverArgs: FullList,
         {
             type Locals = $krate::list::$shape<$head::Local, $($ty::Local,)* $r::Locals>;
-            type Wires = <HList![$head::Wire $(, $ty::Wire)*] as Add<$r::Wires>>::Output;
+            type Wires = $krate::list::$shape<$head::Wire, $($ty::Wire,)* $r::Wires>;
             type DriverArgs =
                 $krate::list::$shape<$head::DriverArgs, $($ty::DriverArgs,)* $r::DriverArgs>;
             fn default_locals() -> Self::Locals {
@@ -350,6 +345,45 @@ pub enum StreamSide {
     Send,
 }
 
+#[doc(hidden)]
+pub use crate::request_record::RequestAbortHandle;
+
+/// A server took the final response for encoding, or a client decoded it.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct FinalResponse<'a> {
+    /// The request whose response has reached this point.
+    pub stream: StreamId,
+    /// The side handling this response.
+    pub side: StreamSide,
+    /// The final status code.
+    pub status: StatusCode,
+    pub(crate) request: &'a crate::request_record::RequestRecord,
+}
+
+impl FinalResponse<'_> {
+    /// Used only by a part whose later input can still abort the request.
+    pub fn abort_handle(self) -> RequestAbortHandle {
+        self.request.abort_handle()
+    }
+}
+
+/// Why an extension stopped a request stream.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAbort {
+    /// A datagram arrived for a request without datagram semantics.
+    DatagramWithoutSemantics,
+}
+
+impl RequestAbort {
+    pub(crate) const fn code(self) -> hatate_wire::error_code::ErrorCode {
+        match self {
+            Self::DatagramWithoutSemantics => hatate_wire_datagram::H3_DATAGRAM_ERROR,
+        }
+    }
+}
+
 /// What a protocol part is told of the request streams of the application:
 /// for a part that keeps something of each stream, such as the HTTP
 /// datagrams that come for it. Every part implements it; a part that keeps
@@ -400,28 +434,14 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// while the application still holds its reader or writer.
     fn released(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
 
-    /// The final response of the request on `stream` is reached, with the
-    /// status code `status`: a server writes it, before it is encoded, and
-    /// a client read it. `side` is the side that reached it, the sending
-    /// side of a server and the receiving side of a client.
-    ///
-    /// `true` when the part aborts the stream: the caller aborts `side`
-    /// now, and the other side is aborted by its next operation
-    /// ([`take_abort`](Self::take_abort)).
+    /// Each part sees the final response. Return the reason for an
+    /// immediate abort of the side handling it. A part that may later
+    /// stop an end keeps a [`RequestAbortHandle`] for that purpose.
     fn final_response(
         _driver: &mut ConnectionDriver<T>,
-        _stream: StreamId,
-        _side: StreamSide,
-        _status: StatusCode,
-    ) -> bool {
-        false
-    }
-
-    /// Whether the part aborted `side` of the request stream `stream` since
-    /// it was last asked, which the reader or writer that asks carries out:
-    /// asked at the start of each operation that may fail.
-    fn take_abort(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) -> bool {
-        false
+        _response: FinalResponse<'_>,
+    ) -> Option<RequestAbort> {
+        None
     }
 
     /// The connection ended: the tasks of the application that wait on the
@@ -485,19 +505,12 @@ macro_rules! track_request_streams {
             }
             fn final_response(
                 driver: &mut ConnectionDriver<T>,
-                stream: StreamId,
-                side: StreamSide,
-                status: StatusCode,
-            ) -> bool {
-                // Every part is told, whichever aborts.
-                $head::final_response(driver, stream, side, status)
-                    $(| $ty::final_response(driver, stream, side, status))*
-                    | $r::final_response(driver, stream, side, status)
-            }
-            fn take_abort(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
-                $head::take_abort(driver, stream, side)
-                    $(| $ty::take_abort(driver, stream, side))*
-                    | $r::take_abort(driver, stream, side)
+                response: FinalResponse<'_>,
+            ) -> Option<RequestAbort> {
+                // Tell every part. Only the first reason is reported.
+                $head::final_response(driver, response)
+                    $(.or($ty::final_response(driver, response)))*
+                    .or($r::final_response(driver, response))
             }
             fn connection_ended(driver: &mut ConnectionDriver<T>) {
                 $head::connection_ended(driver);
@@ -529,7 +542,7 @@ pub trait Selection: Sized + 'static {
 impl Selection for Http {}
 
 // The extension contributes no frame or stream kinds.
-pub(crate) type WireParts = HList![hatate_wire::Part];
+pub(crate) type WireParts = List![hatate_wire::Part];
 /// The setting types of the composition `T`: those of every part, joined in
 /// the order of the parts, starting with HTTP/3's own.
 pub type SettingList<T> =

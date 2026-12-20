@@ -172,7 +172,6 @@ mod streams;
 
 use core::num::NonZeroUsize;
 
-use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
     ConnectionChoices, LayerOf,
     protocol::{DivideLocal, DividedLocal, PartStart},
@@ -193,6 +192,8 @@ pub use connection::NoDatagramSemanticsError;
 pub use connection::{DatagramConnection, DatagramNeeds};
 #[doc(hidden)]
 pub use driver::DatagramDriverArgs;
+#[doc(hidden)]
+pub use receiver::delivery::{DeferredDatagrams, Delivery, DeliveryNeeds};
 pub use receiver::{DatagramReceiveExt, DatagramReceiver};
 pub use sender::{DatagramLimits, DatagramSendExt, DatagramSender, SendHttpDatagramError};
 pub use split::{DatagramParts, ReuniteDatagramsError, SplitDatagramsError, SplitStream};
@@ -362,9 +363,6 @@ impl PartStart for Part {
         h3_datagram: Option<H3Datagram>,
         _role: Role,
     ) -> <<hatate_wire_datagram::Part as SettingsPart>::Settings as SettingList>::Slots {
-        HCons {
-            head: h3_datagram.map(Keyed::new),
-            tail: HNil,
-        }
+        nitori_driver::nitori_hetero::list![h3_datagram.map(Keyed::new)]
     }
 }

@@ -9,19 +9,21 @@ use iku_semantics::status::StatusClass;
 use nitori_call::OnReceiver;
 
 use super::{
-    Breach, Content, Head, Input, ReaderError, ReceivedLineOf, RequestStreamReader, Stage, StartOf,
-    Step, next_head, read_section, request_content, response_content,
+    Breach, Content, Head, Input, MessageReader, ReaderError, ReceivedLineOf, RequestStreamReader,
+    Stage, StartOf, Step, next_head, read_section, request_content, response_content,
 };
 use crate::{
-    BuildHeaders, ConnectionDriver, HeadersKind, ReadRequestStreamError, SharedConnection,
+    BuildHeaders, ConnectionDriver, HeadersKind, ReadRequestStreamError, RequestStreamRole,
+    SharedConnection,
     error::FrameOrderError,
     head::{self, MalformedMessageError},
-    method_slot::{MethodClass, MethodSlot},
     protocol::{ReadRequest, Selected, StreamSide},
+    request_record::MethodClass,
+    request_role::{Head as MessageHead, Message as _},
     state::RequestFrames,
 };
 
-impl<S: SharedConnection> RequestStreamReader<S> {
+impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     pub(super) async fn step<B: BuildHeaders>(
         &mut self,
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
@@ -30,29 +32,36 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
-        match self.stage {
+        match self.stream.stage {
             Stage::Ended => return Ok(Step::End),
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
             _ => {}
         }
-        if self.aborted() {
-            return Err(ReadRequestStreamError::DatagramWithoutSemantics);
+        if let Some(reason) = self.stream.aborted() {
+            return Err(ReadRequestStreamError::aborted(reason));
         }
-        if self.payload_truncated() {
-            return Err(self.fail_connection(Breach::Truncated));
+        if self.stream.payload_truncated() {
+            return Err(self.stream.fail_connection(Breach::Truncated));
         }
-        if self.reading_section {
+        if self.stream.reading_section {
             // A read was dropped in the middle of a field section.
-            return Err(self.interrupted());
+            return Err(self.stream.interrupted());
         }
-        if matches!(self.input, Input::Unread(_)) && !self.read_first_frame().await? {
-            return self.end();
+        if matches!(self.stream.input, Input::Unread(_)) && !self.read_first_frame().await? {
+            return self.stream.end();
         }
-        match next_head(self).await? {
-            Head::Data { length } => self.data(length),
+        match next_head(&mut self.stream).await? {
+            Head::Data { .. } if self.stream.stage == Stage::Head => {
+                let error = match R::ROLE {
+                    Role::Server => FrameOrderError::RequestWithoutHeaders,
+                    Role::Client => FrameOrderError::ResponseWithoutHeaders,
+                };
+                Err(self.stream.fail_connection(Breach::FrameOrder(error)))
+            }
+            Head::Data { length } => self.stream.data(length),
             Head::Headers => self.headers::<B>().await,
-            Head::PushPromise => Err(self.fail_connection(Breach::PushNotAllowed)),
-            Head::End => self.end(),
+            Head::PushPromise => Err(self.stream.fail_connection(Breach::PushNotAllowed)),
+            Head::End => self.stream.end(),
         }
     }
 
@@ -63,30 +72,104 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// follow: one dropped before the first byte of the frame leaves it as it
     /// was, and one dropped after it leaves the stream refusing the next read.
     async fn read_first_frame(&mut self) -> Result<bool, ReaderError<S>> {
-        let Input::Unread(io) = &mut self.input else {
+        let Input::Unread(io) = &mut self.stream.input else {
             return Ok(true);
         };
-        match RequestFrames::<S::Composition>::read::<OnReceiver, _>(io, self.role).await {
+        match RequestFrames::<S::Composition>::read::<OnReceiver, _>(io, R::ROLE).await {
             Ok(Some(state)) => {
-                let Input::Unread(io) = core::mem::replace(&mut self.input, Input::Gone) else {
+                let Input::Unread(io) = core::mem::replace(&mut self.stream.input, Input::Gone)
+                else {
                     unreachable!("the input was unread above")
                 };
-                self.input = Input::First(FrameStream::from_parts(FrameStreamParts { io, state }));
+                self.stream.input =
+                    Input::First(FrameStream::from_parts(FrameStreamParts { io, state }));
                 Ok(true)
             }
             // The stream ended: `end` gives the stream up as one that is done.
             Ok(None) => Ok(false),
-            Err(ReadFirstFrameError::Refused { .. }) => Err(self.interrupted()),
+            Err(ReadFirstFrameError::Refused { .. }) => Err(self.stream.interrupted()),
             // The receiving end stays with the reader until the failure is
             // handled, which gives it up as done: it is not dropped here,
             // which would stop a peer that may have reset the stream
             // ([RFC 9000 §3.5]).
             //
             // [RFC 9000 §3.5]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5
-            Err(error) => Err(self.read_failed(error.into())),
+            Err(error) => Err(self.stream.read_failed(error.into())),
         }
     }
 
+    /// A HEADERS frame came: the head of the request or of a response, or
+    /// trailers.
+    async fn headers<B: BuildHeaders>(
+        &mut self,
+    ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
+    where
+        B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
+        B::Line: From<ReceivedLineOf<S::Choices>>,
+        Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
+    {
+        let kind = if self.stream.stage == Stage::Head {
+            match R::ROLE {
+                Role::Server => HeadersKind::Request,
+                Role::Client => HeadersKind::Response,
+            }
+        } else {
+            self.stream.trailers_kind()?
+        };
+        let Some(frames) = self.stream.input.frames_mut() else {
+            return Err(ReadRequestStreamError::Failed);
+        };
+        self.stream.reading_section = true;
+        let read = read_section::<S, B>(
+            self.stream.connection.shared(),
+            self.stream.id,
+            frames,
+            kind,
+        )
+        .await;
+        self.stream.reading_section = false;
+        let section = read.map_err(|fault| self.stream.section_failed(fault))?;
+        match (self.message.head(), section.message) {
+            (MessageHead::Request, head::Message::Request(method)) => {
+                self.stream.request.set_class(method);
+                self.stream.content = request_content(method, section.length);
+                self.stream.stage = Stage::Content;
+            }
+            (MessageHead::Response(_), head::Message::Response(status))
+                if status.class() == StatusClass::Informational =>
+            {
+                // An informational response leaves the reader waiting for a final one.
+            }
+            (MessageHead::Response(response), head::Message::Response(status)) => {
+                let method = self.stream.request.get().unwrap_or(MethodClass::Other);
+                self.stream.content = response_content(method, status, section.length);
+                self.stream.stage = Stage::Content;
+                response.final_response = Some(status);
+                // The final response, which the parts that track the
+                // request streams learn with its status: a request without
+                // datagram semantics that has datagrams is aborted ([RFC
+                // 9297 §2]), and the response is not given.
+                //
+                // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
+                let id = self.stream.id;
+                if ConnectionDriver::<S::Composition>::TRACKS
+                    && let Some(reason) = self.stream.connection.shared().with(|driver| {
+                        driver.final_response(id, StreamSide::Receive, status, &self.stream.request)
+                    })
+                {
+                    self.stream.stop(reason.code());
+                    return Err(ReadRequestStreamError::aborted(reason));
+                }
+            }
+            (_, head::Message::Trailers) => self.stream.stage = Stage::Trailers,
+            // The section decoder checks the kind selected for this role.
+            _ => unreachable!("a checked section matches the incoming direction"),
+        }
+        Ok(Step::Headers(section.result))
+    }
+}
+
+impl<S: SharedConnection> MessageReader<S> {
     /// Whether the application read the payload of a DATA frame to the end
     /// of a stream that ended inside it: a frame cut short, which the reader
     /// answers by failing the connection, as it does when it finds the cut
@@ -103,16 +186,9 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     /// A DATA frame of `length` octets came.
     pub(super) fn data<T>(&mut self, length: u64) -> Result<Step<T>, ReaderError<S>> {
         match self.stage {
-            // A server's reader is not at a DATA frame first when the stream
-            // came from the dispatch, which fails the connection for one
-            // ([RFC 9114 §4.1]); the reader checks all the same, as a client's
-            // does for a response, and as one that did not come from it needs.
-            //
-            // [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-            Stage::Head => Err(self.fail_connection(Breach::FrameOrder(match self.role {
-                Role::Server => FrameOrderError::RequestWithoutHeaders,
-                Role::Client => FrameOrderError::ResponseWithoutHeaders,
-            }))),
+            // Frame reads checked the head, and a data stream only
+            // advances through the content.
+            Stage::Head => unreachable!("the message head was read before the DATA frame"),
             Stage::Trailers => {
                 Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameAfterTrailers)))
             }
@@ -136,71 +212,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         }
     }
 
-    /// A HEADERS frame came: the head of the request or of a response, or
-    /// trailers.
-    async fn headers<B: BuildHeaders>(
-        &mut self,
-    ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
-    where
-        B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
-        B::Line: From<ReceivedLineOf<S::Choices>>,
-        Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
-    {
-        let kind = self.headers_kind()?;
-        let Some(frames) = self.input.frames_mut() else {
-            return Err(ReadRequestStreamError::Failed);
-        };
-        self.reading_section = true;
-        let read = read_section::<S, B>(self.connection.shared(), self.id, frames, kind).await;
-        self.reading_section = false;
-        let section = read.map_err(|fault| self.section_failed(fault))?;
-        match section.message {
-            head::Message::Request(method) => {
-                if let Some(slot) = &self.method_slot {
-                    slot.set_class(method);
-                }
-                self.content = request_content(method, section.length);
-                self.stage = Stage::Content;
-            }
-            head::Message::Response(status) if status.class() == StatusClass::Informational => {
-                // An informational response leaves the reader waiting for a final one.
-            }
-            head::Message::Response(status) => {
-                let method = self
-                    .request_method
-                    .as_ref()
-                    .map(MethodClass::of)
-                    .or_else(|| self.method_slot.as_ref().and_then(MethodSlot::get))
-                    .unwrap_or(MethodClass::Other);
-                self.content = response_content(method, status, section.length);
-                self.stage = Stage::Content;
-                self.final_response = Some(status);
-                // The final response, which the parts that track the
-                // request streams learn with its status: a request without
-                // datagram semantics that has datagrams is aborted ([RFC
-                // 9297 §2]), and the response is not given.
-                //
-                // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-                let id = self.id;
-                if ConnectionDriver::<S::Composition>::TRACKS
-                    && self
-                        .connection
-                        .shared()
-                        .with(|driver| driver.final_response(id, StreamSide::Receive, status))
-                {
-                    self.stop_sending(hatate_wire_datagram::H3_DATAGRAM_ERROR);
-                    return Err(ReadRequestStreamError::DatagramWithoutSemantics);
-                }
-            }
-            head::Message::Trailers => self.stage = Stage::Trailers,
-        }
-        Ok(Step::Headers(section.result))
-    }
-
-    /// What the HEADERS frame that came is, by the stage the reader is in:
-    /// a head, or the trailers, whose coming ends the content; or a frame
-    /// out of order, which fails the connection.
-    pub(super) fn headers_kind(&mut self) -> Result<HeadersKind, ReaderError<S>> {
+    /// Checks a HEADERS frame after the head, before decoding its trailers.
+    pub(super) fn trailers_kind(&mut self) -> Result<HeadersKind, ReaderError<S>> {
         match self.stage {
             Stage::Trailers => {
                 Err(self.fail_connection(Breach::FrameOrder(FrameOrderError::FrameAfterTrailers)))
@@ -212,10 +225,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
                 self.content_complete()?;
                 Ok(HeadersKind::Trailers)
             }
-            _ => Ok(match self.role {
-                Role::Server => HeadersKind::Request,
-                Role::Client => HeadersKind::Response,
-            }),
+            _ => unreachable!("a reader after the head is in the content or trailers"),
         }
     }
 

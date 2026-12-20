@@ -19,9 +19,9 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices, ReadRequestStreamError,
-    RequestHead, RequestStreamFrame, RequestStreamReader, RequestStreamWriter, ResponseHead,
-    SharedConnectionDriver,
+    Client, ConnectionDriver, ConnectionHandle, Data, Headers, LayerChoices,
+    ReadRequestStreamError, RequestHead, RequestStreamFrame, RequestStreamReader,
+    RequestStreamRole, RequestStreamWriter, ResponseHead, Server, SharedConnectionDriver,
     error::ConnectionEnd,
     quic::BidirectionalStream,
     test_support::{MemoryLayer, MemoryReadError, MemorySendStream, memory_layers},
@@ -266,8 +266,8 @@ pub async fn yield_now() {
 /// The handle on a connection that `Connection` makes.
 pub type Handle = ConnectionHandle<Shared>;
 /// The ends of a request stream on such a connection.
-pub type Reader = RequestStreamReader<Shared>;
-pub type Writer = RequestStreamWriter<Shared>;
+pub type Reader<R> = RequestStreamReader<Shared, R>;
+pub type Writer<R> = RequestStreamWriter<Shared, R>;
 
 /// A client and a server on a pair of layers, with their connections.
 pub struct Pair {
@@ -300,7 +300,7 @@ impl Pair {
 /// # Panics
 ///
 /// When the stream cannot be opened.
-pub async fn open(handle: &Handle) -> (Reader, Writer) {
+pub async fn open(handle: &Handle) -> (Reader<Client>, Writer<Client>) {
     let BidirectionalStream { receive, send } = handle.open_request().await.unwrap();
     (receive, send)
 }
@@ -310,7 +310,7 @@ pub async fn open(handle: &Handle) -> (Reader, Writer) {
 /// # Panics
 ///
 /// When the connection cannot give one.
-pub async fn accept(handle: &Handle) -> (Reader, Writer) {
+pub async fn accept(handle: &Handle) -> (Reader<Server>, Writer<Server>) {
     let BidirectionalStream { receive, send } = handle.accept_request().await.unwrap();
     (receive, send)
 }
@@ -328,7 +328,7 @@ pub enum Seen {
 }
 
 /// Reads the next frame, a DATA frame to its end.
-pub async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadError> {
+pub async fn read_frame<R: RequestStreamRole>(reader: &mut Reader<R>) -> Result<Seen, ReadError> {
     match reader.next_frame::<RequestStreamFrame<_>>().await? {
         Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(Data(mut payload))) => {
@@ -350,7 +350,9 @@ pub async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadError> {
 
 /// Reads the frames to the end of the stream, or to the first error, which
 /// is given with what was read before it.
-pub async fn read_all(reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadError>) {
+pub async fn read_all<R: RequestStreamRole>(
+    reader: &mut Reader<R>,
+) -> (Vec<Seen>, Result<(), ReadError>) {
     let mut seen = Vec::new();
     loop {
         match read_frame(reader).await {
@@ -366,7 +368,7 @@ pub async fn read_all(reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadError>)
 /// # Panics
 ///
 /// When it is not.
-pub async fn read_head(reader: &mut Reader) -> Headers {
+pub async fn read_head<R: RequestStreamRole>(reader: &mut Reader<R>) -> Headers {
     match read_frame(reader).await {
         Ok(Seen::Headers(headers)) => headers,
         other => panic!("expected a HEADERS frame, got {other:?}"),
@@ -400,7 +402,7 @@ pub fn data_lengths(seen: &[Seen]) -> Vec<usize> {
 /// # Panics
 ///
 /// When it cannot be written.
-pub async fn write_data(writer: &mut Writer, bytes: &'static [u8]) {
+pub async fn write_data<R: RequestStreamRole>(writer: &mut Writer<R>, bytes: &'static [u8]) {
     writer
         .write_data(nitori_call::DirectAccess(Bytes::from_static(bytes)))
         .await

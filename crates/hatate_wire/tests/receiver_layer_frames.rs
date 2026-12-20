@@ -16,7 +16,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::HList;
 use hatate_wire::{
     Part, Role,
     error_code::ErrorCodeOf,
@@ -29,9 +28,10 @@ use hatate_wire::{
     test_support::{PacedSlice, PacedSliceError},
 };
 use nitori_call::{Receiver, ReceiverAccess, call};
+use nitori_hetero::List;
 use nitori_io::{Read, Skip};
 
-type Parts = HList![Part];
+type Parts = List![Part];
 
 macro_rules! walk_log {
     ($io:expr, $w:ident, $kind:ty, $role:expr, $take:expr, $known:expr, $stop:expr) => {{

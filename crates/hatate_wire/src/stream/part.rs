@@ -9,11 +9,11 @@
 //! not its own.
 use super::class::StreamClass;
 use core::future::Future;
-use frunk_core::{
-    coproduct::{CNil, Coproduct},
-    hlist::{HCons, HNil},
-};
 use nitori_call::ReceiverAccess;
+use nitori_hetero::{
+    list::{FullList, List0, NonEmpty, for_list_shapes},
+    sum::{Sum, Sum0},
+};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -40,7 +40,9 @@ pub enum StreamVerdict<T, R> {
 ///
 /// It is implemented by the marker type of each part, for each of the four
 /// classes; a part that opens no stream of a class gives
-/// [`StreamVerdict::NotClaimed`] there, with `CNil` for its types.
+/// [`StreamVerdict::NotClaimed`] there. Use `Sum0` for an empty stream
+/// alternative and `!` for a rejection or read failure that cannot occur:
+/// the latter implements [`core::error::Error`] in a sum of failures.
 #[diagnostic::on_unimplemented(
     message = "the part `{Self}` does not say what it makes of streams of class `{C}`",
     label = "implement `StreamPart<{C}, L>` for it, claiming nothing if it opens no stream of this class"
@@ -51,7 +53,7 @@ pub trait StreamPart<C: StreamClass, L> {
     type Claimed: Copy;
     /// Why this part rejects a stream of this class at its start, with
     /// [`ErrorCodeOf`](crate::error_code::ErrorCodeOf) giving the
-    /// connection error; `CNil` for a part that rejects none.
+    /// connection error. Use `!` for a part that rejects none.
     type Rejection;
     /// A stream of this part, on the access `I`, whose bytes carry the
     /// metadata `M`.
@@ -93,9 +95,8 @@ pub trait StreamPart<C: StreamClass, L> {
     ) -> impl Future<Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>>;
 }
 
-/// What a list of parts, `HNil` or `HCons<P, Ps>`, makes of the start of a
-/// stream of class `C`: the parts' claims, rejections, streams and failures
-/// as a `Coproduct` in the order of the list.
+/// What a list of parts makes of the start of a stream of class `C`.
+/// The claims, rejections, streams and failures are sums in list order.
 ///
 /// The verdicts combine thus: values are claimed by at most one part, so at
 /// most one part gives [`StreamVerdict::Claimed`] or [`StreamVerdict::Error`]
@@ -108,9 +109,9 @@ pub trait StreamSet<C: StreamClass, L> {
     /// Why a part of this list rejects a stream.
     type Rejection;
     /// A stream of a part of this list.
-    type Stream<I, M>;
+    type Stream<I, M>: Sum;
     /// A failure of a part of this list.
-    type ReadError<E>;
+    type ReadError<E>: Sum;
 
     /// Replaces the IO of the claimed stream while keeping its state.
     fn map_stream_io<I, U, M>(
@@ -130,72 +131,94 @@ pub trait StreamSet<C: StreamClass, L> {
     ) -> impl Future<Output = Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>>>;
 }
 
-impl<C: StreamClass, L> StreamSet<C, L> for HNil {
-    type Claimed = CNil;
-    type Rejection = CNil;
-    type Stream<I, M> = CNil;
-    type ReadError<E> = CNil;
+impl<C: StreamClass, L> StreamSet<C, L> for List0 {
+    type Claimed = Sum0;
+    type Rejection = Sum0;
+    type Stream<I, M> = Sum0;
+    type ReadError<E> = Sum0;
 
-    fn map_stream_io<I, U, M>(stream: CNil, _map: impl FnOnce(I) -> U) -> CNil {
+    fn map_stream_io<I, U, M>(stream: Sum0, _map: impl FnOnce(I) -> U) -> Sum0 {
         match stream {}
     }
 
-    fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<CNil, CNil> {
+    fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<Sum0, Sum0> {
         StreamVerdict::NotClaimed
     }
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
-        claimed: CNil,
+        claimed: Sum0,
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<CNil, CNil> {
+    ) -> Result<Sum0, Sum0> {
         match claimed {}
     }
 }
 
-impl<C: StreamClass, L, P: StreamPart<C, L>, Ps: StreamSet<C, L>> StreamSet<C, L> for HCons<P, Ps> {
-    type Claimed = Coproduct<P::Claimed, Ps::Claimed>;
-    type Rejection = Coproduct<P::Rejection, Ps::Rejection>;
-    type Stream<I, M> = Coproduct<P::Stream<I, M>, Ps::Stream<I, M>>;
-    type ReadError<E> = Coproduct<P::ReadError<E>, Ps::ReadError<E>>;
+// Split at the first part. The sum operations keep every result in the
+// canonical segmented layout, including when a returned stream changes IO.
+macro_rules! stream_set {
+    (empty $empty:path) => {};
+    (segment $root:ident::list::$list:ident; $rest:ident $tail:ident;
+        ($head:ident $first:ident) $(($item:ident $value:ident))*) => {
+        impl<Class, L, $head, $($item,)* $rest, Tail> StreamSet<Class, L>
+            for $root::list::$list<$head, $($item,)* $rest>
+        where
+            Class: StreamClass,
+            $head: StreamPart<Class, L>,
+            $rest: FullList,
+            Self: NonEmpty<Tail = Tail>,
+            Tail: StreamSet<Class, L, Claimed: Sum, Rejection: Sum>,
+            <Tail::Claimed as Sum>::Prepended<$head::Claimed>: Copy,
+        {
+            type Claimed = <Tail::Claimed as Sum>::Prepended<$head::Claimed>;
+            type Rejection = <Tail::Rejection as Sum>::Prepended<$head::Rejection>;
+            type Stream<I, M> =
+                <Tail::Stream<I, M> as Sum>::Prepended<$head::Stream<I, M>>;
+            type ReadError<Failure> =
+                <Tail::ReadError<Failure> as Sum>::Prepended<$head::ReadError<Failure>>;
 
-    fn map_stream_io<I, U, M>(
-        stream: Self::Stream<I, M>,
-        map: impl FnOnce(I) -> U,
-    ) -> Self::Stream<U, M> {
-        match stream {
-            Coproduct::Inl(stream) => Coproduct::Inl(P::map_stream_io(stream, map)),
-            Coproduct::Inr(stream) => Coproduct::Inr(Ps::map_stream_io(stream, map)),
-        }
-    }
+            fn map_stream_io<I, U, M>(
+                stream: Self::Stream<I, M>,
+                map: impl FnOnce(I) -> U,
+            ) -> Self::Stream<U, M> {
+                match Tail::Stream::<I, M>::split_head::<$head::Stream<I, M>>(stream) {
+                    Ok(first) => Tail::Stream::<U, M>::inject_head($head::map_stream_io(first, map)),
+                    Err(rest) => Tail::map_stream_io(rest, map).inject_tail::<$head::Stream<U, M>>(),
+                }
+            }
 
-    fn judge(value: VarInt, skipped: bool) -> StreamVerdict<Self::Claimed, Self::Rejection> {
-        use StreamVerdict::{Claimed, Error, ErrorUnlessClaimed, NotClaimed};
-        match (P::judge(value, skipped), Ps::judge(value, skipped)) {
-            (Claimed(claimed), _) => Claimed(Coproduct::Inl(claimed)),
-            (_, Claimed(claimed)) => Claimed(Coproduct::Inr(claimed)),
-            (Error(rejection), _) => Error(Coproduct::Inl(rejection)),
-            (_, Error(rejection)) => Error(Coproduct::Inr(rejection)),
-            (ErrorUnlessClaimed(rejection), _) => ErrorUnlessClaimed(Coproduct::Inl(rejection)),
-            (_, ErrorUnlessClaimed(rejection)) => ErrorUnlessClaimed(Coproduct::Inr(rejection)),
-            (NotClaimed, NotClaimed) => NotClaimed,
-        }
-    }
+            fn judge(value: VarInt, skipped: bool) -> StreamVerdict<Self::Claimed, Self::Rejection> {
+                use StreamVerdict::{Claimed, Error, ErrorUnlessClaimed, NotClaimed};
+                match ($head::judge(value, skipped), Tail::judge(value, skipped)) {
+                    (Claimed(claimed), _) => Claimed(Tail::Claimed::inject_head(claimed)),
+                    (_, Claimed(claimed)) => Claimed(claimed.inject_tail::<$head::Claimed>()),
+                    (Error(rejection), _) => Error(Tail::Rejection::inject_head(rejection)),
+                    (_, Error(rejection)) => Error(rejection.inject_tail::<$head::Rejection>()),
+                    (ErrorUnlessClaimed(rejection), _) => {
+                        ErrorUnlessClaimed(Tail::Rejection::inject_head(rejection))
+                    }
+                    (_, ErrorUnlessClaimed(rejection)) => {
+                        ErrorUnlessClaimed(rejection.inject_tail::<$head::Rejection>())
+                    }
+                    (NotClaimed, NotClaimed) => NotClaimed,
+                }
+            }
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
-        claimed: Self::Claimed,
-        field: Value<VarIntField<VarInt>, M>,
-        io: I,
-    ) -> Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>> {
-        match claimed {
-            Coproduct::Inl(claimed) => P::read(claimed, field, io)
-                .await
-                .map(Coproduct::Inl)
-                .map_err(Coproduct::Inl),
-            Coproduct::Inr(claimed) => Ps::read(claimed, field, io)
-                .await
-                .map(Coproduct::Inr)
-                .map_err(Coproduct::Inr),
+            async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
+                claimed: Self::Claimed,
+                field: Value<VarIntField<VarInt>, M>,
+                io: I,
+            ) -> Result<Self::Stream<I, M>, Self::ReadError<<I::Family as Read>::Error>> {
+                match Tail::Claimed::split_head::<$head::Claimed>(claimed) {
+                    Ok(first) => $head::read(first, field, io).await
+                        .map(Tail::Stream::<I, M>::inject_head)
+                        .map_err(Tail::ReadError::<<I::Family as Read>::Error>::inject_head),
+                    Err(rest) => Tail::read(rest, field, io).await
+                        .map(Sum::inject_tail::<$head::Stream<I, M>>)
+                        .map_err(Sum::inject_tail::<$head::ReadError<<I::Family as Read>::Error>>),
+                }
+            }
         }
-    }
+    };
 }
+for_list_shapes!(stream_set);

@@ -1,0 +1,164 @@
+//! A DATA frame can use a writer borrowed for the entire operation or
+//! one the owner lends anew on each poll. Both run the same frame codec.
+use super::{
+    DataFramesSink, DataPayloadSink, MessageWriter, WriteRequestStreamError, checks,
+    var_int_failure,
+};
+use crate::{
+    Data, LayerOf, SharedConnection,
+    quic::{QuicLayer, SendError},
+};
+use core::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    task::{Poll, ready},
+};
+use hatate_wire::frame::{Frame, Http3FrameType, NewFrameError, codec::EncodeFrameError};
+use nitori_call::{
+    CallSlot, Emitter, IntoReceiverAccess, LentAccess as _, LentSlot, Operation, ProvideAccess,
+    Receiver, ReceiverAccess, Start,
+};
+use nitori_codec::{EncodeInto, Widen, host::EncodeOperation};
+use nitori_io::{AtEnd, ExactLen};
+
+type SendFamily<S> =
+    <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family;
+
+pub(super) trait WithWriter<S: SharedConnection> {
+    fn with_writer<T>(&mut self, apply: impl FnOnce(&mut MessageWriter<S>) -> T) -> T;
+}
+impl<S: SharedConnection> WithWriter<S> for MessageWriter<S> {
+    fn with_writer<T>(&mut self, apply: impl FnOnce(&mut MessageWriter<S>) -> T) -> T {
+        apply(self)
+    }
+}
+impl<S: SharedConnection> WithWriter<S> for LentSlot<'_, DataFramesSink<S>> {
+    fn with_writer<T>(&mut self, apply: impl FnOnce(&mut MessageWriter<S>) -> T) -> T {
+        self.with(|view| apply(view.into_pin().get_mut().writer))
+    }
+}
+
+/// Encodes a payload directly into one DATA frame. The caller lends
+/// the same writer for the duration of each poll, without interleaving
+/// any other writes, and abandons it if this call is cancelled. The
+/// operation returns the payload encoder's output to its owner.
+impl<S, P, O, E> Operation<DataFramesSink<S>> for Data<P>
+where
+    S: SharedConnection,
+    P: IntoReceiverAccess,
+    P::Access: ReceiverAccess<Family: ExactLen<Length: Widen<u64>>>,
+    for<'s, 'a> P::Access: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+{
+    type Output = Result<
+        O,
+        WriteRequestStreamError<
+            SendError<LayerOf<S::Choices>>,
+            <<P::Access as ReceiverAccess>::Family as AtEnd>::RemainderError,
+            E,
+        >,
+    >;
+    type Yield = !;
+}
+impl<'v, S, P, O, E> Start<'v, LentSlot<'v, DataFramesSink<S>>> for Data<P>
+where
+    S: SharedConnection,
+    P: IntoReceiverAccess,
+    P::Access: ReceiverAccess<Family: ExactLen<Length: Widen<u64>>>,
+    for<'s, 'a> P::Access: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+{
+    type Fut = impl Future<Output = <Self as Operation<DataFramesSink<S>>>::Output>;
+    fn start(self, mut io: LentSlot<'v, DataFramesSink<S>>, _: Emitter<'v, !>) -> Self::Fut {
+        async move { send_data(&mut io, self.0.into_receiver_access()).await }
+    }
+}
+
+pub(super) async fn send_data<S: SharedConnection, P, O, E>(
+    target: &mut impl WithWriter<S>,
+    payload: P,
+) -> Result<
+    O,
+    WriteRequestStreamError<
+        SendError<LayerOf<S::Choices>>,
+        <P::AccessFamily as AtEnd>::RemainderError,
+        E,
+    >,
+>
+where
+    P: ProvideAccess<AccessFamily: ExactLen<Length: Widen<u64>>>,
+    for<'s, 'a> P: EncodeInto<DataPayloadSink<'s, 'a, S>, Output = O, Error = E>,
+{
+    target.with_writer(|writer| {
+        if let Some(reason) = writer.aborted() {
+            return Err(WriteRequestStreamError::aborted(reason));
+        }
+        if writer.send.abandoned() {
+            return Err(WriteRequestStreamError::Interrupted);
+        }
+        if let Some(ended) = crate::message::connection_ended(writer.connection.shared()) {
+            return Err(ended.into());
+        }
+        checks::data(writer.stage)
+    })?;
+    let frame = Frame::new_async(Http3FrameType::Data, payload)
+        .await
+        .map_err(|error| match error {
+            NewFrameError::Length { source } => {
+                WriteRequestStreamError::PayloadLengthUnknown { source }
+            }
+            NewFrameError::TooLong { length } => WriteRequestStreamError::PayloadTooLong { length },
+            // invariant: DATA is a type of HTTP/3, not of HTTP/2.
+            NewFrameError::Http2Type { .. } => {
+                unreachable!("DATA is not a frame type of HTTP/2")
+            }
+        })?;
+    let mut op = Some(EncodeOperation::new(frame));
+    let mut call = pin!(CallSlot::<SendFamily<S>, _>::new());
+    poll_fn(|cx| {
+        target.with_writer(|writer| {
+            let stream = if op.is_some() {
+                writer.send.begin().map_err(|failure| {
+                    failure.into_error::<_, WriteRequestStreamError<_, _, E>>(
+                        writer.connection.shared(),
+                    )
+                })?
+            } else {
+                writer
+                    .send
+                    .begun()
+                    .ok_or(WriteRequestStreamError::Interrupted)?
+            };
+            let outcome = ready!(call.as_mut().poll_with(
+                pin!(Pin::new(stream).view()),
+                cx,
+                |_| op.take()
+            ));
+            // A poll starts the encoding or resumes it. Nothing can remove
+            // the operation while the DATA frame is in progress.
+            Poll::Ready(
+                match outcome.expect("started the frame on the first poll") {
+                    Ok(written) => {
+                        writer.send.complete();
+                        Ok(written.payload)
+                    }
+                    Err(
+                        EncodeFrameError::Type { source } | EncodeFrameError::Length { source },
+                    ) => {
+                        // The stream cannot be written any more.
+                        writer.send.complete();
+                        Err(var_int_failure(source)
+                            .into_error::<_, WriteRequestStreamError<_, _, E>>(
+                                writer.connection.shared(),
+                            ))
+                    }
+                    Err(EncodeFrameError::ShortPayload { source }) => {
+                        Err(WriteRequestStreamError::PayloadLength { source })
+                    }
+                    Err(EncodeFrameError::Payload { source }) => {
+                        Err(WriteRequestStreamError::Payload { source })
+                    }
+                },
+            )
+        })
+    })
+    .await
+}

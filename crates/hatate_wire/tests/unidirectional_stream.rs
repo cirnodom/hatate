@@ -5,7 +5,6 @@
 mod common;
 
 use common::{next_critical_decoder, next_critical_encoder};
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::decoder_instruction::DecoderInstruction;
 use hatate_wire::test_support::{PacedSlice, PacedSliceError};
 use hatate_wire::{
@@ -30,10 +29,11 @@ use hatate_wire_qpack::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom;
+use nitori_hetero::{List, sum::Sum1};
 use nitori_io::{Read, ReadChunk, Skip, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
-type Parts = HList![Part];
+type Parts = List![Part];
 hatate_wire::assert_claims_valid!(Parts);
 
 /// One frame read: its type and the widths of its fields, its Length and
@@ -194,8 +194,8 @@ macro_rules! start {
                     Started::Unknown { type_field, value }
                 }
                 ReceivedStream::Known(known) => match known.transpose() {
-                    Coproduct::Inr(none) => match none.into_stream() {},
-                    Coproduct::Inl(http3) => match http3.transpose() {
+                    Sum1::Next(none) => match none {},
+                    Sum1::V0(http3) => match http3.transpose() {
                         Http3UnidirectionalStream::Control(stream) => {
                             let type_field = field_bytes(stream.type_field());
                             let mut control = stream.into_stream();
@@ -332,7 +332,7 @@ fn a_client_may_not_open_a_push_stream() {
                 value: 1,
                 code: ErrorCode::H3_STREAM_CREATION_ERROR,
                 // The part of HTTP/3 is the only part of the list.
-                reason: "Inl(ClientPushStreamError)".to_owned()
+                reason: "V0(ClientPushStreamError)".to_owned()
             }
         );
         // Only the type was read.
@@ -643,9 +643,7 @@ async fn control_frames<
     let ReceivedStream::Known(known_stream) = stream.transpose() else {
         panic!("not a stream of a part");
     };
-    let Coproduct::Inl(http3) = known_stream.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known_stream.transpose().extract();
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
@@ -730,9 +728,7 @@ async fn qpack_instructions<
     let ReceivedStream::Known(known_stream) = stream.transpose() else {
         panic!("not a stream of a part");
     };
-    let Coproduct::Inl(http3) = known_stream.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known_stream.transpose().extract();
     let mut seen = Vec::new();
     match http3.transpose() {
         Http3UnidirectionalStream::QpackEncoder(stream) => {

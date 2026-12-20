@@ -18,7 +18,7 @@ macro_rules! refused {
 #[test]
 fn data_before_the_head_is_refused_for_a_client_and_for_a_server() {
     let mut rig = Rig::new();
-    for role in [Role::Client, Role::Server] {
+    fn refused_before_head(rig: &mut Rig, role: impl RequestStreamRole) {
         let mut open = rig.writer(role);
         let error = rig.run(open.writer.write_data(data(b"x"))).unwrap_err();
         assert!(
@@ -27,8 +27,10 @@ fn data_before_the_head_is_refused_for_a_client_and_for_a_server() {
         );
         assert_eq!(open.written(), Vec::<u8>::new());
     }
+    refused_before_head(&mut rig, Client);
+    refused_before_head(&mut rig, Server);
     // An informational response is not the final one.
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(103, &[])))
         .unwrap();
     open.written();
@@ -47,7 +49,7 @@ fn data_before_the_head_is_refused_for_a_client_and_for_a_server() {
 #[test]
 fn no_frame_follows_the_trailers() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(async {
         open.writer.write_headers(&get(&[])).await.unwrap();
         open.writer
@@ -74,7 +76,7 @@ fn no_frame_follows_the_trailers() {
 #[test]
 fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&connect())).unwrap();
     open.written();
     refused!(
@@ -86,14 +88,14 @@ fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() 
     rig.run(open.writer.write_data(data(b"x"))).unwrap();
 
     // The server learns the method of the request from the reader.
-    let slot = MethodSlot::new();
+    let slot = RequestRecord::new();
     let head = headers_frame(&section(&[
         (":method", "CONNECT"),
         (":authority", "example.com:443"),
     ]));
-    let (mut reader, _peer) = rig.reader_on_sharing(Role::Server, &head, &slot);
+    let (mut reader, _peer) = rig.reader_on_sharing(Server, &head, &slot);
     rig.run(read_frame(&mut reader)).unwrap();
-    let mut open = rig.writer_sharing(Role::Server, Some(slot));
+    let mut open = rig.writer_sharing(Server, slot);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     open.written();
@@ -105,9 +107,9 @@ fn no_headers_follow_the_head_of_a_connect_request_or_its_successful_response() 
     );
     rig.run(open.writer.write_data(data(b"x"))).unwrap();
     // An unsuccessful response is a message, with trailers.
-    let slot = MethodSlot::new();
+    let slot = RequestRecord::new();
     slot.set(&Method::CONNECT);
-    let mut open = rig.writer_sharing(Role::Server, Some(slot));
+    let mut open = rig.writer_sharing(Server, slot);
     rig.run(async {
         open.writer
             .write_headers(&response(404, &[]))
@@ -133,7 +135,7 @@ fn pseudo_header_fields_must_be_those_of_the_position() {
         }
     };
     // A server writes a response, not a request.
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     let error = rig.run(open.writer.write_headers(&get(&[]))).unwrap_err();
     assert!(
         mismatch(HeadersKind::Response, HeadersKind::Request)(&error),
@@ -148,7 +150,7 @@ fn pseudo_header_fields_must_be_those_of_the_position() {
     );
     assert_eq!(open.written(), Vec::<u8>::new());
     // A client writes a request, not a response.
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let error = rig
         .run(open.writer.write_headers(&response(200, &[])))
         .unwrap_err();
@@ -174,7 +176,7 @@ fn pseudo_header_fields_must_be_those_of_the_position() {
     }
     assert_eq!(open.written(), Vec::<u8>::new());
     // A second final response is not trailers either.
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     open.written();
@@ -197,7 +199,7 @@ fn a_field_that_http3_does_not_carry_is_refused_not_removed() {
         }
         other => panic!("{other:?}"),
     };
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     for (field, name) in [
         ("connection", "connection"),
         ("proxy-connection", "proxy-connection"),
@@ -230,7 +232,7 @@ fn a_field_that_http3_does_not_carry_is_refused_not_removed() {
         assert_eq!(names(&error), field.as_bytes());
     }
     // Nor does a response, whose TE is none of a request's.
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     for field in ["connection", "te"] {
         let error = rig
             .run(
@@ -246,7 +248,7 @@ fn a_field_that_http3_does_not_carry_is_refused_not_removed() {
 #[test]
 fn a_request_of_the_standard_form_does_not_have_the_method_connect() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     refused!(
         rig,
         open,
@@ -260,7 +262,7 @@ fn a_request_of_the_standard_form_does_not_have_the_method_connect() {
 #[test]
 fn a_101_response_is_refused_and_the_other_informational_ones_are_not() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     refused!(
         rig,
         open,
@@ -308,7 +310,7 @@ fn request_to(
 #[test]
 fn a_host_field_that_differs_from_the_authority_is_refused() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     refused!(
         rig,
         open,
@@ -371,7 +373,7 @@ fn a_host_field_that_differs_from_the_authority_is_refused() {
 #[test]
 fn an_http_request_without_an_authority_and_a_host_field_is_refused() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     for scheme in [Scheme::HTTP, Scheme::HTTPS] {
         refused!(
             rig,
@@ -405,7 +407,7 @@ fn an_http_request_without_an_authority_and_a_host_field_is_refused() {
         &[("host", "example.com")],
     )))
     .unwrap();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&request_to(
         Scheme::new(Bytes::from_static(b"ftp")).unwrap(),
         None,
@@ -417,7 +419,7 @@ fn an_http_request_without_an_authority_and_a_host_field_is_refused() {
 #[test]
 fn the_authority_of_a_connect_request_has_a_port() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     refused!(
         rig,
         open,
@@ -441,7 +443,7 @@ fn the_authority_of_a_connect_request_has_a_port() {
 fn a_content_length_that_is_not_valid_is_refused_in_a_request_and_in_a_response() {
     let mut rig = Rig::new();
     let invalid = |lines: &[(&'static str, &'static str)]| fields(lines);
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     for lines in [
         &[("content-length", "abc")][..],
         &[("content-length", "-1")],
@@ -475,7 +477,7 @@ fn a_content_length_that_is_not_valid_is_refused_in_a_request_and_in_a_response(
     )
     .unwrap();
 
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     for status in [103, 200] {
         refused!(
             rig,

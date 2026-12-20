@@ -2,10 +2,6 @@
 //! The start of a bidirectional stream (RFC 9114 §6.1): reserved frames are
 //! skipped and told to the parts, which judge the first value that is not
 //! reserved; a request stream comes back at its first frame.
-use frunk_core::{
-    HList,
-    coproduct::{CNil, Coproduct},
-};
 use hatate_wire::test_support::{PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part,
@@ -28,6 +24,10 @@ use hatate_wire::{
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom as _;
 use nitori_codec::{payload::Buffered, prelude::*};
+use nitori_hetero::{
+    List,
+    sum::{Sum0, Sum1, Sum2},
+};
 use nitori_io::{Combine, Read, Skip, Value, Write, prelude::*};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -62,7 +62,7 @@ impl FramePart for Probe {
 }
 
 impl<K: StreamKind> FramePartOn<K> for Probe {
-    type FrameType = CNil;
+    type FrameType = Sum0;
 }
 
 /// What the probe's stream is: whether reserved frames came before its value.
@@ -77,7 +77,7 @@ macro_rules! probe_part {
             type Claimed = bool;
             type Rejection = ProbeRejection;
             type Stream<I, M> = ProbeStream;
-            type ReadError<E> = CNil;
+            type ReadError<E> = Sum0;
 
             fn map_stream_io<I, U, M>(
                 stream: ProbeStream,
@@ -101,7 +101,7 @@ macro_rules! probe_part {
                 skipped: bool,
                 _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
-            ) -> Result<ProbeStream, CNil> {
+            ) -> Result<ProbeStream, Sum0> {
                 Ok(ProbeStream { skipped })
             }
         }
@@ -111,8 +111,8 @@ macro_rules! probe_part {
 probe_part!(ClientInitiatedBidirectional);
 probe_part!(ServerInitiatedBidirectional);
 
-type Plain = HList![Part];
-type Probing = HList![Part, Probe];
+type Plain = List![Part];
+type Probing = List![Part, Probe];
 
 /// One frame read: its type, as the stream reads it, the width of the Type,
 /// the Length and the payload.
@@ -171,17 +171,20 @@ trait Classify {
     fn reason(&self) -> Reason;
 }
 
-impl Classify for CNil {
-    fn reason(&self) -> Reason {
-        match *self {}
-    }
-}
-
-impl<H: Classify, T: Classify> Classify for Coproduct<H, T> {
+impl<T: Classify> Classify for Sum1<T> {
     fn reason(&self) -> Reason {
         match self {
-            Coproduct::Inl(head) => head.reason(),
-            Coproduct::Inr(rest) => rest.reason(),
+            Self::V0(value) => value.reason(),
+            Self::Next(none) => match *none {},
+        }
+    }
+}
+impl<A: Classify, B: Classify> Classify for Sum2<A, B> {
+    fn reason(&self) -> Reason {
+        match self {
+            Self::V0(value) => value.reason(),
+            Self::V1(value) => value.reason(),
+            Self::Next(none) => match *none {},
         }
     }
 }
@@ -341,8 +344,8 @@ start!(
     Plain,
     ClientInitiatedBidirectional,
     |known| match known {
-        Coproduct::Inl(request) => request_frames(request).await,
-        Coproduct::Inr(none) => match none {},
+        Sum1::V0(request) => request_frames(request).await,
+        Sum1::Next(none) => match none {},
     }
 );
 start!(
@@ -356,11 +359,11 @@ start!(
     Probing,
     ClientInitiatedBidirectional,
     |known| match known {
-        Coproduct::Inl(request) => request_frames(request).await,
-        Coproduct::Inr(Coproduct::Inl(probe)) => Started::Probe {
+        Sum2::V0(request) => request_frames(request).await,
+        Sum2::V1(probe) => Started::Probe {
             skipped: probe.skipped
         },
-        Coproduct::Inr(Coproduct::Inr(none)) => match none {},
+        Sum2::Next(none) => match none {},
     }
 );
 start!(
@@ -368,11 +371,11 @@ start!(
     Probing,
     ServerInitiatedBidirectional,
     |known| match known {
-        Coproduct::Inl(none) => match none {},
-        Coproduct::Inr(Coproduct::Inl(probe)) => Started::Probe {
+        Sum2::V0(none) => match none {},
+        Sum2::V1(probe) => Started::Probe {
             skipped: probe.skipped
         },
-        Coproduct::Inr(Coproduct::Inr(none)) => match none {},
+        Sum2::Next(none) => match none {},
     }
 );
 
@@ -620,7 +623,7 @@ async fn rewrite<
     else {
         panic!("not a request stream");
     };
-    let Coproduct::Inl(mut request) = known.into_stream();
+    let Sum1::V0(mut request) = known.into_stream();
     loop {
         let frame = request.frame().map_payload(|payload| Buffered {
             source: payload,

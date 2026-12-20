@@ -1,5 +1,4 @@
 //! HTTP/3 error codes (RFC 9114 §8.1) and those of QPACK (RFC 9204 §6).
-use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire::{
     error_code::{ErrorCode, ErrorCodeOf},
     frame::control::GoawayFrame,
@@ -7,6 +6,7 @@ use hatate_wire::{
 };
 use hatate_wire_qpack::QpackErrorCode;
 use nitori_codec::prelude::*;
+use nitori_hetero::sum::Sum2;
 use sakuya_var_int::VarInt;
 
 /// A failure that calls for H3_ID_ERROR.
@@ -31,9 +31,9 @@ impl ErrorCodeOf<ErrorCode> for Uncoded {
 
 #[test]
 fn a_sum_and_its_wrapper_give_the_code_of_the_failure_they_hold() {
-    type Sum = Coproduct<Uncoded, Coproduct<Coded, CNil>>;
-    let uncoded: Sum = Coproduct::inject(Uncoded);
-    let coded: Sum = Coproduct::inject(Coded);
+    type Sum = Sum2<Uncoded, Coded>;
+    let uncoded: Sum = nitori_hetero::sum::inject(Uncoded);
+    let coded: Sum = nitori_hetero::sum::inject(Coded);
     assert_eq!(uncoded.error_code(), None);
     assert_eq!(coded.error_code(), Some(ErrorCode::H3_ID_ERROR));
     assert_eq!(PartsError::new(uncoded).error_code(), None);

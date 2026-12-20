@@ -1,49 +1,58 @@
+use core::{
+    pin::{Pin, pin},
+    task::{Context, Poll},
+};
 use hatate_qpack::section::EncodeFieldSectionError;
-use hatate_wire::{Role, frame::codec::EncodeFrameError};
-use nitori_codec::host::EncodeHostExt as _;
+use hatate_wire::frame::codec::EncodeFrameError;
+use iku_semantics::{
+    field::{FieldLine, FieldSection},
+    status::StatusCode,
+};
+use nitori_call::{Call, CallPoll, Lend, Receiver};
+use nitori_codec::host::EncodeOperation;
 
 use super::{
     Headers, PseudoHeaders, RequestStreamWriter, Stage, WriteAllError, WriteRequestStreamError,
     frame, method_class, var_int_failure,
 };
 use crate::{
-    ConnectionDriver, LayerOf, SharedConnection,
+    ConnectionDriver, LayerOf, RequestStreamRole, Server, SharedConnection,
     composition::EncodeHeadersError,
     error::ConnectionEndedError,
     message::SendFailure,
-    method_slot::MethodSlot,
+    protocol::WireRequest,
     protocol::{Selected, SendRequest, StreamSide},
-    qpack_table::SectionToken,
-    quic::{SendError, StreamId},
+    qpack_table::{HeadersFrame, SectionToken},
+    quic::{QuicLayer, SendError},
+    request_role::{Head, Message as _},
 };
 
-/// Rolls back an outstanding dynamic-table section if `write_headers` fails or
-/// its future is dropped before completing the frame write.
-struct RollbackHeadersOnDrop<'a, S: SharedConnection> {
-    shared: &'a S,
-    stream: StreamId,
-    token: Option<SectionToken>,
+/// Roll back the outstanding QPACK section if the frame stays incomplete.
+/// Once QUIC accepts the whole frame the writer must advance, even if
+/// waking an application task unwinds the operation.
+struct HeaderWrite<'a, S: SharedConnection> {
+    writer: &'a mut super::MessageWriter<S>,
+    progress: SectionProgress,
 }
 
-impl<'a, S: SharedConnection> RollbackHeadersOnDrop<'a, S> {
-    const fn new(shared: &'a S, stream: StreamId, token: Option<SectionToken>) -> Self {
-        Self {
-            shared,
-            stream,
-            token,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.token = None;
-    }
+enum SectionProgress {
+    Writing(Option<SectionToken>),
+    Written(Stage),
 }
 
-impl<S: SharedConnection> Drop for RollbackHeadersOnDrop<'_, S> {
+impl<S: SharedConnection> Drop for HeaderWrite<'_, S> {
     fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            self.shared
-                .with(|driver| driver.rollback_headers(self.stream, token));
+        match self.progress {
+            SectionProgress::Writing(Some(token)) => self
+                .writer
+                .connection
+                .shared()
+                .with(|driver| driver.rollback_headers(self.writer.id, token)),
+            SectionProgress::Writing(None) => {}
+            SectionProgress::Written(next) => {
+                self.writer.send.complete();
+                self.writer.stage = next;
+            }
         }
     }
 }
@@ -74,7 +83,7 @@ fn send_failure<W>(error: EncodeFrameError<W, EncodeFieldSectionError<W>>) -> Se
     }
 }
 
-impl<S: SharedConnection> RequestStreamWriter<S> {
+impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     /// Writes a HEADERS frame: the head of the message, an informational
     /// response before it, or its trailers. The field section is encoded
     /// with QPACK against the connection's encoder dynamic table, streaming
@@ -103,17 +112,27 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {
-        use iku_semantics::field::FieldSection;
+        let checked = self.prepare_headers(headers)?;
+        checked.encode()?.await.into_result()
+    }
 
-        if self.aborted() {
-            return Err(WriteRequestStreamError::DatagramWithoutSemantics);
+    fn prepare_headers<H: frame::IntoHeaders>(
+        &mut self,
+        headers: H,
+    ) -> Result<CheckedHeaders<'_, S, R, H>, ErrorOf<S>>
+    where
+        Selected<S::Composition>: SendRequest<H::Request>,
+    {
+        if let Some(reason) = self.stream.aborted() {
+            return Err(WriteRequestStreamError::aborted(reason));
         }
-        if self.send.abandoned() {
+        if self.stream.send.abandoned() {
             return Err(WriteRequestStreamError::Interrupted);
         }
         // Do not consume an application's one-shot source after the
         // connection has ended. The driver checks again before encoding.
         if let Some(end) = self
+            .stream
             .connection
             .shared()
             .with(|driver| driver.end_mut().cloned())
@@ -133,10 +152,15 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             },
             fields: fields.into_iter().collect::<FieldSection<_>>(),
         };
-        let request = self.method.as_ref().and_then(MethodSlot::get);
-        let next = self.checks.headers(self.stage, &headers, request)?;
-        if let (Role::Server, Stage::Head, PseudoHeaders::Response(response)) =
-            (self.role, self.stage, &headers.pseudo)
+        let message = self.message.head();
+        let next = super::checks::headers(
+            self.stream.stage,
+            &headers,
+            &message,
+            &self.stream.send.request,
+        )?;
+        if let (Head::Response(state), Stage::Head, PseudoHeaders::Response(response)) =
+            (message, self.stream.stage, &headers.pseudo)
             && next != Stage::Head
         {
             // The final response, before it is encoded, which the parts
@@ -145,26 +169,97 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
             // aborted ([RFC 9297 §2]), and the response is not written.
             //
             // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-            let id = self.id;
-            self.final_response.get_or_insert(response.value);
+            let id = self.stream.id;
+            state.final_response.get_or_insert(response.value);
             if ConnectionDriver::<S::Composition>::TRACKS
-                && self
-                    .connection
-                    .shared()
-                    .with(|driver| driver.final_response(id, StreamSide::Send, response.value))
+                && let Some(reason) = self.stream.connection.shared().with(|driver| {
+                    driver.final_response(
+                        id,
+                        StreamSide::Send,
+                        response.value,
+                        &self.stream.send.request,
+                    )
+                })
             {
-                self.send.abort(hatate_wire_datagram::H3_DATAGRAM_ERROR);
-                return Err(WriteRequestStreamError::DatagramWithoutSemantics);
+                self.stream.send.abort(reason);
+                return Err(WriteRequestStreamError::aborted(reason));
             }
         }
+        Ok(CheckedHeaders {
+            writer: self,
+            headers,
+            next,
+        })
+    }
+}
+
+type ErrorOf<S> = WriteRequestStreamError<SendError<LayerOf<<S as SharedConnection>::Choices>>>;
+
+type CollectedHeaders<H> = Headers<
+    FieldSection<
+        FieldLine<<H as frame::IntoHeaders>::NameData, <H as frame::IntoHeaders>::ValueData>,
+    >,
+    WireRequest,
+>;
+
+impl<S: SharedConnection> RequestStreamWriter<S, Server> {
+    /// Checks a response for a protocol that takes ownership of the whole
+    /// exchange. It can observe a final status before encoding and arrange
+    /// to release its queues during the last successful QUIC write.
+    /// Not stable. Use `write_headers` for ordinary HTTP.
+    #[doc(hidden)]
+    pub fn prepare_response<H: frame::IntoHeaders>(
+        &mut self,
+        headers: H,
+    ) -> Result<CheckedHeaders<'_, S, Server, H>, ErrorOf<S>>
+    where
+        Selected<S::Composition>: SendRequest<H::Request>,
+    {
+        self.prepare_headers(headers)
+    }
+}
+
+impl<S: SharedConnection, H: frame::IntoHeaders> CheckedHeaders<'_, S, Server, H> {
+    /// The status of this final head. Informationals do not settle a request.
+    pub fn final_status(&self) -> Option<StatusCode> {
+        match (&self.headers.pseudo, self.writer.stream.stage, self.next) {
+            (PseudoHeaders::Response(status), Stage::Head, next) if next != Stage::Head => {
+                Some(status.value)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A section checked on the original writer, before QPACK encoding.
+#[doc(hidden)]
+pub struct CheckedHeaders<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders> {
+    writer: &'a mut RequestStreamWriter<S, R>,
+    headers: CollectedHeaders<H>,
+    next: Stage,
+}
+
+impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
+    CheckedHeaders<'a, S, R, H>
+{
+    /// Encode a checked field section using this connection's QPACK tables.
+    /// The returned future borrows the writer until resolved or dropped.
+    pub fn encode(self) -> Result<EncodedHeaders<'a, S>, ErrorOf<S>> {
+        let Self {
+            writer: endpoint,
+            headers,
+            next,
+            ..
+        } = self;
         let class = match &headers.pseudo {
             PseudoHeaders::Request(pseudo) => Some(method_class(pseudo)),
             _ => None,
         };
-        let (frame, token) = self
+        let (frame, token) = endpoint
+            .stream
             .connection
             .shared()
-            .with(|driver| driver.encode_headers(self.id, headers))
+            .with(|driver| driver.encode_headers(endpoint.stream.id, headers))
             .map_err(|error| match error {
                 EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
                 EncodeHeadersError::ExtendedConnectNotEnabled => {
@@ -175,33 +270,97 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
                     WriteRequestStreamError::PayloadTooLong { length }
                 }
             })?;
-        let mut rollback = RollbackHeadersOnDrop::new(self.connection.shared(), self.id, token);
-        let stream = self.send.begin().map_err(|failure| {
-            failure.into_error::<_, WriteRequestStreamError<_>>(self.connection.shared())
+        let write = HeaderWrite {
+            writer: &mut endpoint.stream,
+            progress: SectionProgress::Writing(token),
+        };
+        let writer = &mut *write.writer;
+        writer.send.begin().map_err(|failure| {
+            failure.into_error::<_, WriteRequestStreamError<_>>(writer.connection.shared())
         })?;
-        if let (Role::Client, Some(class), Some(slot)) = (self.role, class, &self.method) {
+        if let (Head::Request, Some(class)) = (endpoint.message.head(), class) {
             // The reader of the response needs it as soon as the response
             // comes, which may be before this write completes.
-            slot.set_class(class);
+            writer.send.request.set_class(class);
         }
-        match stream.encode_unpin(frame).await {
-            Ok(_) => {
-                rollback.disarm();
-                // A section is written whole or not at all, as far as the
-                // writer is concerned: a write that fails leaves the stream
-                // unwritable, not the writer inside a frame.
-                self.send.complete();
-                self.stage = next;
+        Ok(EncodedHeaders {
+            write: Some(write),
+            call: Call::new(EncodeOperation::new(frame)),
+            next,
+        })
+    }
+}
+
+type SendFamily<S> =
+    <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::SendStream as Receiver>::Family;
+
+pin_project_lite::pin_project! {
+    /// Writes an encoded HEADERS frame. During a poll only the sending end
+    /// is touched. Keep the rollback guard in this future, outside the call:
+    /// if QUIC unwinds, it must not reborrow a still-borrowed connection.
+    #[doc(hidden)]
+    #[must_use = "an encoded HEADERS frame still needs to be written"]
+    pub struct EncodedHeaders<'a, S: SharedConnection> {
+        write: Option<HeaderWrite<'a, S>>,
+        #[pin]
+        call: Call<SendFamily<S>, EncodeOperation<HeadersFrame>>,
+        next: Stage,
+    }
+}
+
+impl<'a, S: SharedConnection> Future for EncodedHeaders<'a, S> {
+    type Output = HeadersWritten<'a, S>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let write = this.write.as_mut().expect("polled after completion");
+        let poll = {
+            let stream = write
+                .writer
+                .send
+                .begun()
+                .expect("the encoder began this frame");
+            let view = pin!(Pin::new(stream).view());
+            this.call.poll_return_with(Some(Lend::Fixed(view)), cx)
+        };
+        let result = match poll {
+            CallPoll::Pending => return Poll::Pending,
+            CallPoll::NeedsView | CallPoll::Releasable => unreachable!("a fixed view was lent"),
+            CallPoll::Ready(Ok(_)) => {
+                write.progress = SectionProgress::Written(*this.next);
                 Ok(())
             }
-            Err(error) => {
+            CallPoll::Ready(Err(error)) => {
                 let failure = send_failure(error);
-                // Keep the writer abandoned when `WriteZero` cut the frame short.
+                // WriteZero cut the frame short. Leave that writer abandoned.
                 if !matches!(failure, SendFailure::Abandoned) {
-                    self.send.complete();
+                    write.writer.send.complete();
                 }
-                Err(failure.into_error::<_, WriteRequestStreamError<_>>(self.connection.shared()))
+                Err(failure)
             }
-        }
+        };
+        Poll::Ready(HeadersWritten {
+            write: this.write.take().expect("the write is returned once"),
+            result,
+        })
+    }
+}
+
+/// A completed poll. Translate failures and release the QPACK guard after
+/// the caller has finished its connection operation.
+#[doc(hidden)]
+pub struct HeadersWritten<'a, S: SharedConnection> {
+    write: HeaderWrite<'a, S>,
+    result: Result<(), SendFailure<SendError<LayerOf<S::Choices>>>>,
+}
+
+impl<S: SharedConnection> HeadersWritten<'_, S> {
+    pub fn complete(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    pub fn into_result(self) -> Result<(), ErrorOf<S>> {
+        self.result
+            .map_err(|failure| failure.into_error(self.write.writer.connection.shared()))
     }
 }

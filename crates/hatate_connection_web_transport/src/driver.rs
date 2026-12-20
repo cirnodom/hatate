@@ -15,7 +15,6 @@ use hatate_connection::{
     quic::{DatagramLayer, StreamId},
 };
 use hatate_connection_datagram::driver_declarations::StreamDatagrams;
-use iku_semantics::status::StatusCode;
 use nitori_driver::{
     call::RootOf,
     component::{ArgsOf, Build, Component, Part, PartList},
@@ -101,9 +100,7 @@ hatate_connection::__composition! {
     >
 }
 
-/// The session follows its CONNECT stream: its final response establishes
-/// or rejects it, and it is forgotten once the application holds neither
-/// end of the stream.
+/// The connection forgets the request once neither end is held.
 impl<T: LendsSessionAndDatagrams> TrackRequestStreams<T> for crate::Part
 where
     T::Protocol: FindPartKept<T, crate::Part> + FindPartKept<T, hatate_connection_datagram::Part>,
@@ -118,41 +115,6 @@ where
         {
             driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.released(stream, side));
         }
-    }
-
-    /// A final response with a status other than 2xx, or with 204, 205 or
-    /// 206 ([RFC 9297 §3.2]), rejects the session on the stream: its HTTP
-    /// datagrams are dropped ([draft §3.2]). The stream itself is not
-    /// aborted.
-    ///
-    /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
-    /// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
-    fn final_response(
-        driver: &mut ConnectionDriver<T>,
-        stream: StreamId,
-        _side: StreamSide,
-        status: StatusCode,
-    ) -> bool {
-        if driver
-            .lend::<TrackNeeds<T>, _>(|list_pat![sessions, datagrams]| {
-                if sessions.final_response(stream, status) {
-                    datagrams.discard(stream);
-                }
-            })
-            .is_none()
-        {
-            let rejected = driver
-                .with_part_kept_mut::<crate::Part, _>(|remains| {
-                    remains.final_response(stream, status)
-                })
-                .unwrap_or(false);
-            if rejected {
-                driver.with_part_kept_mut::<hatate_connection_datagram::Part, _>(|datagrams| {
-                    datagrams.discard(stream);
-                });
-            }
-        }
-        false
     }
 }
 

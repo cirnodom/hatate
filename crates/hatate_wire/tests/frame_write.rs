@@ -6,7 +6,6 @@ mod common;
 use bytes::Bytes;
 use common::{field_bytes, frame_bytes};
 use core::num::NonZeroUsize;
-use frunk_core::hlist::HNil;
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice};
 use hatate_wire::{
     Role,
@@ -18,6 +17,7 @@ use hatate_wire::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{payload::Chunks, prelude::*};
+use nitori_hetero::list::List0;
 use nitori_io::{ExactLen, Read, ReadChunk, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
@@ -63,7 +63,7 @@ where
 {
     // Every type is read on a stream of a list of no parts, which looks
     // none up.
-    let mut stream = BorrowedFrames::<HNil, RequestStreamKind>::read(&mut *io, Role::Server)
+    let mut stream = BorrowedFrames::<List0, RequestStreamKind>::read(&mut *io, Role::Server)
         .await
         .unwrap()
         .unwrap();

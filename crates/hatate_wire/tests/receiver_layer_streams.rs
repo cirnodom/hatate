@@ -9,7 +9,6 @@ use common::{
     receiver_layer::{Outcome, read_payload},
     run, table_capacity,
 };
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::{
     decoder_instruction::DecoderStreamLimits,
     encoder_instruction::{EncoderInstruction, NameReference},
@@ -39,10 +38,11 @@ use hatate_wire::{
 use hatate_wire_qpack::stream::{QpackDecoderStream, QpackEncoderStream};
 use nitori_call::{OnAccess, OnReceiver, Receiver, ReceiverAccess, call};
 use nitori_codec::{DecodeFrom, EncodeInto as _, payload::Chunks};
+use nitori_hetero::{List, sum::Sum1};
 use nitori_io::{Read, ReadChunk, Skip, Value};
 use sakuya_var_int::VarIntField;
 
-type Parts = HList![Part];
+type Parts = List![Part];
 
 // The constructors.
 
@@ -74,8 +74,8 @@ macro_rules! start_log {
                     (log, None)
                 }
                 ReceivedStream::Known(known) => match known.transpose() {
-                    Coproduct::Inr(none) => match none.into_stream() {},
-                    Coproduct::Inl(http3) => match http3.transpose() {
+                    Sum1::Next(none) => match none {},
+                    Sum1::V0(http3) => match http3.transpose() {
                         Http3UnidirectionalStream::Control(stream) => {
                             let mut control = stream.into_stream();
                             {
@@ -372,8 +372,8 @@ macro_rules! bidi_log {
                 (log, None)
             }
             Ok(ReceivedStream::Known(known)) => match known.into_stream() {
-                Coproduct::Inr(none) => match none {},
-                Coproduct::Inl(mut request) => {
+                Sum1::Next(none) => match none {},
+                Sum1::V0(mut request) => {
                     walk_stream!($w, request, log, 100, false, usize::MAX);
                     (log, Some(request.into_io()))
                 }
@@ -590,9 +590,7 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
     let ReceivedStream::Known(known) = run(start).0.unwrap().transpose() else {
         panic!("a known stream");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        panic!("an HTTP/3 stream");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Control(stream) = http3.transpose() else {
         panic!("a control stream");
     };
@@ -612,9 +610,7 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
     let ReceivedStream::Known(known) = run(start).0.unwrap().transpose() else {
         panic!("a known stream");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        panic!("an HTTP/3 stream");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Push(stream) = http3.transpose() else {
         panic!("a push stream");
     };

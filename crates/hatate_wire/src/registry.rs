@@ -8,7 +8,7 @@
 //!
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use core::ops::RangeInclusive;
-use frunk_core::coproduct::{CNil, Coproduct};
+use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
@@ -17,7 +17,7 @@ use snafu::Snafu;
 /// the integer on the wire.
 ///
 /// The value types of the parts implement it, and so do their sums, a
-/// `Coproduct` of value types ending in `CNil`, so that the conversion of a
+/// `Sum` of their value types, so that the conversion of a
 /// value of a list of parts is that of the part it belongs to.
 pub trait ClaimedValue: Copy {
     /// The integer on the wire.
@@ -27,7 +27,7 @@ pub trait ClaimedValue: Copy {
     fn of(value: VarInt) -> Option<Self>;
 }
 
-impl ClaimedValue for CNil {
+impl ClaimedValue for Sum0 {
     fn value(self) -> VarInt {
         match self {}
     }
@@ -37,20 +37,30 @@ impl ClaimedValue for CNil {
     }
 }
 
-impl<H: ClaimedValue, T: ClaimedValue> ClaimedValue for Coproduct<H, T> {
-    fn value(self) -> VarInt {
-        match self {
-            Coproduct::Inl(value) => value.value(),
-            Coproduct::Inr(value) => value.value(),
-        }
-    }
+macro_rules! claimed_value {
+    (empty $empty:path) => {};
+    (segment $root:ident::sum::$shape:ident; $rest:ident $next:ident;
+        $(($item:ident $value:ident $variant:ident))+) => {
+        impl<$($item: ClaimedValue,)+ $rest: FullSum + ClaimedValue> ClaimedValue
+            for $root::sum::$shape<$($item,)+ $rest>
+        {
+            fn value(self) -> VarInt {
+                match self {
+                    $(Self::$variant($value) => $value.value(),)+
+                    Self::$next(rest) => rest.value(),
+                }
+            }
 
-    fn of(value: VarInt) -> Option<Self> {
-        H::of(value)
-            .map(Coproduct::Inl)
-            .or_else(|| T::of(value).map(Coproduct::Inr))
-    }
+            fn of(value: VarInt) -> Option<Self> {
+                $(if let Some(found) = $item::of(value) {
+                    return Some(Self::$variant(found));
+                })+
+                $rest::of(value).map(Self::$next)
+            }
+        }
+    };
 }
+for_sum_shapes!(claimed_value);
 
 /// An integer is not a value the type claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]

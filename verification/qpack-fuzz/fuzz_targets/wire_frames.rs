@@ -19,7 +19,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::HList;
 use hatate_wire::{
     Role,
     frame::{
@@ -36,10 +35,11 @@ use hatate_wire::{
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{DecodeFrom as _, Encode as _, host::EncodeHostExt as _, payload::Chunks};
+use nitori_hetero::List;
 use nitori_io::{Read, ReadChunk, Skip, Value, Write, prelude::*};
 use sakuya_var_int::{VarIntField, VarIntWidth};
 
-type Parts = HList![
+type Parts = List![
     hatate_wire::Part,
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part

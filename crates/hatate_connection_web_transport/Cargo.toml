@@ -7,6 +7,8 @@ license.workspace = true
 description = "WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17) on an HTTP/3 connection: the connection part and the session"
 
 [dependencies]
+iku_uri.workspace = true
+bytes.workspace = true
 hatate_connection.workspace = true
 hatate_connection_datagram.workspace = true
 hatate_connection_extended_connect.workspace = true
@@ -17,11 +19,11 @@ hatate_wire_web_transport.workspace = true
 iku_capsule.workspace = true
 iku_semantics.workspace = true
 iku_web_transport.workspace = true
-frunk_core.workspace = true
 nitori_call.workspace = true
 nitori_codec.workspace = true
 nitori_driver.workspace = true
 nitori_io.workspace = true
+nitori_sync.workspace = true
 pin-project-lite.workspace = true
 sakuya_var_int.workspace = true
 snafu.workspace = true
@@ -29,7 +31,5 @@ snafu.workspace = true
 [dev-dependencies]
 hatate_connection = { workspace = true, features = ["test-support"] }
 hatate_qpack.workspace = true
-bytes.workspace = true
 iku_pseudo_headers_extended_connect.workspace = true
 iku_structured_fields.workspace = true
-iku_uri.workspace = true

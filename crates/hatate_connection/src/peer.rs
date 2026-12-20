@@ -1,6 +1,5 @@
 //! The node of a unidirectional stream the peer opened: what its first
 //! bytes say it is, and then reading it as that.
-use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -13,6 +12,7 @@ use hatate_wire::{
 };
 use nitori_call::{LentAccess, OnReceiver, call};
 use nitori_codec::{DecodeFrom, staged::MapIo};
+use nitori_driver::nitori_hetero::sum::Sum1;
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanHost, LoanNeeds},
     export_needs,
@@ -56,18 +56,18 @@ pub(crate) fn code_or_closed<E: ErrorCodeOf<ErrorCode>>(error: &E) -> ErrorCode 
 ///
 /// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
 fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
-    failure: Coproduct<Http3UnidirectionalStreamError<E>, CNil>,
+    failure: Sum1<Http3UnidirectionalStreamError<E>>,
 ) -> ConnectionError {
     match failure {
-        Coproduct::Inl(
+        Sum1::V0(
             Http3UnidirectionalStreamError::Push { .. }
             | Http3UnidirectionalStreamError::PushId { .. }
             | Http3UnidirectionalStreamError::PushEnded,
         ) => ConnectionError::PushNotAllowed,
-        Coproduct::Inl(failure) => ConnectionError::ControlStream {
+        Sum1::V0(failure) => ConnectionError::ControlStream {
             code: code_or_closed(&failure),
         },
-        Coproduct::Inr(none) => match none {},
+        Sum1::Next(none) => match none {},
     }
 }
 
@@ -212,7 +212,7 @@ macro_rules! read_class {
                     Ok(())
                 }
                 ReceivedStream::Known(known) => match known.transpose() {
-                    Coproduct::Inl(http3) => match http3.transpose() {
+                    Sum1::V0(http3) => match http3.transpose() {
                         Http3UnidirectionalStream::Control(stream) => {
                             claim::<T, W>(host, SingleStreamKind::Control)?;
                             control::read($role, host, stream.into_stream()).await
@@ -228,7 +228,7 @@ macro_rules! read_class {
                             qpack_streams::read_decoder(host, stream.into_stream()).await
                         }
                     },
-                    Coproduct::Inr(none) => match none.into_stream() {},
+                    Sum1::Next(none) => match none {},
                 },
             }
         }

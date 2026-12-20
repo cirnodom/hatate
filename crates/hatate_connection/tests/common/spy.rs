@@ -16,7 +16,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
     LayerChoices, NameListPolicy, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
-    RequestStreamReader, SharedConnectionDriver,
+    RequestStreamReader, RequestStreamRole, SharedConnectionDriver,
     error::ConnectionEnd,
     protocol::StreamSide,
     quic::{BidirectionalStream, LayerEnd, QuicLayer, ReceiveStream, SendStream, StreamId},
@@ -710,8 +710,8 @@ pub fn spy_pair() -> (
     (cs, ss, cc, sc)
 }
 
-pub async fn read_spy_head<P: DynamicTablePolicy + 'static>(
-    reader: &mut RequestStreamReader<SpyShared<P>>,
+pub async fn read_spy_head<P: DynamicTablePolicy + 'static, R: RequestStreamRole>(
+    reader: &mut RequestStreamReader<SpyShared<P>, R>,
 ) -> Headers {
     match reader.next_frame::<RequestStreamFrame<_>>().await.unwrap() {
         Some(RequestStreamFrame::Headers(h)) => h,
@@ -719,8 +719,8 @@ pub async fn read_spy_head<P: DynamicTablePolicy + 'static>(
     }
 }
 
-pub async fn read_spy_end<P: DynamicTablePolicy + 'static>(
-    reader: &mut RequestStreamReader<SpyShared<P>>,
+pub async fn read_spy_end<P: DynamicTablePolicy + 'static, R: RequestStreamRole>(
+    reader: &mut RequestStreamReader<SpyShared<P>, R>,
 ) {
     assert!(
         reader

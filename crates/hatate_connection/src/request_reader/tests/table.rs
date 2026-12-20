@@ -9,7 +9,7 @@ fn a_blocked_section_is_read_as_far_as_its_prefix_and_no_further() {
     assert_eq!(decoder.read_available(), [0x03]);
     // The head of a HEADERS frame of 6 octets and the first two, the prefix:
     // the rest is not sent.
-    let (mut reader, raw) = rig.reader_on(Role::Server, &[0x01, 0x06, 0x03, 0x00]);
+    let (mut reader, raw) = rig.reader_on(Server, &[0x01, 0x06, 0x03, 0x00]);
     let mut next = Box::pin(read_frame(&mut reader));
     assert!(rig.waits(&mut next));
     assert_eq!(rig.blocked_streams(), 1, "blocked on the prefix alone");
@@ -42,11 +42,11 @@ fn a_section_the_table_has_the_entries_of_is_acknowledged_and_one_that_needs_non
     rig.settle();
     assert_eq!(decoder.read_available(), [0x03, 0x02]);
     let bytes = [headers_frame(&DYNAMIC_GET), get()].concat();
-    let (mut reader, _raw) = rig.reader_on(Role::Server, &bytes[..bytes.len() - get().len()]);
+    let (mut reader, _raw) = rig.reader_on(Server, &bytes[..bytes.len() - get().len()]);
     rig.run(read_frame(&mut reader)).unwrap();
     rig.settle();
     assert_eq!(decoder.read_available(), [0x80], "the acknowledgment");
-    let (mut second, _raw) = rig.reader_on(Role::Server, &get());
+    let (mut second, _raw) = rig.reader_on(Server, &get());
     rig.run(read_frame(&mut second)).unwrap();
     rig.settle();
     assert_eq!(decoder.read_available(), Vec::<u8>::new(), "no instruction");
@@ -59,14 +59,14 @@ fn a_reader_dropped_before_the_end_cancels_its_stream_and_one_that_ended_does_no
     let decoder = rig.decoder_stream();
     assert_eq!(decoder.read_available(), [0x03]);
     // Dropped in the middle of the message.
-    let (mut reader, raw) = rig.reader_on(Role::Server, &get());
+    let (mut reader, raw) = rig.reader_on(Server, &get());
     rig.run(read_frame(&mut reader)).unwrap();
     drop(reader);
     rig.settle();
     assert_eq!(decoder.read_available(), [0x40], "stream 0 is cancelled");
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_NO_ERROR));
     // Read to the end.
-    let (mut reader, raw) = rig.reader_on(Role::Server, &get());
+    let (mut reader, raw) = rig.reader_on(Server, &get());
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
@@ -79,11 +79,11 @@ fn a_reader_dropped_before_the_end_cancels_its_stream_and_one_that_ended_does_no
 #[test]
 fn what_stops_the_peer_when_the_reader_is_dropped_is_the_code_of_its_role() {
     let mut rig = Rig::new();
-    let (mut server, raw) = rig.reader_on(Role::Server, &get());
+    let (mut server, raw) = rig.reader_on(Server, &get());
     rig.run(read_frame(&mut server)).unwrap();
     drop(server);
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_NO_ERROR));
-    let (mut client, raw) = rig.reader_on(Role::Client, &response("200", &[]));
+    let (mut client, raw) = rig.reader_on(Client, &response("200", &[]));
     rig.run(read_frame(&mut client)).unwrap();
     drop(client);
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_CANCELLED));
@@ -95,7 +95,7 @@ fn stopping_the_reader_stops_the_peer_with_the_code_given() {
     let _peer = rig.open_peer();
     let decoder = rig.decoder_stream();
     decoder.read_available();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &get());
+    let (mut reader, raw) = rig.reader_on(Server, &get());
     rig.run(read_frame(&mut reader)).unwrap();
     reader.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
     assert_eq!(raw.stopped(), Some(ErrorCode::H3_REQUEST_REJECTED));
@@ -114,7 +114,7 @@ fn the_raw_stream_is_given_at_the_frame_the_reader_is_at() {
     let decoder = rig.decoder_stream();
     decoder.read_available();
     let bytes = [get(), data_frame(b"abcdef"), data_frame(b"xy")].concat();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {

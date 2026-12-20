@@ -8,7 +8,6 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part, Role,
@@ -32,12 +31,13 @@ use hatate_wire::{
 };
 use nitori_call::{OnReceiver, ReceiverAccess, call, family_receiver};
 use nitori_codec::{DecodeOn, prelude::*};
+use nitori_hetero::{List, sum::Sum1};
 use nitori_io::{
     Combine, Read, ReadSegment, Value, Write, WriteSegment, calls::ReadArrayError, prelude::*,
 };
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
-type Parts = HList![Part];
+type Parts = List![Part];
 
 /// Whether any of the bytes arrived early.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -258,7 +258,7 @@ fn the_value_identifying_a_request_stream_is_the_first_frame_type() {
         let ReceivedStream::Known(known) = stream else {
             panic!("expected a request stream")
         };
-        let Coproduct::Inl(mut request) = known.into_stream();
+        let Sum1::V0(mut request) = known.into_stream();
         let mut head = request.frame_ref();
         assert_eq!(head.frame_type().value(), Http3FrameType::Headers.value());
         assert_eq!(head.r#type().width(), VarIntWidth::Two);
@@ -318,9 +318,7 @@ async fn check_control_metadata<
         panic!("a stream of a part");
     };
     assert_eq!(known.type_metadata(), &Early(true));
-    let Coproduct::Inl(http3) = known.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("a control stream");
     };
@@ -358,9 +356,7 @@ async fn check_push_metadata<
     let ReceivedStream::Known(known) = stream.transpose() else {
         panic!("a stream of a part");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        unreachable!("one part");
-    };
+    let http3 = known.transpose().extract();
     let Http3UnidirectionalStream::Push(push) = http3.transpose() else {
         panic!("a push stream");
     };

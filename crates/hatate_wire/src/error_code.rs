@@ -9,8 +9,8 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use crate::registry;
 use core::fmt;
-use frunk_core::coproduct::{CNil, Coproduct};
 use hatate_wire_qpack::QpackErrorCode;
+use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
 use sakuya_var_int::VarInt;
 
 /// An HTTP/3 error code: any variable-length integer.
@@ -120,21 +120,29 @@ impl<C> ErrorCodeOf<C> for ! {
     }
 }
 
-impl<C> ErrorCodeOf<C> for CNil {
+impl<C> ErrorCodeOf<C> for Sum0 {
     fn error_code(&self) -> Option<C> {
         match *self {}
     }
 }
 
-/// The code of the failure the sum holds.
-impl<C, H: ErrorCodeOf<C>, T: ErrorCodeOf<C>> ErrorCodeOf<C> for Coproduct<H, T> {
-    fn error_code(&self) -> Option<C> {
-        match self {
-            Coproduct::Inl(error) => error.error_code(),
-            Coproduct::Inr(rest) => rest.error_code(),
+macro_rules! error_code_of {
+    (empty $empty:path) => {};
+    (segment $root:ident::sum::$shape:ident; $rest:ident $next:ident;
+        $(($item:ident $value:ident $variant:ident))+) => {
+        impl<Code, $($item: ErrorCodeOf<Code>,)+ $rest: FullSum + ErrorCodeOf<Code>> ErrorCodeOf<Code>
+            for $root::sum::$shape<$($item,)+ $rest>
+        {
+            fn error_code(&self) -> Option<Code> {
+                match self {
+                    $(Self::$variant($value) => $value.error_code(),)+
+                    Self::$next(rest) => rest.error_code(),
+                }
+            }
         }
-    }
+    };
 }
+for_sum_shapes!(error_code_of);
 
 /// Formats the value in hexadecimal, as the RFCs write error codes.
 impl fmt::Display for ErrorCode {

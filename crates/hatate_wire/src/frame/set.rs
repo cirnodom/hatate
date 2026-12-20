@@ -10,9 +10,10 @@
 //! reserved or unknown ([`FrameType`](super::FrameType)). A value claimed
 //! by the list but not on `K` is a connection error there.
 use crate::{Role, registry::ClaimedValue, registry::ClaimedValues, stream::kind::StreamKind};
-use frunk_core::{
-    coproduct::{CNil, Coproduct},
-    hlist::{HCons, HNil},
+use nitori_hetero::{
+    for_list_sum_shapes,
+    list::{FullList, List0, NonEmpty},
+    sum::{FullSum, Sum0, for_sum_shapes},
 };
 use sakuya_var_int::VarInt;
 
@@ -27,20 +28,29 @@ pub trait FrameKind: Copy {
     fn receivable_by(self, role: Role) -> bool;
 }
 
-impl FrameKind for CNil {
+impl FrameKind for Sum0 {
     fn receivable_by(self, _role: Role) -> bool {
         match self {}
     }
 }
 
-impl<H: FrameKind, T: FrameKind> FrameKind for Coproduct<H, T> {
-    fn receivable_by(self, role: Role) -> bool {
-        match self {
-            Coproduct::Inl(kind) => kind.receivable_by(role),
-            Coproduct::Inr(kind) => kind.receivable_by(role),
+macro_rules! frame_kind {
+    (empty $empty:path) => {};
+    (segment $root:ident::sum::$shape:ident; $rest:ident $next:ident;
+        $(($item:ident $value:ident $variant:ident))+) => {
+        impl<$($item: FrameKind,)+ $rest: FullSum + FrameKind> FrameKind
+            for $root::sum::$shape<$($item,)+ $rest>
+        {
+            fn receivable_by(self, role: Role) -> bool {
+                match self {
+                    $(Self::$variant($value) => $value.receivable_by(role),)+
+                    Self::$next(rest) => rest.receivable_by(role),
+                }
+            }
         }
-    }
+    };
 }
+for_sum_shapes!(frame_kind);
 
 /// One part of the frame types of a connection: the frame types defined by
 /// RFC 9114, or those of one extension.
@@ -65,10 +75,10 @@ pub trait FramePart {
 /// The frame types a part has on streams of kind `K`.
 ///
 /// Every part of a list implements it for each kind of stream that carries
-/// frames, with [`CNil`] where it has none, so that the list can sum them.
+/// frames, with [`Sum0`] where it has none, so that the list can sum them.
 #[diagnostic::on_unimplemented(
     message = "the part `{Self}` does not say which of its frame types appear on streams of kind `{K}`",
-    label = "implement `FramePartOn<{K}>` for it, with `FrameType = CNil` if it has none there"
+    label = "implement `FramePartOn<{K}>` for it, with `FrameType = Sum0` if it has none there"
 )]
 pub trait FramePartOn<K: StreamKind>: FramePart {
     /// The frame types of this part that may appear on a stream of kind `K`,
@@ -76,8 +86,7 @@ pub trait FramePartOn<K: StreamKind>: FramePart {
     type FrameType: ClaimedValue + FrameKind;
 }
 
-/// The frame types of a list of parts, `HNil` or `HCons<P, Ps>` of a part
-/// `P` and the list `Ps`.
+/// The frame type registry of a list of parts.
 pub trait FrameSet {
     /// All values claimed in the frame type registry, including the
     /// [`STREAM_SIGNALS`](Self::STREAM_SIGNALS) of this list.
@@ -94,41 +103,9 @@ pub trait FrameSet {
     const CLAIMS_VALID: bool;
 }
 
-impl FrameSet for HNil {
+impl FrameSet for List0 {
     const FRAME_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
     const CLAIMS_VALID: bool = true;
-}
-
-impl<P: FramePart, Ps: FrameSet> FrameSet for HCons<P, Ps> {
-    const FRAME_TYPES: &'static ClaimedValues = if P::STREAM_SIGNALS.is_empty() {
-        &ClaimedValues::join(P::FRAME_TYPES, Ps::FRAME_TYPES)
-    } else if P::FRAME_TYPES.is_empty() {
-        &ClaimedValues::join(P::STREAM_SIGNALS, Ps::FRAME_TYPES)
-    } else {
-        &ClaimedValues::join(
-            const { &ClaimedValues::join(P::FRAME_TYPES, P::STREAM_SIGNALS) },
-            Ps::FRAME_TYPES,
-        )
-    };
-
-    // Preserve a lone declaration so the common single-signal case is
-    // one comparison, wherever the part occurs in the list.
-    const STREAM_SIGNALS: &'static ClaimedValues = if P::STREAM_SIGNALS.is_empty() {
-        Ps::STREAM_SIGNALS
-    } else if Ps::STREAM_SIGNALS.is_empty() {
-        P::STREAM_SIGNALS
-    } else {
-        &ClaimedValues::join(P::STREAM_SIGNALS, Ps::STREAM_SIGNALS)
-    };
-
-    const CLAIMS_VALID: bool = {
-        let claims = ClaimedValues::join(P::FRAME_TYPES, P::STREAM_SIGNALS);
-        Ps::CLAIMS_VALID
-            && P::FRAME_TYPES.is_disjoint(P::STREAM_SIGNALS)
-            && claims.is_disjoint(Ps::FRAME_TYPES)
-            && claims.is_disjoint(&super::HTTP2_FRAME_TYPES)
-            && claims.avoids_reserved()
-    };
 }
 
 /// Test the syntax of a Type before attempting to read its Length.
@@ -143,18 +120,72 @@ pub(crate) fn is_stream_signal<L: FrameSet>(value: VarInt) -> bool {
     }
 }
 
-/// The frame types a list of parts has on streams of kind `K`: a
-/// `Coproduct` of those of the parts ([`FramePartOn::FrameType`]), in the
-/// order of the list, ending in `CNil`.
+/// The sum of the frame types on a stream of kind `K`, in the order of
+/// the parts in the list ([`FramePartOn::FrameType`]).
 pub trait FrameSetOn<K: StreamKind>: FrameSet {
     /// A frame type a part of the list has on a stream of kind `K`.
     type FrameType: ClaimedValue + FrameKind;
 }
 
-impl<K: StreamKind> FrameSetOn<K> for HNil {
-    type FrameType = CNil;
+impl<K: StreamKind> FrameSetOn<K> for List0 {
+    type FrameType = Sum0;
 }
 
-impl<K: StreamKind, P: FramePartOn<K>, Ps: FrameSetOn<K>> FrameSetOn<K> for HCons<P, Ps> {
-    type FrameType = Coproduct<P::FrameType, Ps::FrameType>;
+// Claims are combined one part at a time. The types on a particular
+// stream can be combined a whole segment at a time in list order.
+macro_rules! frame_set {
+    (empty $empty:path, $never:path) => {};
+    (segment $l:ident::list::$list:ident, $s:ident::sum::$sum:ident;
+     $rest:ident $tail:ident, $remaining:ident $next:ident;
+     ($first:ident $ft:ident $fv:ident $variant:ident $pos:literal)
+     $(($item:ident $ty:ident $value:ident $other:ident $index:literal))*) => {
+        impl<$first: FramePart, $($item,)* $rest: FullList, Tail: FrameSet> FrameSet
+            for $l::list::$list<$first, $($item,)* $rest>
+        where
+            Self: NonEmpty<Tail = Tail>,
+        {
+            const FRAME_TYPES: &'static ClaimedValues = if $first::STREAM_SIGNALS.is_empty() {
+                &ClaimedValues::join($first::FRAME_TYPES, Tail::FRAME_TYPES)
+            } else if $first::FRAME_TYPES.is_empty() {
+                &ClaimedValues::join($first::STREAM_SIGNALS, Tail::FRAME_TYPES)
+            } else {
+                &ClaimedValues::join(
+                    const { &ClaimedValues::join($first::FRAME_TYPES, $first::STREAM_SIGNALS) },
+                    Tail::FRAME_TYPES,
+                )
+            };
+
+            // A single signal anywhere in the list remains one comparison.
+            const STREAM_SIGNALS: &'static ClaimedValues = if $first::STREAM_SIGNALS.is_empty() {
+                Tail::STREAM_SIGNALS
+            } else if Tail::STREAM_SIGNALS.is_empty() {
+                $first::STREAM_SIGNALS
+            } else {
+                &ClaimedValues::join($first::STREAM_SIGNALS, Tail::STREAM_SIGNALS)
+            };
+
+            const CLAIMS_VALID: bool = {
+                let claims = ClaimedValues::join($first::FRAME_TYPES, $first::STREAM_SIGNALS);
+                Tail::CLAIMS_VALID
+                    && $first::FRAME_TYPES.is_disjoint($first::STREAM_SIGNALS)
+                    && claims.is_disjoint(Tail::FRAME_TYPES)
+                    && claims.is_disjoint(&super::HTTP2_FRAME_TYPES)
+                    && claims.avoids_reserved()
+            };
+        }
+
+        impl<K, $first, $($item,)* $rest> FrameSetOn<K>
+            for $l::list::$list<$first, $($item,)* $rest>
+        where
+            K: StreamKind,
+            $first: FramePartOn<K>,
+            $($item: FramePartOn<K>,)*
+            $rest: FullList + FrameSetOn<K, FrameType: FullSum>,
+            Self: FrameSet,
+        {
+            type FrameType =
+                $s::sum::$sum<$first::FrameType, $($item::FrameType,)* $rest::FrameType>;
+        }
+    };
 }
+for_list_sum_shapes!(frame_set);

@@ -3,7 +3,6 @@
 //! which would need a dependency on them): the frame types a part claims are
 //! those it has on some kind of stream, and the stream types it claims are
 //! the unidirectional stream values it does not leave to others.
-use frunk_core::HList;
 use hatate_wire::{
     frame::set::{FrameSet, FrameSetOn},
     registry::ClaimedValue,
@@ -18,6 +17,7 @@ use hatate_wire::{
     },
     stream_type::StreamTypeSet,
 };
+use nitori_hetero::List;
 use sakuya_var_int::VarInt;
 
 fn probes() -> Vec<VarInt> {
@@ -90,13 +90,13 @@ where
 
 #[test]
 fn every_part_claims_what_it_reads() {
-    agree::<HList![hatate_wire::Part]>("hatate_wire::Part");
-    agree::<HList![hatate_wire_web_transport::Part]>("hatate_wire_web_transport::Part");
+    agree::<List![hatate_wire::Part]>("hatate_wire::Part");
+    agree::<List![hatate_wire_web_transport::Part]>("hatate_wire_web_transport::Part");
 }
 
 #[test]
 fn the_claims_of_the_list_of_all_parts_agree_with_what_it_reads() {
-    type All = HList![
+    type All = List![
         hatate_wire::Part,
         hatate_wire_datagram::Part,
         hatate_wire_extended_connect::Part,
@@ -115,7 +115,7 @@ fn the_claims_of_the_list_of_all_parts_agree_with_what_it_reads() {
 #[test]
 fn the_part_claims_its_one_setting_and_nothing_else() {
     use hatate_wire_web_transport::WtEnabled;
-    type WebTransport = HList![hatate_wire_web_transport::Part];
+    type WebTransport = List![hatate_wire_web_transport::Part];
     assert_eq!(WtEnabled::IDENTIFIER.get(), 0x20b8_933b);
     for value in probes().into_iter().chain([WtEnabled::IDENTIFIER]) {
         assert_eq!(

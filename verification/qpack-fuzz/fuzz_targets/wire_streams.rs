@@ -21,7 +21,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -43,10 +42,11 @@ use hatate_wire_datagram::{H3_DATAGRAM_ERROR, read_datagram, write_datagram};
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom as _;
+use nitori_hetero::{List, sum::Sum3};
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField};
 
-type Parts = HList![
+type Parts = List![
     hatate_wire::Part,
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part
@@ -216,7 +216,7 @@ macro_rules! unidirectional {
                     Started::Unknown(field, value)
                 }
                 ReceivedStream::Known(known) => match known.into_stream() {
-                    Coproduct::Inl(known) => match known {
+                    Sum3::V0(known) => match known {
                         Http3UnidirectionalStream::Control(mut control) => {
                             Started::Control(field, first_of(&control.frame()))
                         }
@@ -230,12 +230,7 @@ macro_rules! unidirectional {
                         Http3UnidirectionalStream::QpackEncoder(_)
                         | Http3UnidirectionalStream::QpackDecoder(_) => Started::Qpack(field),
                     },
-                    Coproduct::Inr(none) => match none {
-                        Coproduct::Inl(none) | Coproduct::Inr(Coproduct::Inl(none)) => {
-                            match none {}
-                        }
-                        Coproduct::Inr(Coproduct::Inr(none)) => match none {},
-                    },
+                    Sum3::V1(none) | Sum3::V2(none) | Sum3::Next(none) => match none {},
                 },
             }))
         }
@@ -283,21 +278,15 @@ bidirectional!(
     read_client_bidirectional,
     ClientInitiatedBidirectional,
     |known| match known {
-        Coproduct::Inl(mut request) => Started::Request(first_of(&request.frame())),
-        Coproduct::Inr(none) => match none {
-            Coproduct::Inl(none) | Coproduct::Inr(Coproduct::Inl(none)) => match none {},
-            Coproduct::Inr(Coproduct::Inr(none)) => match none {},
-        },
+        Sum3::V0(mut request) => Started::Request(first_of(&request.frame())),
+        Sum3::V1(none) | Sum3::V2(none) | Sum3::Next(none) => match none {},
     }
 );
 bidirectional!(
     read_server_bidirectional,
     ServerInitiatedBidirectional,
     |_known| match _known {
-        Coproduct::Inl(none) => match none {},
-        Coproduct::Inr(Coproduct::Inl(none) | Coproduct::Inr(Coproduct::Inl(none))) =>
-            match none {},
-        Coproduct::Inr(Coproduct::Inr(Coproduct::Inr(none))) => match none {},
+        Sum3::V0(none) | Sum3::V1(none) | Sum3::V2(none) | Sum3::Next(none) => match none {},
     }
 );
 

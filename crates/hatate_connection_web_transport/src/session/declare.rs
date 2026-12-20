@@ -1,9 +1,10 @@
 use core::fmt;
 
 use hatate_connection::{
-    ConnectionLoan, IsExclusive, error::ConnectionEndedError, quic::BidirectionalStream,
+    ConnectionLoan, IsExclusive, RequestStreamRole, error::ConnectionEndedError,
+    quic::BidirectionalStream,
 };
-use hatate_connection_datagram::{DatagramReceiveExt as _, DatagramSendExt as _};
+use hatate_connection_datagram::{DatagramSendExt as _, DeferredDatagrams};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3Datagram;
 use hatate_wire_extended_connect::EnableConnectProtocol;
@@ -11,10 +12,10 @@ use hatate_wire_web_transport::WtEnabled;
 use nitori_driver::nitori_hetero::list_pat;
 use snafu::{IntoError as _, Snafu};
 
-use super::{ConnectWriter, Reading, Request, Session};
+use super::{ConnectReader, ConnectWriter, Request, Session};
 use crate::connection::{WebTransportConnection, lend_sessions};
 
-impl<S: WebTransportConnection> Session<S> {
+impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// Declares that the request on `request`, an extended CONNECT request,
     /// is a WebTransport session, before its final response: a server once
     /// its reader read the head of the request, a client once its writer
@@ -75,7 +76,7 @@ impl<S: WebTransportConnection> Session<S> {
         clippy::result_large_err,
         reason = "the error gives the two ends of the stream back by value, without allocating"
     )]
-    pub fn declare(request: Request<S>) -> Result<Self, DeclareSessionError<S>> {
+    pub fn declare(request: Request<S, R>) -> Result<Self, DeclareSessionError<S, R>> {
         use declare_session_error as error;
 
         if !request.send.is_paired_with(&request.receive) {
@@ -105,10 +106,7 @@ impl<S: WebTransportConnection> Session<S> {
                 // A server takes the final status before encoding HEADERS.
                 // A failed or cancelled write leaves the writer at the
                 // head, but the parts have already seen that response.
-                let final_response = match role {
-                    Role::Server => request.send.final_response_status().is_some(),
-                    Role::Client => request.receive.past_head(),
-                };
+                let final_response = R::response_reached(&request.receive, &request.send);
                 if final_response {
                     return Err(Refusal::FinalResponseReached);
                 }
@@ -217,11 +215,9 @@ impl<S: WebTransportConnection> Session<S> {
             receive: reader,
             send: writer,
         } = request;
-        let datagrams = writer.datagram_sender().and_then(|sender| {
-            reader
-                .datagram_receiver()
-                .map(|receiver| (sender, receiver))
-        });
+        let datagrams = writer
+            .datagram_sender()
+            .and_then(|sender| DeferredDatagrams::new(&reader).map(|receiver| (sender, receiver)));
         let Ok((datagram_sender, datagram_receiver)) = datagrams else {
             lend_sessions(&connection, |loan| {
                 if let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan {
@@ -237,9 +233,12 @@ impl<S: WebTransportConnection> Session<S> {
             .fail();
         };
         Ok(Self {
-            reader: reader.into_data_stream_reader(),
+            reader: ConnectReader::Handshake {
+                reader: Some(reader),
+            },
             writer: ConnectWriter::Open(writer),
-            reading: Reading::NEXT_HEADER,
+            end: None,
+            phase: super::SessionState::Declared,
             datagram_sender,
             datagram_receiver,
         })
@@ -248,7 +247,7 @@ impl<S: WebTransportConnection> Session<S> {
 
 /// Resets the stream of `request` and stops the peer from sending on it,
 /// with `code`.
-fn abort<S: WebTransportConnection>(request: Request<S>, code: ErrorCode) {
+fn abort<S: WebTransportConnection, R: RequestStreamRole>(request: Request<S, R>, code: ErrorCode) {
     let BidirectionalStream {
         receive: mut reader,
         send: writer,
@@ -334,14 +333,14 @@ impl fmt::Display for ClientRequirement {
 /// others leave the stream reset.
 #[derive(Snafu)]
 #[snafu(module)]
-pub enum DeclareSessionError<S: WebTransportConnection> {
+pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
     /// The reader and writer did not come from opening or accepting the
     /// same request. Neither end has been reset or stopped by this call.
     #[snafu(display("the reader and writer do not belong to the same request"))]
     MismatchedRequest {
         /// The two ends as supplied, which can be paired again with their
         /// original counterparts.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// The connection has ended.
     #[snafu(display("the connection has ended"))]
@@ -349,7 +348,7 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
         /// That it ended, and how.
         source: ConnectionEndedError,
         /// The two ends of the stream.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// The request is not an extended CONNECT request, or its head was not
     /// read (a server) or written (a client) yet. A WebTransport session is
@@ -359,7 +358,7 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
     #[snafu(display("the request is not an extended CONNECT request"))]
     NotExtendedConnect {
         /// The two ends of the stream.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// A server took the final response for writing, even if the write
     /// failed or was cancelled, or a client read it. A session is declared
@@ -367,14 +366,14 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
     #[snafu(display("the final response of the request was reached"))]
     FinalResponseReached {
         /// The two ends of the stream.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// Another holder can still operate an end of this request or its
     /// datagrams. Neither end was reset or stopped by this call.
     #[snafu(display("another holder can operate the request or its datagrams"))]
     SharedRequest {
         /// The two ends, to try again once the other handles are gone.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// The peer's SETTINGS have not arrived: whether it meets the
     /// requirements of WebTransport is not known. A server does not handle
@@ -387,7 +386,7 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
     #[snafu(display("the peer's SETTINGS have not arrived"))]
     SettingsPending {
         /// The two ends of the stream.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// A client found the server's SETTINGS or transport parameters short
     /// of what WebTransport requires: it does not establish a session
@@ -406,7 +405,7 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
         /// [`ServerRequirement`].
         requirement: ServerRequirement,
         /// The two ends of the stream.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// A client's connection keeps another session: a client establishes
     /// at most one at a time without flow control ([draft §5.1]).
@@ -420,7 +419,7 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
     #[snafu(display("the connection has another WebTransport session"))]
     AnotherSession {
         /// The two ends of the stream.
-        request: Request<S>,
+        request: Request<S, R>,
     },
     /// A server found the client's SETTINGS or transport parameters short
     /// of what WebTransport requires: the session is malformed
@@ -444,7 +443,7 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
 }
 
 /// The variant and what it found, without the two ends of the stream.
-impl<S: WebTransportConnection> fmt::Debug for DeclareSessionError<S> {
+impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSessionError<S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MismatchedRequest { .. } => {

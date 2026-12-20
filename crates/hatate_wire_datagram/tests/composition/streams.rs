@@ -1,5 +1,5 @@
 use super::{
-    All, ControlStreamKind, Coproduct, ErrorCode, ErrorCodeOf, HList, Http3Only, PacedSlice, Read,
+    All, ControlStreamKind, ErrorCode, ErrorCodeOf, Http3Only, List, PacedSlice, Read,
     ReceiverAccess, Skip, VarInt, call,
 };
 use hatate_wire::{
@@ -20,6 +20,7 @@ use hatate_wire::{
     },
 };
 use nitori_codec::DecodeFrom as _;
+use nitori_hetero::sum::{Sum0, Sum1, Sum3};
 
 /// How a stream of the parts of a list started.
 #[derive(Debug, PartialEq, Eq)]
@@ -139,20 +140,20 @@ macro_rules! streams {
 }
 
 streams!(request_all, unidirectional_all, All, |known| match known {
-    Coproduct::Inl(http3) => http3,
-    Coproduct::Inr(Coproduct::Inl(none)) => match none {},
-    Coproduct::Inr(Coproduct::Inr(Coproduct::Inl(none))) => match none {},
-    Coproduct::Inr(Coproduct::Inr(Coproduct::Inr(none))) => match none {},
+    Sum3::V0(http3) => http3,
+    Sum3::V1(none) => match none {},
+    Sum3::V2(none) => match none {},
+    Sum3::Next(none) => match none {},
 });
 streams!(
     request_reversed,
     unidirectional_reversed,
     Reversed,
     |known| match known {
-        Coproduct::Inl(none) => match none {},
-        Coproduct::Inr(Coproduct::Inl(none)) => match none {},
-        Coproduct::Inr(Coproduct::Inr(Coproduct::Inl(http3))) => http3,
-        Coproduct::Inr(Coproduct::Inr(Coproduct::Inr(none))) => match none {},
+        Sum3::V0(none) => match none {},
+        Sum3::V1(none) => match none {},
+        Sum3::V2(http3) => http3,
+        Sum3::Next(none) => match none {},
     }
 );
 streams!(
@@ -160,12 +161,12 @@ streams!(
     unidirectional_http3_only,
     Http3Only,
     |known| match known {
-        Coproduct::Inl(http3) => http3,
-        Coproduct::Inr(none) => match none {},
+        Sum1::V0(http3) => http3,
+        Sum1::Next(none) => match none {},
     }
 );
 
-type Reversed = HList![
+type Reversed = List![
     hatate_wire_extended_connect::Part,
     hatate_wire_datagram::Part,
     hatate_wire::Part
@@ -178,8 +179,7 @@ fn the_extensions_add_no_frame_types_or_streams_of_their_own() {
     where
         P::FrameType: 'static,
     {
-        core::any::TypeId::of::<P::FrameType>()
-            == core::any::TypeId::of::<frunk_core::coproduct::CNil>()
+        core::any::TypeId::of::<P::FrameType>() == core::any::TypeId::of::<Sum0>()
     }
     assert!(none::<RequestStreamKind, hatate_wire_datagram::Part>());
     assert!(none::<ControlStreamKind, hatate_wire_datagram::Part>());
@@ -194,7 +194,7 @@ fn the_extensions_add_no_frame_types_or_streams_of_their_own() {
         let value = VarInt::from_u32(value);
         for skipped in [false, true] {
             assert_eq!(
-                <HList![
+                <List![
                     hatate_wire_datagram::Part,
                     hatate_wire_extended_connect::Part
                 ] as StreamSet<ClientInitiatedUnidirectional, All>>::judge(

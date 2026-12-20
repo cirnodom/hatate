@@ -6,7 +6,6 @@
 mod common;
 
 use common::{known, read_some, run, ty};
-use frunk_core::HList;
 use hatate_wire::{
     Role,
     frame::{
@@ -17,9 +16,10 @@ use hatate_wire::{
     test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use nitori_call::{ReceiverAccess, call};
+use nitori_hetero::List;
 use nitori_io::{Read, Skip};
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 hatate_wire::assert_claims_valid!(Parts);
 
 #[test]

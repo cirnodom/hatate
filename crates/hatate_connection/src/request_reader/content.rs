@@ -1,5 +1,5 @@
 //! What the content of a message is, as its head says.
-use crate::method_slot::MethodClass;
+use crate::request_record::MethodClass;
 use iku_semantics::{
     content_length::ContentLength,
     status::{StatusClass, StatusCode},

@@ -45,6 +45,7 @@ pub(crate) enum SendFailure<W> {
 /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 pub(crate) struct SendEnd<S: SharedConnection> {
+    pub(crate) request: crate::request_record::RequestRecord,
     stream: Option<<LayerOf<S::Choices> as QuicLayer>::SendStream>,
     state: SendEndState,
     /// Dropped after the stream, which the end resets first if it has it.
@@ -60,7 +61,7 @@ enum SendEndState {
     Busy,
     /// The stream was reset for a protocol part ([`SendEnd::abort`]): it is
     /// written no more, and not reset again.
-    Aborted,
+    Aborted(crate::protocol::RequestAbort),
 }
 
 /// How the connection ended, if it did, as the error of an operation that
@@ -106,9 +107,14 @@ type SendErrorOf<S> = SendError<LayerOf<<S as SharedConnection>::Choices>>;
 
 impl<S: SharedConnection> SendEnd<S> {
     /// The end of `stream`, a request stream of the connection `shared`.
-    pub(crate) fn new(stream: SendStreamOf<S>, shared: &S) -> Self {
+    pub(crate) fn new(
+        stream: SendStreamOf<S>,
+        shared: &S,
+        request: crate::request_record::RequestRecord,
+    ) -> Self {
         let side = CloseSendSideOnDrop::new(shared, stream.stream_id());
         Self {
+            request,
             stream: Some(stream),
             state: SendEndState::Ready,
             side,
@@ -151,10 +157,12 @@ impl<S: SharedConnection> SendEnd<S> {
         self.state == SendEndState::Busy
     }
 
-    /// Whether the stream was reset for a protocol part
-    /// ([`abort`](Self::abort)): the end writes no more.
-    pub(crate) fn aborted(&self) -> bool {
-        self.state == SendEndState::Aborted
+    /// Why a protocol part has already reset the sending side.
+    pub(crate) fn aborted(&self) -> Option<crate::protocol::RequestAbort> {
+        match self.state {
+            SendEndState::Aborted(reason) => Some(reason),
+            SendEndState::Ready | SendEndState::Busy => None,
+        }
     }
 
     /// The write begun with [`begin`](Self::begin) is over, and no frame is
@@ -165,17 +173,14 @@ impl<S: SharedConnection> SendEnd<S> {
         }
     }
 
-    /// Resets the stream with `code` for a protocol part that aborts it,
-    /// while the writer that holds the end is not consumed: the end writes
-    /// no more, and the stream is not reset again. A write that was under
-    /// way is abandoned with it.
-    pub(crate) fn abort(&mut self, code: ErrorCode) {
-        if self.state == SendEndState::Aborted {
+    /// Reset just once. Keep the reason for later operations on this end.
+    pub(crate) fn abort(&mut self, reason: crate::protocol::RequestAbort) {
+        if self.aborted().is_some() {
             return;
         }
-        self.state = SendEndState::Aborted;
+        self.state = SendEndState::Aborted(reason);
         if let Some(stream) = self.stream.as_mut() {
-            stream.reset(code);
+            stream.reset(reason.code());
         }
     }
 
@@ -210,7 +215,7 @@ impl<S: SharedConnection> SendEnd<S> {
     /// ([`abort`](Self::abort)).
     pub(crate) fn reset(mut self, code: ErrorCode) {
         if let Some(mut stream) = self.stream.take()
-            && self.state != SendEndState::Aborted
+            && !matches!(self.state, SendEndState::Aborted(_))
         {
             stream.reset(code);
         }
@@ -220,17 +225,21 @@ impl<S: SharedConnection> SendEnd<S> {
 impl<S: SharedConnection> Drop for SendEnd<S> {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.as_mut()
-            && self.state != SendEndState::Aborted
+            && !matches!(self.state, SendEndState::Aborted(_))
         {
             // An abort for an HTTP datagram that was not carried out is
             // carried out with its own code ([RFC 9297 §2]).
             //
             // [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-            let code = if self.side.take_abort() {
-                hatate_wire_datagram::H3_DATAGRAM_ERROR
-            } else {
-                ErrorCode::H3_REQUEST_CANCELLED
-            };
+            let code = self
+                .side
+                .shared
+                .as_ref()
+                .and_then(|shared| self.request.pending_abort(shared, StreamSide::Send))
+                .map_or(
+                    ErrorCode::H3_REQUEST_CANCELLED,
+                    crate::protocol::RequestAbort::code,
+                );
             stream.reset(code);
         }
     }
@@ -257,17 +266,6 @@ impl<S: SharedConnection> CloseSendSideOnDrop<S> {
             shared: ConnectionDriver::<S::Composition>::TRACKS.then(|| shared.clone()),
             stream,
         }
-    }
-
-    /// Whether a protocol part aborted the sending side for its writer to
-    /// carry out
-    /// ([`TrackRequestStreams::take_abort`](crate::protocol::TrackRequestStreams::take_abort)):
-    /// the side is closed by it.
-    fn take_abort(&self) -> bool {
-        let stream = self.stream;
-        self.shared.as_ref().is_some_and(|shared| {
-            shared.with(|driver| driver.take_stream_abort(stream, StreamSide::Send))
-        })
     }
 }
 

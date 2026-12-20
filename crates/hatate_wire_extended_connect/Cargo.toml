@@ -7,7 +7,7 @@ license.workspace = true
 description = "Extended CONNECT (RFC 9220) on HTTP/3: the SETTINGS_ENABLE_CONNECT_PROTOCOL setting"
 
 [dependencies]
-frunk_core.workspace = true
+nitori_hetero.workspace = true
 hatate_wire.workspace = true
 nitori_call.workspace = true
 nitori_io.workspace = true

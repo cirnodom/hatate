@@ -32,12 +32,13 @@ use nitori_io::{
 };
 
 use super::{
-    BuildHeaders, DataPayload, Head, Input, ReaderError, ReceiveFrame, ReceivedLineOf,
-    ReleasedReceiveStream, RequestStreamReader, Stage, StartOf, fault::Fault, frame::Payload,
-    input::known_head,
+    BuildHeaders, DataPayload, Head, Input, MessageReader, ReaderError, ReceiveFrame,
+    ReceivedLineOf, ReleasedReceiveStream, RequestStreamReader, Stage, StartOf, fault::Fault,
+    frame::Payload, input::known_head,
 };
 use crate::{
-    ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError, SharedConnection,
+    Client, ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError, RequestStreamRole,
+    SharedConnection,
     codeless::Codeless,
     error::StreamReadError,
     protocol::{ReadRequest, Selected, WireParts},
@@ -97,8 +98,8 @@ pin_project_lite::pin_project! {
     ///
     /// [RFC 9220]: https://www.rfc-editor.org/rfc/rfc9220.html
     /// [RFC 9297 §3.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.1
-    pub struct DataStreamReader<S: SharedConnection> {
-        reader: RequestStreamReader<S>,
+    pub struct DataStreamReader<S: SharedConnection, R: RequestStreamRole> {
+        reader: RequestStreamReader<S, R>,
         #[pin]
         slot: CallSlot<DataFramesSource<S>, NextDataFrame>,
     }
@@ -121,10 +122,20 @@ pin_project_lite::pin_project! {
 pub type DataStream<'a, S> =
     SegmentJoin<DataFrames<'a, S>, Pin<&'a mut CallSlot<DataFramesSource<S>, NextDataFrame>>>;
 
-impl<S: SharedConnection> RequestStreamReader<S> {
+impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
+    /// Lends the message as DATA segments to a protocol that keeps its
+    /// own pinned next-frame operation. Use the same operation each time
+    /// until it finishes. Never mix the slots of two streams.
+    #[doc(hidden)]
+    pub fn data_frames(&mut self) -> DataFrames<'_, S> {
+        DataFrames {
+            reader: &mut self.stream,
+        }
+    }
+
     /// The reader that reads the DATA frames as one stream as well, which
     /// this reader becomes for good ([`DataStreamReader`]).
-    pub fn into_data_stream_reader(self) -> DataStreamReader<S> {
+    pub fn into_data_stream_reader(self) -> DataStreamReader<S, R> {
         DataStreamReader {
             reader: self,
             slot: CallSlot::new(),
@@ -132,7 +143,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 }
 
-impl<S: SharedConnection> DataStreamReader<S> {
+impl<S: SharedConnection, R: RequestStreamRole> DataStreamReader<S, R> {
     /// The identifier of the request stream ([RFC 9114 §6.1]).
     ///
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
@@ -143,13 +154,6 @@ impl<S: SharedConnection> DataStreamReader<S> {
     /// The connection handle of this request stream.
     pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
         self.reader.connection_handle()
-    }
-
-    /// The final response status code read on this stream, if a client reader
-    /// has already read one. For extensions; not stable.
-    #[doc(hidden)]
-    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
-        self.reader.final_response_status()
     }
 
     /// The data stream: the DATA frames of the message as one stream, to the
@@ -164,7 +168,7 @@ impl<S: SharedConnection> DataStreamReader<S> {
         let this = self.project();
         SegmentJoin::borrowing(
             DataFrames {
-                reader: this.reader,
+                reader: &mut this.reader.stream,
             },
             this.slot,
         )
@@ -214,7 +218,7 @@ impl<S: SharedConnection> DataStreamReader<S> {
         let running = poll_fn(|cx| {
             // The read in progress leaves a DATA frame it reads to this read.
             let mut view = DataFramesView {
-                reader: &mut *reader,
+                reader: &mut reader.stream,
                 taken_over: true,
             };
             slot.as_mut().poll_with(Pin::new(&mut view), cx, |_| None)
@@ -246,7 +250,7 @@ impl<S: SharedConnection> DataStreamReader<S> {
     ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
         let mut this = self.project();
         this.slot.set(CallSlot::new());
-        this.reader.take_stream()
+        this.reader.stream.take_stream()
     }
 }
 
@@ -258,13 +262,13 @@ impl<S: SharedConnection> DataStreamReader<S> {
 /// what is before the content, read as an end too. It is lent by
 /// [`DataStreamReader::data_stream`] only.
 pub struct DataFrames<'a, S: SharedConnection> {
-    reader: &'a mut RequestStreamReader<S>,
+    reader: &'a mut MessageReader<S>,
 }
 
 impl<S: SharedConnection> core::fmt::Debug for DataFrames<'_, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DataFrames")
-            .field("id", &self.reader.id())
+            .field("id", &self.reader.id)
             .finish_non_exhaustive()
     }
 }
@@ -275,7 +279,7 @@ pub struct DataFramesSource<S>(PhantomData<fn(S) -> S>);
 
 /// The view of [`DataFramesSource`]: the reader, borrowed.
 pub struct DataFramesView<'v, S: SharedConnection> {
-    reader: &'v mut RequestStreamReader<S>,
+    reader: &'v mut MessageReader<S>,
     /// The read of the next frame was taken over by
     /// [`next_frame`](DataStreamReader::next_frame), which gives the DATA
     /// frame it reads.
@@ -504,7 +508,7 @@ impl<S: SharedConnection> LendFrameStream for ReaderFrames<S> {
     }
 }
 
-impl<S: SharedConnection> RequestStreamReader<S> {
+impl<S: SharedConnection> MessageReader<S> {
     /// Whether the data stream is to read the next frame: in the content of
     /// the message, at a frame that was given and whose payload is read to
     /// its end.
@@ -513,7 +517,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             && matches!(&self.input, Input::Frames(frames) if frames.payload_remaining() == 0)
     }
 
-    /// The checks of [`step`](Self::step) before the data stream reads the
+    /// The checks of [`RequestStreamReader::step`] before the data stream reads the
     /// next frame: `false` when no frame is read, before the content or
     /// after it, or with a frame that was not given yet.
     fn before_data_frame(&mut self) -> Result<bool, ReaderError<S>> {
@@ -522,8 +526,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
             Stage::Head | Stage::Trailers | Stage::Ended => return Ok(false),
         }
-        if self.aborted() {
-            return Err(ReadRequestStreamError::DatagramWithoutSemantics);
+        if let Some(reason) = self.aborted() {
+            return Err(ReadRequestStreamError::aborted(reason));
         }
         if self.payload_truncated() {
             return Err(self.fail_connection(super::Breach::Truncated));
@@ -561,8 +565,8 @@ impl<S: SharedConnection> RequestStreamReader<S> {
     }
 
     /// The data stream read the next frame, with what `advanced` says: the
-    /// checks of [`step`](Self::step), without reading the field section of
-    /// a HEADERS frame, which is left for [`next_frame`](Self::next_frame).
+    /// checks of [`RequestStreamReader::step`], without reading the field section of
+    /// a HEADERS frame, which is left for [`RequestStreamReader::next_frame`].
     /// A DATA frame read while `next_frame` runs the read to its end
     /// (`taken_over`) is left to it as well, neither checked nor counted
     /// here: its `step` checks and counts the frame as it gives it.
@@ -579,7 +583,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
             }
             Head::Data { length } => self.data::<()>(length).map(drop),
             Head::Headers => {
-                let kind = self.headers_kind()?;
+                let kind = self.trailers_kind()?;
                 debug_assert!(
                     matches!(kind, HeadersKind::Trailers),
                     "the data stream reads frames in the content"
@@ -620,7 +624,7 @@ impl<S: SharedConnection> RequestStreamReader<S> {
 
     /// Runs `poll` on the payload of the DATA frame the data stream is in,
     /// or answers `end` where it reads as an end. A failure is the reader's,
-    /// as one found by [`next_frame`](Self::next_frame).
+    /// as one found by [`RequestStreamReader::next_frame`].
     fn poll_data_payload<T>(
         &mut self,
         end: T,
@@ -650,7 +654,7 @@ type PayloadFamily<S> = PayloadSource<
 /// The reader of a view.
 fn reader_of<'a, S: SharedConnection>(
     view: Pin<&'a mut DataFramesView<'_, S>>,
-) -> &'a mut RequestStreamReader<S> {
+) -> &'a mut MessageReader<S> {
     view.get_mut().reader
 }
 
@@ -737,5 +741,14 @@ impl<S: SharedConnection> AtEnd for DataFramesSource<S> {
         // A value of the payload stopped midway refuses: the reader is
         // abandoned, as when its read of the payload is.
         Poll::Ready(answer.map_err(|_| reader.read_failed(Fault::Interrupted)))
+    }
+}
+
+impl<S: SharedConnection> DataStreamReader<S, Client> {
+    /// The status of the final response, once read. For extensions;
+    /// not stable.
+    #[doc(hidden)]
+    pub const fn final_response_status(&self) -> Option<iku_semantics::status::StatusCode> {
+        self.reader.final_response_status()
     }
 }

@@ -14,8 +14,8 @@
 //! [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 use crate::registry::{ClaimedValue, ClaimedValues, UnclaimedValueError};
-use frunk_core::hlist::{HCons, HNil};
 use hatate_wire_qpack::QpackStreamType;
+use nitori_hetero::list::{FullList, List0, NonEmpty, for_list_shapes};
 use sakuya_var_int::VarInt;
 
 /// One part of the unidirectional stream types of a connection.
@@ -24,8 +24,7 @@ pub trait StreamTypePart {
     const STREAM_TYPES: &'static ClaimedValues;
 }
 
-/// The unidirectional stream types of a list of parts, `HNil` or
-/// `HCons<P, Ps>`.
+/// The unidirectional stream types of a list of parts.
 pub trait StreamTypeSet {
     /// The stream type values the parts of this list claim.
     const STREAM_TYPES: &'static ClaimedValues;
@@ -34,18 +33,28 @@ pub trait StreamTypeSet {
     const CLAIMS_VALID: bool;
 }
 
-impl StreamTypeSet for HNil {
+impl StreamTypeSet for List0 {
     const STREAM_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
     const CLAIMS_VALID: bool = true;
 }
 
-impl<P: StreamTypePart, Ps: StreamTypeSet> StreamTypeSet for HCons<P, Ps> {
-    const STREAM_TYPES: &'static ClaimedValues =
-        &ClaimedValues::join(P::STREAM_TYPES, Ps::STREAM_TYPES);
-    const CLAIMS_VALID: bool = Ps::CLAIMS_VALID
-        && P::STREAM_TYPES.is_disjoint(Ps::STREAM_TYPES)
-        && P::STREAM_TYPES.avoids_reserved();
+macro_rules! stream_type_set {
+    (empty $empty:path) => {};
+    (segment $root:ident::list::$shape:ident; $rest:ident $tail:ident;
+        ($head:ident $first:ident) $(($item:ident $value:ident))*) => {
+        impl<$head: StreamTypePart, $($item,)* $rest: FullList, Tail: StreamTypeSet>
+            StreamTypeSet for $root::list::$shape<$head, $($item,)* $rest>
+        where Self: NonEmpty<Tail = Tail>
+        {
+            const STREAM_TYPES: &'static ClaimedValues =
+                &ClaimedValues::join($head::STREAM_TYPES, Tail::STREAM_TYPES);
+            const CLAIMS_VALID: bool = Tail::CLAIMS_VALID
+                && $head::STREAM_TYPES.is_disjoint(Tail::STREAM_TYPES)
+                && $head::STREAM_TYPES.avoids_reserved();
+        }
+    };
 }
+for_list_shapes!(stream_type_set);
 
 /// A unidirectional stream type that the HTTP/3 part takes: RFC 9114's own
 /// and QPACK's.

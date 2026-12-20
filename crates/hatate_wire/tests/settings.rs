@@ -10,10 +10,6 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use frunk_core::{
-    HList,
-    coproduct::{CoprodInjector, CoproductSelector},
-};
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part, Role,
@@ -38,13 +34,18 @@ use hatate_wire::{
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_call::{ReceiverAccess, call, family_receiver};
 use nitori_codec::prelude::*;
+use nitori_hetero::{
+    List,
+    sum::{self, Alternative},
+};
 use nitori_io::{Read, Write, WriteSegment};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
-type Parts = HList![Part];
-type List = <Parts as SettingsOf>::Settings;
-type Item = Setting<<List as SettingList>::Setting>;
-type Error = ReadSettingError<PayloadError<PacedSliceError>, <List as SettingList>::ValueErrors>;
+type Parts = List![Part];
+type HttpSettings = <Parts as SettingsOf>::Settings;
+type Item = Setting<<HttpSettings as SettingList>::Setting>;
+type Error =
+    ReadSettingError<PayloadError<PacedSliceError>, <HttpSettings as SettingList>::ValueErrors>;
 
 /// The failures of reading a parameter of a SETTINGS frame and of inserting
 /// it into the settings.
@@ -126,7 +127,7 @@ fn frame(payload: &[u8]) -> Vec<u8> {
     [&[0x04, payload.len() as u8][..], payload].concat()
 }
 
-fn read_into(payload: &[u8], settings: &mut Settings<List>) -> Result<Vec<Item>, Error> {
+fn read_into(payload: &[u8], settings: &mut Settings<HttpSettings>) -> Result<Vec<Item>, Error> {
     let wire = frame(payload);
     PacedSlice::new(&wire).sync_read_settings_unpin(settings)
 }
@@ -138,19 +139,19 @@ fn read(payload: &[u8]) -> Result<Vec<Item>, Error> {
 /// The setting of the type `T` that `setting` holds.
 fn known<T: Copy, I>(setting: &Item) -> Keyed<T>
 where
-    <List as SettingList>::Setting: CoproductSelector<Keyed<T>, I>,
+    <HttpSettings as SettingList>::Setting: Alternative<Keyed<T>, I>,
 {
     match setting {
-        Setting::Known(known) => *known.get::<Keyed<T>, I>().expect("a setting of the type"),
+        Setting::Known(known) => *sum::get::<Keyed<T>, I, _>(known).expect("a setting of the type"),
         Setting::Unknown(other) => panic!("not a known setting: {other:?}"),
     }
 }
 
 fn keyed<T: KeyedSetting, I>(setting: T) -> Item
 where
-    <List as SettingList>::Setting: CoprodInjector<Keyed<T>, I>,
+    <HttpSettings as SettingList>::Setting: Alternative<Keyed<T>, I>,
 {
-    Setting::Known(<List as SettingList>::Setting::inject(Keyed::new(setting)))
+    Setting::Known(sum::inject::<_, I, _>(Keyed::new(setting)))
 }
 
 fn unknown(setting: &Item) -> UnknownSetting {
@@ -219,7 +220,7 @@ fn an_absent_setting_has_an_empty_slot() {
     );
     assert!(settings.get::<QpackMaxTableCapacity, _>().is_none());
     assert!(settings.get::<QpackBlockedStreams, _>().is_none());
-    assert_eq!(Settings::<List>::default(), Settings::new());
+    assert_eq!(Settings::<HttpSettings>::default(), Settings::new());
 }
 
 #[test]
@@ -241,10 +242,10 @@ fn a_setting_is_found_by_its_type_without_its_position() {
 
 #[test]
 fn slots_hold_settings_in_the_order_of_the_list_and_answer_by_identifier() {
-    let mut slots = List::empty();
-    assert!(List::present(&slots).is_empty());
+    let mut slots = HttpSettings::empty();
+    assert!(HttpSettings::present(&slots).is_empty());
     assert_eq!(
-        List::value_of(&slots, QpackBlockedStreams::IDENTIFIER),
+        HttpSettings::value_of(&slots, QpackBlockedStreams::IDENTIFIER),
         None
     );
     let blocked = QpackBlockedStreams::new(value_field(3, VarIntWidth::One));
@@ -253,28 +254,31 @@ fn slots_hold_settings_in_the_order_of_the_list_and_answer_by_identifier() {
         let Setting::Known(setting) = item else {
             unreachable!("keyed settings are known")
         };
-        List::insert(&mut slots, &setting);
+        HttpSettings::insert(&mut slots, &setting);
     }
     // The list is QPACK_MAX_TABLE_CAPACITY, MAX_FIELD_SECTION_SIZE, then
     // QPACK_BLOCKED_STREAMS, whichever order they were put in.
-    let present: Vec<Item> = List::present(&slots)
+    let present: Vec<Item> = HttpSettings::present(&slots)
         .into_iter()
         .map(Setting::Known)
         .collect();
     assert_eq!(present, [keyed(field_size), keyed(blocked)]);
     assert_eq!(
-        List::value_of(&slots, MaxFieldSectionSize::IDENTIFIER),
+        HttpSettings::value_of(&slots, MaxFieldSectionSize::IDENTIFIER),
         Some(field_size.value())
     );
     assert_eq!(
-        List::value_of(&slots, QpackBlockedStreams::IDENTIFIER),
+        HttpSettings::value_of(&slots, QpackBlockedStreams::IDENTIFIER),
         Some(blocked.value())
     );
     assert_eq!(
-        List::value_of(&slots, QpackMaxTableCapacity::IDENTIFIER),
+        HttpSettings::value_of(&slots, QpackMaxTableCapacity::IDENTIFIER),
         None
     );
-    assert_eq!(List::value_of(&slots, VarInt::from_u32(0x1234)), None);
+    assert_eq!(
+        HttpSettings::value_of(&slots, VarInt::from_u32(0x1234)),
+        None
+    );
 }
 
 #[test]
@@ -304,7 +308,7 @@ fn reserved_zero_and_undefined_identifiers_are_unknown_and_not_kept() {
     }
     // The known setting after them is still read, and is the only one kept.
     known::<QpackBlockedStreams, _>(&read[4]);
-    let mut only_blocked = Settings::<List>::new();
+    let mut only_blocked = Settings::<HttpSettings>::new();
     read_into(&[0x07, 0x00], &mut only_blocked).unwrap();
     assert_eq!(settings, only_blocked);
 }
@@ -373,7 +377,7 @@ fn a_repeated_known_identifier_is_a_settings_error() {
 #[test]
 fn a_new_set_of_settings_takes_each_identifier_again() {
     let wire = frame(&[0x06, 0x01]);
-    let mut settings = Settings::<List>::new();
+    let mut settings = Settings::<HttpSettings>::new();
     PacedSlice::new(&wire)
         .sync_read_settings_unpin(&mut settings)
         .unwrap();
@@ -382,7 +386,7 @@ fn a_new_set_of_settings_takes_each_identifier_again() {
         Err(ReadSettingError::Duplicate { .. })
     ));
     PacedSlice::new(&wire)
-        .sync_read_settings_unpin(&mut Settings::<List>::new())
+        .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
         .unwrap();
 }
 
@@ -399,7 +403,7 @@ fn a_payload_that_ends_between_the_pair_is_a_frame_error() {
     let mut wire = frame(&[0x01]);
     wire.extend([0x00, 0x04, 0x00]);
     let error = PacedSlice::new(&wire)
-        .sync_read_settings_unpin(&mut Settings::<List>::new())
+        .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
         .unwrap_err();
     assert!(matches!(error, ReadSettingError::Value { .. }), "{error:?}");
     assert_eq!(error.error_code(), Some(ErrorCode::H3_FRAME_ERROR));
@@ -422,7 +426,7 @@ fn a_payload_that_ends_between_the_pair_is_a_frame_error() {
 fn a_stream_that_ends_inside_the_payload_is_a_frame_error() {
     let wire = [0x04, 0x04, 0x06, 0x01];
     let error = PacedSlice::new(&wire)
-        .sync_read_settings_unpin(&mut Settings::<List>::new())
+        .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
         .unwrap_err();
     assert!(
         matches!(&error, ReadSettingError::Identifier { source }
@@ -437,16 +441,16 @@ fn an_empty_settings_frame_has_no_settings() {
     assert!(read(&[]).unwrap().is_empty());
 }
 
-fn built(settings: Vec<Item>) -> Result<SettingsPayload<List>, SettingsPayloadError> {
+fn built(settings: Vec<Item>) -> Result<SettingsPayload<HttpSettings>, SettingsPayloadError> {
     SettingsPayload::new(settings)
 }
 
 /// The SETTINGS frame of `payload`, whose Type and Length are the shortest.
-fn framed(payload: SettingsPayload<List>) -> SettingsFrame<List> {
+fn framed(payload: SettingsPayload<HttpSettings>) -> SettingsFrame<HttpSettings> {
     Frame::new(SettingsFrameType, payload).unwrap()
 }
 
-fn write(payload: SettingsPayload<List>) -> Vec<u8> {
+fn write(payload: SettingsPayload<HttpSettings>) -> Vec<u8> {
     let mut out = Vec::new();
     out.sync_encode_unpin(framed(payload)).unwrap();
     out
@@ -464,7 +468,7 @@ fn a_read_frame_is_written_back_with_its_shortest_head() {
     ];
     let mut input = PacedSlice::new(&wire);
     let read = input
-        .sync_read_settings_unpin(&mut Settings::<List>::new())
+        .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
         .unwrap();
     assert!(input.rest().is_empty());
     let payload = built(read).unwrap();
@@ -489,7 +493,7 @@ fn each_setting_of_http3_is_written_and_read_back() {
         assert_eq!(wire, [0x04, 9, identifier, 0xc0, 0, 0, 0, 0, 0, 0x12, 0x34]);
         let mut input = PacedSlice::new(&wire);
         let read = input
-            .sync_read_settings_unpin(&mut Settings::<List>::new())
+            .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
             .unwrap();
         assert_eq!(read, [setting]);
     }
@@ -508,7 +512,7 @@ fn a_frame_of_new_settings_is_written_in_order() {
             )
             .unwrap(),
         ),
-        Setting::Known(<List as SettingList>::Setting::inject(
+        Setting::Known(sum::inject(
             Keyed::with_identifier_width(
                 QpackBlockedStreams::new(VarIntField::shortest(VarInt::from_u32(1))),
                 VarIntWidth::Eight,
@@ -527,7 +531,7 @@ fn a_frame_of_new_settings_is_written_in_order() {
     );
     let mut input = PacedSlice::new(&wire);
     let read = input
-        .sync_read_settings_unpin(&mut Settings::<List>::new())
+        .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
         .unwrap();
     assert_eq!(read, settings);
 }
@@ -632,12 +636,12 @@ fn a_pending_between_every_byte_changes_nothing() {
     let wire = [
         0x04, 0x0b, 0x40, 0x01, 0x40, 0x40, 0x21, 0x00, 0x06, 0x80, 0, 0, 0x10, 0xff,
     ];
-    let mut expected_settings = Settings::<List>::new();
+    let mut expected_settings = Settings::<HttpSettings>::new();
     let expected = PacedSlice::new(&wire)
         .sync_read_settings_unpin(&mut expected_settings)
         .unwrap();
     let mut host = PacedSlice::dribbling(&wire, 1);
-    let mut settings = Settings::<List>::new();
+    let mut settings = Settings::<HttpSettings>::new();
     let (read, pending) = run(host.read_settings_unpin(&mut settings));
     assert_eq!(read.unwrap(), expected);
     assert_eq!(settings, expected_settings);
@@ -694,7 +698,7 @@ fn a_stream_that_ends_between_the_pair_is_a_frame_error_too() {
         &[0x04, 0x03, 0x06, 0x01, 0x40][..],
     ] {
         let error = PacedSlice::new(wire)
-            .sync_read_settings_unpin(&mut Settings::<List>::new())
+            .sync_read_settings_unpin(&mut Settings::<HttpSettings>::new())
             .unwrap_err();
         assert!(
             matches!(&error, ReadSettingError::Identifier { source } | ReadSettingError::Value { source }

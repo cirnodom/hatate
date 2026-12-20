@@ -119,15 +119,15 @@ enum ServerSendStage {
 
 struct ClientSideStream {
     id: StreamId,
-    reader: Option<RequestStreamReader<Shared>>,
-    writer: Option<RequestStreamWriter<Shared>>,
+    reader: Option<RequestStreamReader<Shared, hatate_connection::Client>>,
+    writer: Option<RequestStreamWriter<Shared, hatate_connection::Client>>,
     send_stage: ClientSendStage,
 }
 
 struct ServerSideStream {
     id: StreamId,
-    reader: Option<RequestStreamReader<Shared>>,
-    writer: Option<RequestStreamWriter<Shared>>,
+    reader: Option<RequestStreamReader<Shared, hatate_connection::Server>>,
+    writer: Option<RequestStreamWriter<Shared, hatate_connection::Server>>,
     send_stage: ServerSendStage,
 }
 

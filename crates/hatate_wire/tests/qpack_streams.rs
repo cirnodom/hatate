@@ -4,7 +4,6 @@
 mod common;
 
 use common::{Collected, table_capacity};
-use frunk_core::{HList, coproduct::Coproduct};
 use hatate_qpack::{
     decoder_instruction::{DecoderInstruction, DecoderStreamLimits, StreamId},
     encoder_instruction::{
@@ -27,6 +26,7 @@ use hatate_wire_qpack::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom;
+use nitori_hetero::List;
 use nitori_io::{Combine, Read};
 
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
@@ -202,7 +202,7 @@ async fn check_qpack_stream_limits<F: Read<Metadata = (), Error = PacedSliceErro
     expected: QpackStreamType,
 ) {
     let start = ReceivedUnidirectionalStream::<
-        HList![Part],
+        List![Part],
         ClientInitiatedUnidirectional,
         _,
         (),
@@ -212,9 +212,7 @@ async fn check_qpack_stream_limits<F: Read<Metadata = (), Error = PacedSliceErro
     let ReceivedStream::Known(known) = start.transpose() else {
         panic!("a known stream");
     };
-    let Coproduct::Inl(http3) = known.transpose() else {
-        panic!("an HTTP/3 stream");
-    };
+    let http3 = known.transpose().extract();
     match (expected, http3.transpose()) {
         (QpackStreamType::Encoder, Http3UnidirectionalStream::QpackEncoder(stream)) => {
             assert_eq!(

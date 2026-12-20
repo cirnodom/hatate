@@ -4,6 +4,7 @@
 use std::{future::Future, pin::Pin, task::Poll};
 
 use hatate_connection::{
+    Client, RequestStreamRole, Server,
     error::ConnectionEnd,
     test_support::{MemoryBidirectionalStream, MemoryReceiveStream, MemorySendStream},
 };
@@ -156,7 +157,7 @@ pub fn failure_chain(played: &Played) -> Vec<String> {
 /// The ends of the request stream the connection of a server gives next, if
 /// it gives one: the stream is given once its first frame has begun, which
 /// is before the frame is read.
-pub fn accepted(played: &mut Played) -> Option<(Reader, Writer)> {
+pub fn accepted(played: &mut Played) -> Option<(Reader<Server>, Writer<Server>)> {
     let handle = played.driver.handle();
     let mut accepting = Box::pin(accept(&handle));
     match step(played, &mut accepting) {
@@ -167,18 +168,21 @@ pub fn accepted(played: &mut Played) -> Option<(Reader, Writer)> {
 
 /// The next frame of `reader`, while the connection is polled: the read is
 /// dropped if it is pending.
-pub fn read_step(played: &mut Played, reader: &mut Reader) -> Poll<Result<Seen, ReadError>> {
+pub fn read_step<R: RequestStreamRole>(
+    played: &mut Played,
+    reader: &mut Reader<R>,
+) -> Poll<Result<Seen, ReadError>> {
     let mut reading = Box::pin(read_frame(reader));
     step(played, &mut reading)
 }
 
 /// What a read that is kept gives: the frame, and the reader it read from.
-pub type Reading = Pin<Box<dyn Future<Output = (Result<Seen, ReadError>, Reader)>>>;
+pub type Reading<R> = Pin<Box<dyn Future<Output = (Result<Seen, ReadError>, Reader<R>)>>>;
 
 /// A read of the next frame that owns `reader`, for a read that waits and is
 /// polled again: dropped in the middle of a field section, it abandons the
 /// reader.
-pub fn reading(mut reader: Reader) -> Reading {
+pub fn reading<R: RequestStreamRole>(mut reader: Reader<R>) -> Reading<R> {
     Box::pin(async move {
         let frame = read_frame(&mut reader).await;
         (frame, reader)
@@ -186,7 +190,9 @@ pub fn reading(mut reader: Reader) -> Reading {
 }
 
 /// A request of a client, written, and the stream the peer reads it from.
-pub fn opened_request(played: &mut Played) -> (Reader, Writer, MemoryBidirectionalStream) {
+pub fn opened_request(
+    played: &mut Played,
+) -> (Reader<Client>, Writer<Client>, MemoryBidirectionalStream) {
     let handle = played.driver.handle();
     let mut ends = None;
     run(

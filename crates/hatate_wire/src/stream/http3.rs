@@ -20,13 +20,13 @@ use crate::{
     registry::ClaimedValue,
     stream_type::Http3StreamType,
 };
-use frunk_core::coproduct::CNil;
 use hatate_wire_qpack::{
     QpackStreamType,
     stream::{CriticalStream, CriticalStreamError, QpackDecoderStream, QpackEncoderStream},
 };
 use nitori_call::ReceiverAccess;
 use nitori_codec::{prelude::*, staged::MapIo};
+use nitori_hetero::sum::Sum0;
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
 use snafu::{ResultExt, Snafu};
@@ -439,7 +439,7 @@ unidirectional_part!(
         stream_type => StreamVerdict::Claimed(stream_type),
     }
 );
-unidirectional_part!(ServerInitiatedUnidirectional, CNil, StreamVerdict::Claimed);
+unidirectional_part!(ServerInitiatedUnidirectional, !, StreamVerdict::Claimed);
 
 /// A client-initiated bidirectional stream is a request stream when its
 /// first frame that is not reserved has a type the list has on request
@@ -499,27 +499,27 @@ impl<L: FrameSetOn<RequestStreamKind>> StreamPart<ClientInitiatedBidirectional, 
 ///
 /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1
 impl<L> StreamPart<ServerInitiatedBidirectional, L> for Part {
-    type Claimed = CNil;
+    type Claimed = Sum0;
     type Rejection = ServerBidirectionalStreamError;
-    type Stream<I, M> = CNil;
-    type ReadError<E> = CNil;
+    type Stream<I, M> = Sum0;
+    type ReadError<E> = !;
 
-    fn map_stream_io<I, U, M>(stream: CNil, _map: impl FnOnce(I) -> U) -> CNil {
+    fn map_stream_io<I, U, M>(stream: Sum0, _map: impl FnOnce(I) -> U) -> Sum0 {
         match stream {}
     }
 
     fn judge(
         _value: VarInt,
         _skipped: bool,
-    ) -> StreamVerdict<CNil, ServerBidirectionalStreamError> {
+    ) -> StreamVerdict<Sum0, ServerBidirectionalStreamError> {
         StreamVerdict::ErrorUnlessClaimed(ServerBidirectionalStreamError)
     }
 
     async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
-        claimed: CNil,
+        claimed: Sum0,
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<CNil, CNil> {
+    ) -> Result<Sum0, !> {
         match claimed {}
     }
 }

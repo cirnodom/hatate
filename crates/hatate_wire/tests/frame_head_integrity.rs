@@ -7,7 +7,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::HList;
 use hatate_wire::{
     Part, Role,
     frame::{
@@ -24,10 +23,11 @@ use hatate_wire::{
 };
 use nitori_call::OnReceiver;
 use nitori_codec::PoisonError;
+use nitori_hetero::List;
 use nitori_io::Value;
 use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
 
-type Parts = HList![Part];
+type Parts = List![Part];
 type Integer = Value<VarIntField<VarInt>, ()>;
 type Frames<'a> = FrameStream<Parts, RequestStreamKind, PacedSlice<'a>, ()>;
 type Source<'a> = Poisonable<PacedSlice<'a>>;

@@ -77,7 +77,7 @@ fn local_failure_is_delivered_with_the_frame_and_data_is_still_streamed() {
         trailers(&[("x-last", "done")]),
     ]
     .concat();
-    let (mut reader, peer) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, peer) = rig.reader_on(Server, &bytes);
     peer.end();
     let first: Selected<_> = rig.run(reader.next_frame()).unwrap().unwrap();
     assert!(matches!(first, Selected::Head(Err(FullError))));
@@ -109,7 +109,7 @@ fn local_failure_is_delivered_with_the_frame_and_data_is_still_streamed() {
 #[test]
 fn selected_representation_keeps_the_actual_line_and_its_policy() {
     let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(Role::Server, &request_with(&[("cookie", "a=b")]));
+    let (mut reader, peer) = rig.reader_on(Server, &request_with(&[("cookie", "a=b")]));
     peer.end();
     let Some(Selected::Head(Ok(head))) = rig.run(reader.next_frame::<Selected<_>>()).unwrap()
     else {
@@ -126,7 +126,7 @@ fn selected_representation_keeps_the_actual_line_and_its_policy() {
 fn local_limits_do_not_hide_protocol_failures_or_length_checks() {
     let mut rig = Rig::new();
     let bad = request_with(&[("x-first", "a"), ("x-second", "b"), ("connection", "close")]);
-    let (mut reader, peer) = rig.reader_on(Role::Server, &bad);
+    let (mut reader, peer) = rig.reader_on(Server, &bad);
     peer.end();
     assert!(matches!(
         rig.run(reader.next_frame::<Selected<_>>()),
@@ -134,7 +134,7 @@ fn local_limits_do_not_hide_protocol_failures_or_length_checks() {
     ));
 
     let short = request_with(&[("x-first", "a"), ("x-second", "b"), ("content-length", "1")]);
-    let (mut reader, peer) = rig.reader_on(Role::Server, &short);
+    let (mut reader, peer) = rig.reader_on(Server, &short);
     peer.end();
     assert!(matches!(
         rig.run(reader.next_frame::<Selected<_>>()),
@@ -288,7 +288,7 @@ fn a_builder_can_use_its_own_storage_and_complete_the_target_from_host() {
 
     for explicit in [false, true] {
         let mut rig = Rig::new();
-        let (mut reader, peer) = rig.reader_on(Role::Server, &mixed_request_frame(explicit));
+        let (mut reader, peer) = rig.reader_on(Server, &mixed_request_frame(explicit));
         peer.end();
         let Some(Selected::Head(head)) = rig
             .run(reader.next_frame::<Selected<_, MixedBuilder>>())
@@ -344,7 +344,7 @@ fn switching_protocols_never_finishes_a_custom_head() {
         }
     }
     let mut rig = Rig::new();
-    let (mut reader, peer) = rig.reader_on(Role::Client, &response("101", &[]));
+    let (mut reader, peer) = rig.reader_on(Client, &response("101", &[]));
     peer.end();
     assert!(matches!(
         rig.run(reader.next_frame::<Selected<_, NoFinish>>()),
@@ -399,7 +399,7 @@ fn blocked_sections_are_acknowledged_after_local_rejection_but_not_after_decompr
         if truncated {
             payload.push(0xff);
         }
-        let (mut reader, raw) = rig.reader_on(Role::Server, &headers_frame(&payload));
+        let (mut reader, raw) = rig.reader_on(Server, &headers_frame(&payload));
         raw.end();
         let mut next = Box::pin(reader.next_frame::<Selected<_, Reject<AT_BEGIN>>>());
         assert!(rig.waits(&mut next));

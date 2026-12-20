@@ -12,12 +12,12 @@ use nitori_driver::{
 use snafu::Snafu;
 
 use crate::{
-    ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, RequestStreamReader,
-    RequestStreamWriter, SharedConnection,
+    Client, ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside,
+    RequestStreamReader, RequestStreamWriter, Server, SharedConnection,
     composition::RequestLayerError,
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
-    method_slot::MethodSlot,
     quic::{BidirectionalStream, QuicLayer as _, ReceiveStream as _, SendStream},
+    request_record::RequestRecord,
     state::DispatchedRequest,
 };
 
@@ -172,7 +172,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     pub async fn accept_request(
         &self,
     ) -> Result<
-        BidirectionalStream<RequestStreamReader<S>, RequestStreamWriter<S>>,
+        BidirectionalStream<RequestStreamReader<S, Server>, RequestStreamWriter<S, Server>>,
         AcceptRequestError,
     > {
         if self.shared.with(|driver| driver.role()) != Role::Server {
@@ -182,11 +182,16 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             poll_fn(|cx| self.shared.with(|driver| driver.poll_request(cx)))
                 .await
                 .map_err(|end| ConnectionEndedError { end })?;
-        let slot = MethodSlot::new();
+        let slot = RequestRecord::new();
         Ok(BidirectionalStream {
-            receive: RequestStreamReader::new(self.shared.clone(), id, Role::Server, frames)
-                .with_method_slot(slot.clone()),
-            send: RequestStreamWriter::new(self.shared.clone(), send, Role::Server, Some(slot)),
+            receive: RequestStreamReader::new(
+                self.shared.clone(),
+                id,
+                Server,
+                frames,
+                slot.clone(),
+            ),
+            send: RequestStreamWriter::new(self.shared.clone(), send, Server, slot),
         })
     }
 
@@ -234,8 +239,10 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub async fn open_request(
         &self,
-    ) -> Result<BidirectionalStream<RequestStreamReader<S>, RequestStreamWriter<S>>, OpenRequestError>
-    {
+    ) -> Result<
+        BidirectionalStream<RequestStreamReader<S, Client>, RequestStreamWriter<S, Client>>,
+        OpenRequestError,
+    > {
         if self.shared.with(|driver| driver.role()) != Role::Client {
             return Err(OpenRequestError::NotClient);
         }
@@ -276,11 +283,16 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             send.reset(ErrorCode::H3_REQUEST_CANCELLED);
             return Err(to_error(error));
         }
-        let slot = MethodSlot::new();
+        let slot = RequestRecord::new();
         Ok(BidirectionalStream {
-            receive: RequestStreamReader::unread(self.shared.clone(), id, Role::Client, receive)
-                .with_method_slot(slot.clone()),
-            send: RequestStreamWriter::new(self.shared.clone(), send, Role::Client, Some(slot)),
+            receive: RequestStreamReader::unread(
+                self.shared.clone(),
+                id,
+                Client,
+                receive,
+                slot.clone(),
+            ),
+            send: RequestStreamWriter::new(self.shared.clone(), send, Client, slot),
         })
     }
 
@@ -453,7 +465,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// use hatate_connection::{ConnectionDriver, LayerChoices, RequestStreamReader, test_support::MemoryLayer};
     ///
     /// type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-    /// fn bypass(reader: &RequestStreamReader<Shared>) {
+    /// fn bypass(reader: &RequestStreamReader<Shared, hatate_connection::Server>) {
     ///     let _ = reader.shared_connection();
     /// }
     /// ```

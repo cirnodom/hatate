@@ -10,12 +10,12 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::HList;
 use nitori_call::OnReceiver;
 use nitori_codec::PoisonError;
+use nitori_hetero::List;
 use sakuya_var_int::stream::ReadVarIntError;
 
-type Parts = HList![Part];
+type Parts = List![Part];
 type Integer = Value<VarIntField<VarInt>, ()>;
 
 fn poll_once<F: Future>(future: &mut core::pin::Pin<&mut F>) -> Poll<F::Output> {

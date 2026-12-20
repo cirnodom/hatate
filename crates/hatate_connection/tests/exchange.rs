@@ -219,6 +219,7 @@ fn informational_responses_come_before_the_final_one_and_are_all_given() {
                 .write_headers(&response_headers(102, &[]))
                 .await
                 .unwrap();
+            assert_eq!(writer.final_response_status(), None);
             // HTTP/3 has no 101; the writer is as it was.
             let refused = writer.write_headers(&response_headers(101, &[])).await;
             assert!(
@@ -229,6 +230,7 @@ fn informational_responses_come_before_the_final_one_and_are_all_given() {
                 .write_headers(&response_headers(404, &[("content-length", "0")]))
                 .await
                 .unwrap();
+            assert_eq!(writer.final_response_status().unwrap().get(), 404);
             writer.finish().unwrap();
         }),
         Box::pin(async {

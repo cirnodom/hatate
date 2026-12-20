@@ -119,8 +119,8 @@ impl<T: KeyedSetting> Keyed<T> {
 /// A setting as a list of setting types reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Setting<T> {
-    /// A setting whose identifier a type of the list claims: a `Coproduct`
-    /// of the [`Keyed`] types of the list.
+    /// A setting whose identifier the list claims, held in the sum of
+    /// the [`Keyed`] types in list order.
     Known(T),
     /// A setting whose identifier no type of the list claims.
     Unknown(UnknownSetting),

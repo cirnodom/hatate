@@ -22,9 +22,9 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use hatate_connection::{
-    ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers, Http,
-    LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader,
-    RequestStreamWriter,
+    Client, ConnectionComposition, ConnectionConfig, ConnectionDriver, ConnectionHandle, Headers,
+    Http, LayerChoices, PseudoHeaders, RequestPseudoHeaders, RequestStreamFrame,
+    RequestStreamReader, RequestStreamWriter, Server,
     error::ConnectionEndedError,
     frame::IntoHeaders,
     protocol::{PartLocals, Selected, SendRequest},
@@ -202,10 +202,10 @@ fn response(status: u16) -> Headers {
 
 /// The two ends of a request stream at a client and a server.
 struct Streams<T: ConnectionComposition> {
-    client_reader: RequestStreamReader<Shared<T>>,
-    client_writer: RequestStreamWriter<Shared<T>>,
-    server_reader: RequestStreamReader<Shared<T>>,
-    server_writer: RequestStreamWriter<Shared<T>>,
+    client_reader: RequestStreamReader<Shared<T>, Client>,
+    client_writer: RequestStreamWriter<Shared<T>, Client>,
+    server_reader: RequestStreamReader<Shared<T>, Server>,
+    server_writer: RequestStreamWriter<Shared<T>, Server>,
 }
 
 /// The client opens a request stream and writes `request`, and the server
@@ -550,7 +550,7 @@ fn once_the_connection_ended_nothing_is_sent_and_the_queue_is_received_to_none()
 fn read_to_end(
     client: &End<Datagrams>,
     server: &End<Datagrams>,
-    reader: &mut RequestStreamReader<Shared<Datagrams>>,
+    reader: &mut RequestStreamReader<Shared<Datagrams>, impl hatate_connection::RequestStreamRole>,
 ) {
     loop {
         match complete(client, server, reader.next_frame::<RequestStreamFrame<_>>()) {
@@ -712,7 +712,8 @@ fn a_waiting_receiver_is_woken_when_the_connection_ends() {
 #[test]
 fn a_sender_whose_writer_was_reset_given_up_or_dropped_has_its_sending_side_closed() {
     let (client, server) = default_pair();
-    let ways: [fn(RequestStreamWriter<Shared<Datagrams>>); 3] = [
+    type Release = fn(RequestStreamWriter<Shared<Datagrams>, Client>);
+    let ways: [Release; 3] = [
         |writer| writer.reset(ErrorCode::H3_REQUEST_CANCELLED),
         |writer| {
             let _given_up = writer.into_send_stream();

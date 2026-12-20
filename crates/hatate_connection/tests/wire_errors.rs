@@ -9,7 +9,7 @@ use common::{
     status_of,
 };
 use hatate_connection::{
-    AcceptRequestError, ReadRequestStreamError,
+    AcceptRequestError, Client, ReadRequestStreamError, RequestStreamRole, Server,
     error::{
         ConnectionEnd, ConnectionEndedError, ConnectionError, FrameOrderError,
         MalformedMessageError,
@@ -57,7 +57,14 @@ fn connect_request_bytes(after: &[u8]) -> Vec<u8> {
 /// A server whose peer wrote `bytes` to a request stream: the connection,
 /// the ends of the stream the application accepted, and the stream of the
 /// peer.
-fn server_sent(bytes: &[u8]) -> (Played, Reader, Writer, MemoryBidirectionalStream) {
+fn server_sent(
+    bytes: &[u8],
+) -> (
+    Played,
+    Reader<Server>,
+    Writer<Server>,
+    MemoryBidirectionalStream,
+) {
     let mut played = played(Role::Server);
     let handle = played.driver.handle();
     let raw = played.peer.open_bidirectional();
@@ -79,7 +86,12 @@ fn server_sent(bytes: &[u8]) -> (Played, Reader, Writer, MemoryBidirectionalStre
 fn client_answered_with(
     request: &hatate_connection::Headers,
     bytes: &[u8],
-) -> (Played, Reader, Writer, MemoryBidirectionalStream) {
+) -> (
+    Played,
+    Reader<Client>,
+    Writer<Client>,
+    MemoryBidirectionalStream,
+) {
     let mut played = played(Role::Client);
     let handle = played.driver.handle();
     let mut ends = None;
@@ -108,7 +120,10 @@ fn get() -> hatate_connection::Headers {
 
 /// Reads the frames of `reader` as the connection is polled, to the end or
 /// to the first error.
-fn read_through(played: &mut Played, reader: &mut Reader) -> (Vec<Seen>, Result<(), ReadError>) {
+fn read_through<R: RequestStreamRole>(
+    played: &mut Played,
+    reader: &mut Reader<R>,
+) -> (Vec<Seen>, Result<(), ReadError>) {
     let mut outcome = None;
     run(
         &mut [&mut played.driver],

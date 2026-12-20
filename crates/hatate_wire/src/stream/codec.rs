@@ -1,4 +1,5 @@
 //! Reading the start of a stream the peer opened.
+use super::StreamAlternatives;
 use super::{
     ReceivedStream, TypedStream, UnidirectionalStream, UnknownStream,
     class::{BidirectionalClass, StreamClass, UnidirectionalClass},
@@ -15,7 +16,6 @@ use crate::{
     stream_type::StreamTypeSet,
 };
 use core::{fmt, marker::PhantomData};
-use frunk_core::coproduct::Coproduct;
 use nitori_call::{OnAccess, ReceiverAccess};
 use nitori_codec::{
     DecodeFrom, DecodeOn,
@@ -67,13 +67,13 @@ impl<L: StreamSet<C, L, Stream<I, M>: fmt::Debug>, C: StreamClass, I, M> fmt::De
     }
 }
 
-impl<L, C, I, M, H, T> UnidirectionalStream<KnownStream<L, C, I, M>, M>
+impl<L, C, I, M> UnidirectionalStream<KnownStream<L, C, I, M>, M>
 where
-    L: StreamSet<C, L, Stream<I, M> = Coproduct<H, T>>,
+    L: StreamSet<C, L, Stream<I, M>: StreamAlternatives<M>>,
     C: UnidirectionalClass,
 {
     /// Gives the part's stream with its Stream Type width and metadata.
-    pub fn transpose(self) -> Coproduct<UnidirectionalStream<H, M>, UnidirectionalStream<T, M>> {
+    pub fn transpose(self) -> <L::Stream<I, M> as StreamAlternatives<M>>::Streams {
         let width = self.width();
         let (stream, metadata) = self.into_parts();
         UnidirectionalStream::read(stream.into_stream(), width, metadata).transpose()

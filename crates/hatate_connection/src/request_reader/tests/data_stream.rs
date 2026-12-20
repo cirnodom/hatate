@@ -5,7 +5,7 @@ use core::pin::pin;
 use super::*;
 use crate::{DataStreamReader, error::FrameOrderError, head::MalformedMessageError};
 
-type StreamReader = DataStreamReader<Shared>;
+type StreamReader = DataStreamReader<Shared, Server>;
 
 fn most() -> NonZeroUsize {
     NonZeroUsize::new(64).unwrap()
@@ -71,7 +71,7 @@ fn the_data_stream_reads_the_content_across_frames_and_leaves_the_trailers() {
         trailers(&[("x-t", "v")]),
     ]
     .concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     let (method, _) = expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -94,7 +94,7 @@ fn the_data_stream_reads_the_content_across_frames_and_leaves_the_trailers() {
 fn before_the_head_the_data_stream_is_at_its_end() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"ab")].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     assert_eq!(rig.run(read_stream(reader.as_mut())).unwrap(), b"");
@@ -112,7 +112,7 @@ fn a_data_frame_over_the_content_length_stops_the_stream() {
         data_frame(b"cd"),
     ]
     .concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -138,7 +138,7 @@ fn trailers_before_the_content_length_is_reached_make_the_message_malformed() {
     .concat();
     // Found by the data stream at the head of the trailers.
     let mut rig = Rig::new();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -151,7 +151,7 @@ fn trailers_before_the_content_length_is_reached_make_the_message_malformed() {
     ));
     // Found by `next_frame` at the trailers.
     let mut rig = Rig::new();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (mut reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     expect_request(rig.run(read_frame(&mut reader)).unwrap());
     assert_eq!(
@@ -167,7 +167,7 @@ fn trailers_before_the_content_length_is_reached_make_the_message_malformed() {
 fn the_stream_ending_before_the_content_length_is_reached_fails_the_data_stream() {
     let mut rig = Rig::new();
     let bytes = [request_with(&[("content-length", "4")]), data_frame(b"abc")].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -185,7 +185,7 @@ fn the_tunnel_of_a_connect_is_read_as_the_data_stream() {
         data_frame(b"cd"),
     ]
     .concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     let Seen::Headers(_) = rig.run(next(reader.as_mut())).unwrap() else {
@@ -201,7 +201,7 @@ fn the_tunnel_of_a_connect_is_read_as_the_data_stream() {
 fn headers_in_the_tunnel_fail_the_connection_from_the_data_stream() {
     let mut rig = Rig::new();
     let bytes = [connect(), data_frame(b"ab"), trailers(&[("x-t", "v")])].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     rig.run(next(reader.as_mut())).unwrap();
@@ -219,7 +219,7 @@ fn headers_in_the_tunnel_fail_the_connection_from_the_data_stream() {
 fn a_data_frame_cut_short_fails_the_connection_from_the_data_stream() {
     let mut rig = Rig::new();
     let bytes = [get(), vec![0x00, 0x05, b'a', b'b']].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -247,7 +247,7 @@ fn waiting_in_a_head_after(
     next: u8,
 ) -> (Pin<Box<StreamReader>>, MemorySendStream) {
     let bytes = [head, data_frame(b"ab"), vec![next]].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     let mut reader = Box::pin(reader.into_data_stream_reader());
     expect_request(rig.run(next_boxed(&mut reader)).unwrap());
     let mut stream = reader.as_mut().data_stream();
@@ -373,7 +373,7 @@ fn next_frame_skips_what_the_data_stream_left_of_a_data_frame() {
         trailers(&[("x-t", "v")]),
     ]
     .concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -399,7 +399,7 @@ fn next_frame_skips_what_the_data_stream_left_of_a_data_frame() {
 fn the_data_stream_reads_on_from_a_payload_that_next_frame_gave() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"abcde"), data_frame(b"xy")].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     raw.end();
     let mut reader = pin!(reader.into_data_stream_reader());
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -442,7 +442,7 @@ fn stop_sending_drops_a_read_in_progress_and_stops_the_peer() {
 fn the_receiving_end_is_taken_at_the_frame_the_reader_is_at() {
     let mut rig = Rig::new();
     let bytes = [get(), data_frame(b"ab"), data_frame(b"cd")].concat();
-    let (reader, raw) = rig.reader_on(Role::Server, &bytes);
+    let (reader, raw) = rig.reader_on(Server, &bytes);
     let mut reader = pin!(reader.into_data_stream_reader());
     let id = reader.id();
     expect_request(rig.run(next(reader.as_mut())).unwrap());
@@ -480,5 +480,7 @@ impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
 fn the_data_stream_reader_is_not_unpin_and_the_reader_is() {
     fn unpin<T: Unpin>() {}
     <StreamReader as AmbiguousIfUnpin<_>>::some_item();
-    unpin::<Reader>();
+    <DataStreamReader<Shared, Client> as AmbiguousIfUnpin<_>>::some_item();
+    unpin::<Reader<Client>>();
+    unpin::<Reader<Server>>();
 }

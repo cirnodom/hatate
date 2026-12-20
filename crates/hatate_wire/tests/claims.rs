@@ -1,6 +1,5 @@
 //! The claimed values of a part agree with what the part reads: the
 //! compile-time check of disjointness is only as good as that agreement.
-use frunk_core::HList;
 use hatate_wire::{
     frame::set::{FramePart, FramePartOn, FrameSet, FrameSetOn},
     registry::ClaimedValue,
@@ -8,6 +7,7 @@ use hatate_wire::{
     stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
     stream_type::{Http3StreamType, StreamTypePart, StreamTypeSet},
 };
+use nitori_hetero::List;
 use sakuya_var_int::VarInt;
 
 fn probes() -> Vec<VarInt> {
@@ -73,7 +73,7 @@ fn the_claims_of_the_part_of_rfc_9114_agree_with_its_lookups() {
 
 #[test]
 fn the_claims_of_a_list_agree_with_its_lookups() {
-    type List = HList![hatate_wire::Part];
+    type List = List![hatate_wire::Part];
     for value in probes() {
         assert_eq!(
             <List as FrameSet>::FRAME_TYPES.contains(value),

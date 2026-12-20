@@ -4,10 +4,6 @@
 #[path = "composition/streams.rs"]
 mod streams;
 
-use frunk_core::{
-    HList,
-    coproduct::{CoprodInjector, Coproduct},
-};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -29,17 +25,21 @@ use hatate_wire_extended_connect::{EnableConnectProtocol, EnableConnectProtocolV
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::host::EncodeHostExt as _;
+use nitori_hetero::{
+    List,
+    sum::{Alternative, Sum5},
+};
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
-type All = HList![
+type All = List![
     hatate_wire::Part,
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part
 ];
-type Http3Only = HList![hatate_wire::Part];
+type Http3Only = List![hatate_wire::Part];
 hatate_wire::assert_claims_valid!(All);
-hatate_wire::assert_claims_valid!(HList![
+hatate_wire::assert_claims_valid!(List![
     hatate_wire_extended_connect::Part,
     hatate_wire_datagram::Part,
     hatate_wire::Part
@@ -171,7 +171,7 @@ fn read_http3(payload: &[u8]) -> Http3Result {
 
 fn keyed<T: KeyedSetting, I>(setting: T) -> Setting<AllSetting>
 where
-    AllSetting: CoprodInjector<Keyed<T>, I>,
+    AllSetting: Alternative<Keyed<T>, I>,
 {
     Setting::Known(AllSetting::inject(Keyed::new(setting)))
 }
@@ -236,31 +236,29 @@ fn a_setting_is_found_by_its_type_in_the_sum() {
     let Setting::Known(datagram) = &read[0] else {
         panic!("unknown")
     };
-    assert!(datagram.get::<Keyed<MaxFieldSectionSize>, _>().is_none());
+    assert!(nitori_hetero::sum::get::<Keyed<MaxFieldSectionSize>, _, _>(datagram).is_none());
     assert!(
-        !datagram
-            .get::<Keyed<H3Datagram>, _>()
+        !nitori_hetero::sum::get::<Keyed<H3Datagram>, _, _>(datagram)
             .unwrap()
             .setting()
             .enabled()
     );
-    assert!(datagram.get::<Keyed<EnableConnectProtocol>, _>().is_none());
+    assert!(nitori_hetero::sum::get::<Keyed<EnableConnectProtocol>, _, _>(datagram).is_none());
     let Setting::Known(connect) = &read[1] else {
         panic!("unknown")
     };
     assert!(
-        connect
-            .get::<Keyed<EnableConnectProtocol>, _>()
+        nitori_hetero::sum::get::<Keyed<EnableConnectProtocol>, _, _>(connect)
             .unwrap()
             .setting()
             .enabled()
     );
-    assert!(connect.get::<Keyed<H3Datagram>, _>().is_none());
+    assert!(nitori_hetero::sum::get::<Keyed<H3Datagram>, _, _>(connect).is_none());
 }
 
 #[test]
 fn the_order_of_the_parts_decides_the_position_in_the_sum() {
-    type Reversed = <HList![
+    type Reversed = <List![
         hatate_wire_extended_connect::Part,
         hatate_wire_datagram::Part,
         hatate_wire::Part
@@ -272,10 +270,10 @@ fn the_order_of_the_parts_decides_the_position_in_the_sum() {
     let positions: Vec<usize> = read
         .iter()
         .map(|setting| match setting {
-            Setting::Known(Coproduct::Inl(_)) => 0,
-            Setting::Known(Coproduct::Inr(Coproduct::Inl(_))) => 1,
-            Setting::Known(Coproduct::Inr(Coproduct::Inr(Coproduct::Inl(_)))) => 2,
-            Setting::Known(Coproduct::Inr(Coproduct::Inr(Coproduct::Inr(Coproduct::Inl(_))))) => 3,
+            Setting::Known(Sum5::V0(_)) => 0,
+            Setting::Known(Sum5::V1(_)) => 1,
+            Setting::Known(Sum5::V2(_)) => 2,
+            Setting::Known(Sum5::V3(_)) => 3,
             _ => 9,
         })
         .collect();
@@ -289,14 +287,14 @@ fn widths_of_the_settings_of_the_extensions_are_kept() {
     let Setting::Known(datagram) = &read[0] else {
         panic!()
     };
-    let datagram = datagram.get::<Keyed<H3Datagram>, _>().unwrap();
+    let datagram = nitori_hetero::sum::get::<Keyed<H3Datagram>, _, _>(datagram).unwrap();
     assert_eq!(datagram.identifier_width(), VarIntWidth::Two);
     assert_eq!(datagram.setting().value().width(), VarIntWidth::Two);
     assert!(datagram.setting().enabled());
     let Setting::Known(connect) = &read[1] else {
         panic!()
     };
-    let connect = connect.get::<Keyed<EnableConnectProtocol>, _>().unwrap();
+    let connect = nitori_hetero::sum::get::<Keyed<EnableConnectProtocol>, _, _>(connect).unwrap();
     assert_eq!(connect.identifier_width(), VarIntWidth::Four);
     assert_eq!(connect.setting().value().width(), VarIntWidth::Four);
     assert!(!connect.setting().enabled());
@@ -419,7 +417,7 @@ fn without_the_extensions_their_settings_are_unknown_and_unchecked() {
     }
     // The list with only the datagram part knows 0x33, not 0x08.
     type DatagramOnly =
-        <HList![hatate_wire::Part, hatate_wire_datagram::Part] as SettingsOf>::Settings;
+        <List![hatate_wire::Part, hatate_wire_datagram::Part] as SettingsOf>::Settings;
     let wire = frame(&[0x33, 0x01, 0x08, 0x02]);
     let read = PacedSlice::new(&wire)
         .sync_read_settings_unpin(&mut Settings::<DatagramOnly>::new())
@@ -503,7 +501,7 @@ fn an_unknown_setting_cannot_take_the_identifier_of_a_type_of_the_list() {
         SettingsPayload::<Http3List>::new(vec![unknown(identifier)]).unwrap();
     }
     let only_datagram = SettingsPayload::<
-        <HList![hatate_wire::Part, hatate_wire_datagram::Part] as SettingsOf>::Settings,
+        <List![hatate_wire::Part, hatate_wire_datagram::Part] as SettingsOf>::Settings,
     >::new(vec![unknown(0x08)]);
     assert!(only_datagram.is_ok());
 }

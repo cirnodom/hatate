@@ -10,6 +10,19 @@ use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds};
 
 type Datagrams = StreamDatagrams<MemoryLayer>;
 
+impl StreamDatagrams<MemoryLayer> {
+    fn final_response(&mut self, stream: StreamId, side: StreamSide) -> bool {
+        self.judge(stream, side, super::RequestAbortHandle::for_test)
+    }
+
+    fn take_abort(&self, stream: StreamId, side: StreamSide) -> bool {
+        if let super::Semantics::Without(signal) = &self.streams[&stream].semantics {
+            return signal.test_take(side).is_some();
+        }
+        false
+    }
+}
+
 fn bounds(datagrams: usize, bytes: usize) -> QueueBounds {
     QueueBounds {
         datagrams: NonZeroUsize::new(datagrams).unwrap(),
@@ -325,4 +338,27 @@ fn a_datagram_of_a_stream_waiting_to_be_accepted_waits_unclaimed() {
         .received(datagram(0, b"b"), |waiting| waiting == stream(1))
         .unwrap();
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
+}
+
+mod delivery;
+
+#[test]
+fn only_requests_judged_without_semantics_take_an_abort_handle() {
+    let mut datagrams = default_kept();
+    for (id, declared, deferred) in [(0, false, false), (1, true, false), (2, true, true)] {
+        let stream = stream(id);
+        datagrams.delivered(stream);
+        if declared {
+            datagrams.declare(stream).unwrap();
+        }
+        if deferred {
+            datagrams.defer(stream);
+        }
+        let mut held = 0;
+        assert!(!datagrams.judge(stream, StreamSide::Receive, || {
+            held += 1;
+            super::RequestAbortHandle::for_test()
+        }));
+        assert_eq!(held, usize::from(!declared));
+    }
 }

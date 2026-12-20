@@ -10,7 +10,6 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use frunk_core::HList;
 use hatate_wire::{
     Role,
     frame::{Http3FrameType, set::FrameSetOn},
@@ -18,6 +17,7 @@ use hatate_wire::{
     test_support::{BorrowedFrames, PacedSlice, PacedSliceError},
 };
 use nitori_call::{BorrowedReceiver, Receiver, ReceiverAccess, call};
+use nitori_hetero::List;
 use nitori_io::{
     ChunkSegment, Read, ReadChunk, ReadSegment, Skip,
     adapters::{ReadChunkSkip, ReadSkip},
@@ -85,7 +85,7 @@ impl<'a> ReadChunk for ReadOnly<'a> {
     }
 }
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 
 /// A frame type and the payload bytes read from the frame.
 type Seen = (Ty, Vec<u8>);

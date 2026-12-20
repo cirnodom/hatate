@@ -4,10 +4,10 @@
 //! Each of these is an extension point of HTTP/3 ([RFC 9114 §9]). RFC 9114
 //! together with QPACK is one part, [`Part`]; each extension is another, in
 //! its own package. A connection's wire format is the list of the parts it
-//! uses, such as `HList![hatate_wire::Part, hatate_wire_datagram::Part]`:
+//! uses, such as `List![hatate_wire::Part, hatate_wire_datagram::Part]`:
 //! [`frame::set::FrameSet`], [`settings::set::SettingsOf`],
 //! [`stream_type::StreamTypeSet`] and [`stream::part::StreamSet`] are
-//! implemented for such lists, and what a list reads is a `Coproduct` of what
+//! implemented for such lists, and what a list reads is a `Sum` of what
 //! its parts read. A value that no part
 //! of the list claims is handed to the caller as unknown rather than
 //! rejected, as HTTP/3 requires.
@@ -82,8 +82,8 @@ pub enum Role {
 /// types, setting identifiers and stream types, none of them reserved.
 ///
 /// ```
-/// use frunk_core::HList;
-/// hatate_wire::assert_claims_valid!(HList![hatate_wire::Part]);
+/// use nitori_hetero::List;
+/// hatate_wire::assert_claims_valid!(List![hatate_wire::Part]);
 /// ```
 ///
 /// Parts that claim a value twice, or a reserved one, do not pass. The part
@@ -91,7 +91,7 @@ pub enum Role {
 /// (the setup is hidden). Two that claim the same frame type fail to build:
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -118,7 +118,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -126,13 +126,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![Claims<0x0a, 0x0a, 0x0a>, Claims<0x0a, 0x0b, 0x0b>]);
+/// hatate_wire::assert_claims_valid!(List![Claims<0x0a, 0x0a, 0x0a>, Claims<0x0a, 0x0b, 0x0b>]);
 /// ```
 ///
 /// A frame type of the form 0x1f × N + 0x21, which the registry reserves, does not pass:
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -159,7 +159,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -167,13 +167,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![Claims<0x21, 0x0a, 0x0a>]);
+/// hatate_wire::assert_claims_valid!(List![Claims<0x21, 0x0a, 0x0a>]);
 /// ```
 ///
 /// Nor does a frame type of HTTP/2 that HTTP/3 left behind (0x02):
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -200,7 +200,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -208,13 +208,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![Claims<0x02, 0x0a, 0x0a>]);
+/// hatate_wire::assert_claims_valid!(List![Claims<0x02, 0x0a, 0x0a>]);
 /// ```
 ///
 /// Setting identifiers have reserved values too: 0x00,
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -241,7 +241,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -249,13 +249,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![Claims<0x0a, 0x00, 0x0a>]);
+/// hatate_wire::assert_claims_valid!(List![Claims<0x0a, 0x00, 0x0a>]);
 /// ```
 ///
 /// the identifiers of HTTP/2 (0x02 to 0x05),
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -282,7 +282,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -290,13 +290,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![Claims<0x0a, 0x04, 0x0a>]);
+/// hatate_wire::assert_claims_valid!(List![Claims<0x0a, 0x04, 0x0a>]);
 /// ```
 ///
 /// and an identifier that another part claims, such as SETTINGS_QPACK_BLOCKED_STREAMS (0x07) of [`Part`]:
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -323,7 +323,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -331,13 +331,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![hatate_wire::Part, Claims<0x0a, 0x07, 0x0a>]);
+/// hatate_wire::assert_claims_valid!(List![hatate_wire::Part, Claims<0x0a, 0x07, 0x0a>]);
 /// ```
 ///
 /// A stream type that another part claims, such as the QPACK encoder stream (0x02) of [`Part`], does not pass:
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -364,7 +364,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -372,13 +372,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![hatate_wire::Part, Claims<0x0a, 0x0a, 0x02>]);
+/// hatate_wire::assert_claims_valid!(List![hatate_wire::Part, Claims<0x0a, 0x0a, 0x02>]);
 /// ```
 ///
 /// Nor does a reserved stream type (0x21):
 ///
 /// ```compile_fail,E0080
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -405,7 +405,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -413,13 +413,13 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![Claims<0x0a, 0x0a, 0x21>]);
+/// hatate_wire::assert_claims_valid!(List![Claims<0x0a, 0x0a, 0x21>]);
 /// ```
 ///
 /// The same parts pass when their claims are disjoint and unreserved:
 ///
 /// ```
-/// # use frunk_core::{HList, coproduct::CNil};
+/// # use nitori_hetero::{List, sum::Sum0};
 /// # use hatate_wire::{
 /// #     frame::set::FramePart, registry::ClaimedValues,
 /// #     settings::{KeyedSetting, set::SettingsPart},
@@ -446,7 +446,7 @@ pub enum Role {
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> SettingsPart
 /// #     for Claims<FRAME, SETTING, STREAM>
 /// # {
-/// #     type Settings = HList![Claimed<SETTING>];
+/// #     type Settings = List![Claimed<SETTING>];
 /// # }
 /// # impl<const FRAME: u32, const SETTING: u32, const STREAM: u32> StreamTypePart
 /// #     for Claims<FRAME, SETTING, STREAM>
@@ -454,7 +454,7 @@ pub enum Role {
 /// #     const STREAM_TYPES: &'static ClaimedValues =
 /// #         &ClaimedValues::new(&[VarInt::from_u32(STREAM)..=VarInt::from_u32(STREAM)]);
 /// # }
-/// hatate_wire::assert_claims_valid!(HList![hatate_wire::Part, Claims<0x0a, 0x0a, 0x0a>, Claims<0x0b, 0x0b, 0x0b>]);
+/// hatate_wire::assert_claims_valid!(List![hatate_wire::Part, Claims<0x0a, 0x0a, 0x0a>, Claims<0x0b, 0x0b, 0x0b>]);
 /// ```
 #[macro_export]
 macro_rules! assert_claims_valid {

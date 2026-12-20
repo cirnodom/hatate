@@ -1,9 +1,5 @@
 //! Placement and role rules of frame types (RFC 9114 §7.2), and the types a
 //! list of parts has on each kind of stream.
-use frunk_core::{
-    HList,
-    coproduct::{CNil, Coproduct},
-};
 use hatate_wire::{
     Role,
     frame::{
@@ -14,11 +10,15 @@ use hatate_wire::{
     registry::{ClaimedValue, is_reserved, reserved},
     stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
 };
+use nitori_hetero::{
+    List,
+    sum::{Sum0, Sum1},
+};
 use sakuya_var_int::VarInt;
 
 use Http3FrameType::*;
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -172,12 +172,12 @@ fn a_list_has_the_sum_of_the_types_of_its_parts_on_a_kind_of_stream() {
     // The list of one part has its types in the first branch; the empty
     // list has none.
     let on: <Parts as FrameSetOn<RequestStreamKind>>::FrameType =
-        Coproduct::Inl(RequestFrameType::Headers);
+        Sum1::V0(RequestFrameType::Headers);
     assert_eq!(on.value(), Headers.value());
-    let none: Option<<HList![] as FrameSetOn<ControlStreamKind>>::FrameType> =
-        <CNil as ClaimedValue>::of(Settings.value());
+    let none: Option<<List![] as FrameSetOn<ControlStreamKind>>::FrameType> =
+        <Sum0 as ClaimedValue>::of(Settings.value());
     assert!(none.is_none());
-    assert!(<CNil as ClaimedValue>::of(VarInt::ZERO).is_none());
+    assert!(<Sum0 as ClaimedValue>::of(VarInt::ZERO).is_none());
     // Every stream kind is a marker with a default.
     fn marker<K: StreamKind + Default>() {
         let _ = K::default();
@@ -194,11 +194,11 @@ fn a_value_is_known_reserved_or_unknown_by_the_types_of_the_kind_of_stream() {
     // Known where it appears.
     assert_eq!(
         FrameType::<Request>::from(Headers.value()),
-        FrameType::Known(Coproduct::Inl(RequestFrameType::Headers))
+        FrameType::Known(Sum1::V0(RequestFrameType::Headers))
     );
     assert_eq!(
         FrameType::<Control>::from(Settings.value()),
-        FrameType::Known(Coproduct::Inl(ControlFrameType::Settings))
+        FrameType::Known(Sum1::V0(ControlFrameType::Settings))
     );
     // Claimed for another kind of stream: unknown here (reading rejects it
     // before it becomes a frame type).

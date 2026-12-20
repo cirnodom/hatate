@@ -1,15 +1,13 @@
-use std::pin::{Pin, pin};
-
 use hatate_connection::test_support::{MemoryBidirectionalStream, MemoryLayer, memory_layers};
+use hatate_connection_web_transport::FinishCapsule as _;
 use hatate_wire_web_transport::{WT_ALPN_ERROR, WT_SESSION_GONE};
 
 use super::{
-    End, Role, Session, SessionEvent, SessionState, Wt, WtSession, close_session, complete,
-    connect, expect_closed, read_response_head, sends_no_datagrams, terminated,
+    End, Live, Role, Session, SessionEnd, SessionEvent, SessionState, Wt, close_session, complete,
+    connect, drive, expect_closed, read_response_head, sends_no_datagrams, terminated,
 };
 use crate::common::{
-    Locals, SERVER_CONTROL, capsule, close_capsule, data_frame, drain_capsule, frames,
-    stays_pending, wire_headers,
+    Locals, SERVER_CONTROL, capsule, close_capsule, data_frame, drain_capsule, frames, wire_headers,
 };
 
 /// A client of [`Wt`] and a bare server, which sent its SETTINGS: the client
@@ -21,7 +19,7 @@ struct BareServer {
     _peer: MemoryLayer,
     /// The CONNECT stream at the server.
     stream: MemoryBidirectionalStream,
-    session: Pin<Box<WtSession>>,
+    session: Live<hatate_connection::Client>,
 }
 
 impl BareServer {
@@ -34,21 +32,18 @@ impl BareServer {
         complete(&[&client], client.handle.peer_settings(|_| ())).unwrap();
         let mut request = complete(&[&client], client.handle.open_request()).unwrap();
         complete(&[&client], request.send.write_headers(connect("/session"))).unwrap();
-        let mut session = Box::pin(Session::declare(request).unwrap());
+        let mut session = Session::declare(request).unwrap();
         client.poll_driver();
         let stream = peer.accept_bidirectional().unwrap();
         stream.send.write(&wire_headers(&[(b":status", b"200")]));
-        let head = read_response_head(&[&client], session.as_mut());
-        assert!(matches!(
-            head.pseudo,
-            hatate_connection::PseudoHeaders::Response(_)
-        ));
+        let head = read_response_head(&[&client], &mut session);
+        assert_eq!(head.status().get(), 200);
         assert_eq!(session.state(), SessionState::Established);
         Self {
             client,
             _peer: peer,
             stream,
-            session,
+            session: Live::new(session),
         }
     }
 }
@@ -63,15 +58,26 @@ fn a_client_session_reads_the_capsules_of_the_server() {
     bare.stream.send.end();
     let client = &bare.client;
 
-    let event = complete(&[client], bare.session.as_mut().next_event());
-    let Ok(SessionEvent::UninterpretedCapsuleReceived(capsule)) = event else {
-        panic!("expected a capsule, got {event:?}");
-    };
-    assert_eq!(capsule.header.capsule_type().get().get(), 0x1234);
-    let event = complete(&[client], bare.session.as_mut().next_event());
-    assert!(matches!(event, Ok(SessionEvent::DrainRequested(_))));
+    {
+        let event = complete(
+            &[client],
+            drive(&mut bare.session.driver, bare.session.reader.next_event()),
+        );
+        let Ok(SessionEvent::UninterpretedCapsuleReceived(capsule)) = event else {
+            panic!("expected a capsule, got {event:?}");
+        };
+        assert_eq!(capsule.header.capsule_type().get().get(), 0x1234);
+        capsule.finish();
+    }
+    assert!(matches!(
+        complete(
+            &[client],
+            drive(&mut bare.session.driver, bare.session.reader.next_event())
+        ),
+        Ok(SessionEvent::DrainRequested(_))
+    ));
     assert_eq!(
-        expect_closed(&[client], bare.session.as_mut()),
+        expect_closed(&[client], &mut bare.session),
         close_session(9, "done")
     );
     // The client finished its side in response, after its request head, and
@@ -88,26 +94,29 @@ fn a_client_session_is_terminated_by_a_close_before_the_end_of_the_stream() {
     bare.stream
         .send
         .write(&data_frame(&close_capsule(9, b"done")));
-    stays_pending(&[&bare.client], pin!(bare.session.as_mut().next_event()));
+    bare.session.cancel_wait();
     assert!(bare.stream.receive.finished());
     assert_eq!(bare.stream.send.stopped(), None);
-    sends_no_datagrams(&bare.session);
+    sends_no_datagrams(&bare.session.sender);
     bare.stream.send.end();
     assert_eq!(
-        expect_closed(&[&bare.client], bare.session.as_mut()),
+        expect_closed(&[&bare.client], &mut bare.session),
         close_session(9, "done")
     );
-    terminated(&[&bare.client], bare.session.as_mut());
+    terminated(&[&bare.client], &mut bare.session, SessionEnd::PeerClosed);
 }
 
 #[test]
 fn a_client_aborts_an_established_session_with_wt_alpn_error() {
     let mut bare = BareServer::new();
-    bare.session.as_mut().abort(WT_ALPN_ERROR).unwrap();
+    bare.session.writer.abort(WT_ALPN_ERROR).unwrap();
     assert_eq!(bare.stream.receive.reset_code(), Some(WT_ALPN_ERROR));
     assert_eq!(bare.stream.send.stopped(), Some(WT_ALPN_ERROR));
-    assert_eq!(bare.session.state(), SessionState::Established);
-    terminated(&[&bare.client], bare.session.as_mut());
+    let reason = SessionEnd::Aborted {
+        code: WT_ALPN_ERROR,
+    };
+    assert_eq!(complete(&[&bare.client], &mut bare.session.driver), reason);
+    terminated(&[&bare.client], &mut bare.session, reason);
 }
 
 #[test]
@@ -115,7 +124,10 @@ fn a_client_close_is_one_data_frame_then_the_end_of_the_stream_and_stop_sending(
     let mut bare = BareServer::new();
     complete(
         &[&bare.client],
-        bare.session.as_mut().close(&close_session(3, "x")),
+        drive(
+            &mut bare.session.driver,
+            bare.session.writer.close(&close_session(3, "x")),
+        ),
     )
     .unwrap();
     let request = frames(&bare.stream.receive.read_available());

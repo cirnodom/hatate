@@ -1,12 +1,12 @@
 //! Failures that come from one part of a list of parts.
 use crate::error_code::ErrorCodeOf;
 use core::{error::Error, fmt};
-use frunk_core::coproduct::{CNil, Coproduct};
+use nitori_hetero::sum::{FullSum, Sum0, for_sum_shapes};
 
-/// A failure that one part of a list reported, held as a `Coproduct` of
-/// the failures of the parts, in the order of the list, ending in `CNil`.
+/// A failure that one part of a list reported, held as a sum of
+/// the failures of the parts, in the order of the list, ending in `Sum0`.
 ///
-/// A `Coproduct` does not implement [`Error`]; this wrapper does, and
+/// A `Sum` does not implement [`Error`]; this wrapper does, and
 /// gives the failure of the part as its source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartsError<C>(C);
@@ -47,23 +47,32 @@ impl<X, C: ErrorCodeOf<X>> ErrorCodeOf<X> for PartsError<C> {
     }
 }
 
-/// A `Coproduct` of failures, each an [`Error`].
+/// A `Sum` of failures, each an [`Error`].
 pub trait ErrorSum: fmt::Debug {
     /// The failure this sum holds.
     fn error(&self) -> &(dyn Error + 'static);
 }
 
-impl ErrorSum for CNil {
+impl ErrorSum for Sum0 {
     fn error(&self) -> &(dyn Error + 'static) {
         match *self {}
     }
 }
 
-impl<H: Error + 'static, T: ErrorSum> ErrorSum for Coproduct<H, T> {
-    fn error(&self) -> &(dyn Error + 'static) {
-        match self {
-            Coproduct::Inl(error) => error,
-            Coproduct::Inr(rest) => rest.error(),
+macro_rules! error_sum {
+    (empty $empty:path) => {};
+    (segment $root:ident::sum::$shape:ident; $rest:ident $next:ident;
+        $(($item:ident $value:ident $variant:ident))+) => {
+        impl<$($item: Error + 'static,)+ $rest: FullSum + ErrorSum> ErrorSum
+            for $root::sum::$shape<$($item,)+ $rest>
+        {
+            fn error(&self) -> &(dyn Error + 'static) {
+                match self {
+                    $(Self::$variant($value) => $value,)+
+                    Self::$next(rest) => rest.error(),
+                }
+            }
         }
-    }
+    };
 }
+for_sum_shapes!(error_sum);

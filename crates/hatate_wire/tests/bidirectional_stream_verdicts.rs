@@ -1,10 +1,6 @@
 //! What the parts of a list make of the first value of a stream: how the
 //! verdicts of the parts combine, and what the parts of HTTP/3 judge in each
 //! class of stream, with the reasons they give for rejecting it.
-use frunk_core::{
-    HList,
-    coproduct::{CNil, Coproduct},
-};
 use hatate_wire::{
     Part,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -19,10 +15,14 @@ use hatate_wire::{
     },
 };
 use nitori_call::ReceiverAccess;
+use nitori_hetero::{
+    List,
+    sum::{Sum0, Sum1, Sum2, Sum3},
+};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
-type Plain = HList![Part];
+type Plain = List![Part];
 
 /// Why a part of these tests rejects a stream: with this code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +54,7 @@ impl<const VALUE: u32, const VERDICT: u8, C: StreamClass, L> StreamPart<C, L>
     type Claimed = ();
     type Rejection = Reason;
     type Stream<I, M> = ();
-    type ReadError<E> = CNil;
+    type ReadError<E> = Sum0;
 
     fn map_stream_io<I, U, M>((): (), _map: impl FnOnce(I) -> U) {}
 
@@ -73,7 +73,7 @@ impl<const VALUE: u32, const VERDICT: u8, C: StreamClass, L> StreamPart<C, L>
         (): (),
         _field: Value<VarIntField<VarInt>, M>,
         _io: I,
-    ) -> Result<(), CNil> {
+    ) -> Result<(), Sum0> {
         Ok(())
     }
 }
@@ -94,57 +94,58 @@ where
 fn the_verdicts_of_the_parts_of_a_list_combine_by_the_rules_of_the_set() {
     use StreamVerdict::{Claimed as Yes, Error, ErrorUnlessClaimed, NotClaimed};
     // A rejection is the injection of the rejecting part, as a claim is.
-    use Coproduct::{Inl, Inr};
     type Uni = ClientInitiatedUnidirectional;
     // The list's own verdict on a value no part has an opinion on.
-    assert_eq!(judge::<Uni, HList![]>(7), NotClaimed);
+    assert_eq!(judge::<Uni, List![]>(7), NotClaimed);
     assert_eq!(
-        judge::<Uni, HList![Claimed<1>, Errors<2>, Weak<3>]>(9),
+        judge::<Uni, List![Claimed<1>, Errors<2>, Weak<3>]>(9),
         NotClaimed
     );
 
     // One part's verdict is the list's, wherever it is in the list, and
     // a claim is given as the injection of the claiming part.
-    type A = HList![Claimed<1>, Errors<2>, Weak<3>];
-    assert_eq!(judge::<Uni, A>(1), Yes(Inl(())));
-    assert_eq!(judge::<Uni, A>(2), Error(Inr(Inl(FIRST))));
-    assert_eq!(judge::<Uni, A>(3), ErrorUnlessClaimed(Inr(Inr(Inl(WEAK)))));
-    type B = HList![Weak<3>, Errors<2>, Claimed<1>];
-    assert_eq!(judge::<Uni, B>(1), Yes(Inr(Inr(Inl(())))));
-    assert_eq!(judge::<Uni, B>(2), Error(Inr(Inl(FIRST))));
-    assert_eq!(judge::<Uni, B>(3), ErrorUnlessClaimed(Inl(WEAK)));
+    type A = List![Claimed<1>, Errors<2>, Weak<3>];
+    assert_eq!(judge::<Uni, A>(1), Yes(Sum3::V0(())));
+    assert_eq!(judge::<Uni, A>(2), Error(Sum3::V1(FIRST)));
+    assert_eq!(judge::<Uni, A>(3), ErrorUnlessClaimed(Sum3::V2(WEAK)));
+    type B = List![Weak<3>, Errors<2>, Claimed<1>];
+    assert_eq!(judge::<Uni, B>(1), Yes(Sum3::V2(())));
+    assert_eq!(judge::<Uni, B>(2), Error(Sum3::V1(FIRST)));
+    assert_eq!(judge::<Uni, B>(3), ErrorUnlessClaimed(Sum3::V0(WEAK)));
 
     // A weak error gives way to a claim by another part, in either order,
     // and an error is stronger than a weak error.
-    type C1 = HList![Weak<5>, Claimed<5>];
-    type C2 = HList![Claimed<5>, Weak<5>];
-    assert_eq!(judge::<Uni, C1>(5), Yes(Inr(Inl(()))));
-    assert_eq!(judge::<Uni, C2>(5), Yes(Inl(())));
-    type D1 = HList![Weak<6>, Errors<6>];
-    type D2 = HList![Errors<6>, Weak<6>];
-    assert_eq!(judge::<Uni, D1>(6), Error(Inr(Inl(FIRST))));
-    assert_eq!(judge::<Uni, D2>(6), Error(Inl(FIRST)));
+    type C1 = List![Weak<5>, Claimed<5>];
+    type C2 = List![Claimed<5>, Weak<5>];
+    assert_eq!(judge::<Uni, C1>(5), Yes(Sum2::V1(())));
+    assert_eq!(judge::<Uni, C2>(5), Yes(Sum2::V0(())));
+    type D1 = List![Weak<6>, Errors<6>];
+    type D2 = List![Errors<6>, Weak<6>];
+    assert_eq!(judge::<Uni, D1>(6), Error(Sum2::V1(FIRST)));
+    assert_eq!(judge::<Uni, D2>(6), Error(Sum2::V0(FIRST)));
     // Two weak errors are still one weak error: the first part's.
     assert_eq!(
-        judge::<Uni, HList![Weak<6>, Weak<6>]>(6),
-        ErrorUnlessClaimed(Inl(WEAK))
+        judge::<Uni, List![Weak<6>, Weak<6>]>(6),
+        ErrorUnlessClaimed(Sum2::V0(WEAK))
     );
 
     // The same in the other three classes.
-    assert_eq!(judge::<ServerInitiatedUnidirectional, C2>(5), Yes(Inl(())));
     assert_eq!(
-        judge::<ClientInitiatedBidirectional, D1>(6),
-        Error(Inr(Inl(FIRST)))
+        judge::<ServerInitiatedUnidirectional, C2>(5),
+        Yes(Sum2::V0(()))
     );
     assert_eq!(
-        judge::<ServerInitiatedBidirectional, HList![Weak<6>]>(6),
-        ErrorUnlessClaimed(Inl(WEAK))
+        judge::<ClientInitiatedBidirectional, D1>(6),
+        Error(Sum2::V1(FIRST))
+    );
+    assert_eq!(
+        judge::<ServerInitiatedBidirectional, List![Weak<6>]>(6),
+        ErrorUnlessClaimed(Sum1::V0(WEAK))
     );
 }
 
 #[test]
 fn the_parts_of_http3_judge_each_class_by_its_own_rules() {
-    use Coproduct::Inl;
     use StreamVerdict::{Claimed as Yes, Error, ErrorUnlessClaimed, NotClaimed};
     type L = Plain;
     // Unidirectional, a client opens: everything but push, which is a
@@ -156,8 +157,8 @@ fn the_parts_of_http3_judge_each_class_by_its_own_rules() {
         ));
     }
     let verdict = judge::<ClientInitiatedUnidirectional, L>(1);
-    assert_eq!(verdict, Error(Inl(ClientPushStreamError)));
-    let Error(Inl(rejection)) = verdict else {
+    assert_eq!(verdict, Error(Sum1::V0(ClientPushStreamError)));
+    let Error(Sum1::V0(rejection)) = verdict else {
         unreachable!()
     };
     assert_eq!(
@@ -187,7 +188,7 @@ fn the_parts_of_http3_judge_each_class_by_its_own_rules() {
     // and the frames of HTTP/3 for other streams are errors, each of the
     // rule it breaks.
     for value in [2, 3, 4, 5, 6, 7, 8, 9, 0x0d] {
-        let Error(Inl(rejection)) = judge::<ClientInitiatedBidirectional, L>(value) else {
+        let Error(Sum1::V0(rejection)) = judge::<ClientInitiatedBidirectional, L>(value) else {
             panic!("{value} is not an error");
         };
         assert_eq!(
@@ -223,11 +224,66 @@ fn the_parts_of_http3_judge_each_class_by_its_own_rules() {
     for value in [0, 1, 0x33, 0x41] {
         assert_eq!(
             judge::<ServerInitiatedBidirectional, L>(value),
-            ErrorUnlessClaimed(Inl(ServerBidirectionalStreamError))
+            ErrorUnlessClaimed(Sum1::V0(ServerBidirectionalStreamError))
         );
     }
     assert_eq!(
         ServerBidirectionalStreamError.error_code(),
         Some(ErrorCode::H3_STREAM_CREATION_ERROR)
     );
+}
+
+#[test]
+fn crossing_a_segment_preserves_the_first_strongest_verdict_and_its_error() {
+    use hatate_wire::parts::PartsError;
+    use nitori_hetero::sum::Sum7;
+    type Parts<Last> = List![
+        Weak<9>,
+        Claimed<1>,
+        Claimed<2>,
+        Claimed<3>,
+        Claimed<4>,
+        Claimed<5>,
+        Claimed<6>,
+        Last
+    ];
+    type Class = ClientInitiatedBidirectional;
+    let verdict = judge::<Class, Parts<Claimed<9>>>(9);
+    assert_eq!(verdict, StreamVerdict::Claimed(Sum1::Next(Sum7::V6(()))));
+    let StreamVerdict::Error(error) = judge::<Class, Parts<Errors<9>>>(9) else {
+        panic!("the last part vetoes the fallback")
+    };
+    assert_eq!(error, Sum1::Next(Sum7::V6(FIRST)));
+    let error = PartsError::new(error);
+    assert_eq!(error.error_code(), Some(FIRST.0));
+    assert_eq!(error.to_string(), FIRST.to_string());
+    assert_eq!(
+        judge::<Class, Parts<Weak<9>>>(9),
+        StreamVerdict::ErrorUnlessClaimed(Sum1::V0(WEAK))
+    );
+}
+
+#[test]
+fn the_original_stream_type_width_goes_to_a_later_segment() {
+    use hatate_wire::stream::{TypedStream, UnidirectionalStream};
+    use nitori_hetero::{Sum, sum::Sum7};
+    use sakuya_var_int::VarIntWidth;
+
+    struct Stream(VarInt);
+    impl TypedStream for Stream {
+        fn stream_type(&self) -> VarInt {
+            self.0
+        }
+    }
+    type Streams = Sum![
+        Stream, Stream, Stream, Stream, Stream, Stream, Stream, Stream
+    ];
+    let choice: Streams = Sum1::Next(Sum7::V6(Stream(VarInt::from_u32(9))));
+    let stream = UnidirectionalStream::new(choice, VarIntWidth::Four).unwrap();
+    let original = stream.type_field();
+    let Sum1::Next(Sum7::V6(last)) = stream.transpose() else {
+        panic!("the selected part changed")
+    };
+    assert_eq!(last.type_field(), original);
+    assert_eq!(last.width(), VarIntWidth::Four);
 }

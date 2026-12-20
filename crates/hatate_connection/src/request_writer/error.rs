@@ -217,6 +217,16 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     },
 }
 
+impl<W, L, E> WriteRequestStreamError<W, L, E> {
+    pub(super) fn aborted(reason: crate::protocol::RequestAbort) -> Self {
+        match reason {
+            crate::protocol::RequestAbort::DatagramWithoutSemantics => {
+                Self::DatagramWithoutSemantics
+            }
+        }
+    }
+}
+
 impl<W, L, E> Interrupted for WriteRequestStreamError<W, L, E> {
     fn interrupted() -> Self {
         Self::Interrupted
@@ -265,6 +275,16 @@ pub enum FinishRequestStreamError<W> {
     /// not finished.
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]
     DatagramWithoutSemantics,
+}
+
+impl<W> FinishRequestStreamError<W> {
+    pub(super) fn aborted(reason: crate::protocol::RequestAbort) -> Self {
+        match reason {
+            crate::protocol::RequestAbort::DatagramWithoutSemantics => {
+                Self::DatagramWithoutSemantics
+            }
+        }
+    }
 }
 
 impl<W> Interrupted for FinishRequestStreamError<W> {

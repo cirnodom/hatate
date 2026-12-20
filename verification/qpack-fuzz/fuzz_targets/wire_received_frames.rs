@@ -24,7 +24,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use frunk_core::HList;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -40,9 +39,10 @@ use hatate_wire::{
 use libfuzzer_sys::fuzz_target;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::{payload::Buffered, prelude::*};
+use nitori_hetero::List;
 use nitori_io::{Read, Skip, Write, adapters::ReadSkip, prelude::*};
 
-type Parts = HList![
+type Parts = List![
     hatate_wire::Part,
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part

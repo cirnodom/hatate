@@ -2,10 +2,6 @@
 //! A part that uses a frame type as a bidirectional stream signal, as
 //! WebTransport uses 0x41: HTTP/3's verdict on a client's stream that starts
 //! with it gives way to the part's claim, and stands if no part claims it.
-use frunk_core::{
-    HList,
-    coproduct::{CNil, Coproduct},
-};
 use hatate_wire::test_support::{PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part,
@@ -25,6 +21,10 @@ use hatate_wire::{
 };
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom as _;
+use nitori_hetero::{
+    List,
+    sum::{Sum0, Sum1, Sum2},
+};
 use nitori_io::{Combine, Read, Skip, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -52,20 +52,20 @@ macro_rules! parts {
         }
 
         impl<K: StreamKind> FramePartOn<K> for $part {
-            type FrameType = CNil;
+            type FrameType = Sum0;
         }
 
         impl<L> StreamPart<ClientInitiatedBidirectional, L> for $part {
             type Claimed = ();
-            type Rejection = CNil;
+            type Rejection = Sum0;
             type Stream<I, M> = Taken;
-            type ReadError<E> = CNil;
+            type ReadError<E> = Sum0;
 
             fn map_stream_io<I, U, M>(stream: Taken, _map: impl FnOnce(I) -> U) -> Taken {
                 stream
             }
 
-            fn judge(value: VarInt, _skipped: bool) -> StreamVerdict<(), CNil> {
+            fn judge(value: VarInt, _skipped: bool) -> StreamVerdict<(), Sum0> {
                 if $claims && value.get() == u64::from(TYPE) {
                     StreamVerdict::Claimed(())
                 } else {
@@ -80,22 +80,22 @@ macro_rules! parts {
                 _claimed: (),
                 _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
-            ) -> Result<Taken, CNil> {
+            ) -> Result<Taken, Sum0> {
                 Ok(Taken)
             }
         }
 
         impl<L> StreamPart<ServerInitiatedBidirectional, L> for $part {
             type Claimed = ();
-            type Rejection = CNil;
+            type Rejection = Sum0;
             type Stream<I, M> = Taken;
-            type ReadError<E> = CNil;
+            type ReadError<E> = Sum0;
 
             fn map_stream_io<I, U, M>(stream: Taken, _map: impl FnOnce(I) -> U) -> Taken {
                 stream
             }
 
-            fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<(), CNil> {
+            fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<(), Sum0> {
                 StreamVerdict::NotClaimed
             }
 
@@ -106,7 +106,7 @@ macro_rules! parts {
                 _claimed: (),
                 _field: Value<VarIntField<VarInt>, M>,
                 _io: I,
-            ) -> Result<Taken, CNil> {
+            ) -> Result<Taken, Sum0> {
                 Ok(Taken)
             }
         }
@@ -165,7 +165,7 @@ macro_rules! start {
                     let code: Option<ErrorCode> = source.error_code();
                     let code = code.expect("a rejection has a code");
                     // HTTP/3's part is the first of every list here.
-                    let Coproduct::Inl(reason) = source.get() else {
+                    let Some(reason) = nitori_hetero::sum::get::<UnexpectedFrameTypeError,_,_>(source.get()) else {
                         panic!("another part rejected")
                     };
                     Whose::Rejected(value.get(), code, rule(reason))
@@ -178,25 +178,25 @@ macro_rules! start {
 
 start!(
     read_with_claiming,
-    HList![Part, Claiming],
+    List![Part, Claiming],
     |known| match known {
-        Coproduct::Inl(_) => Whose::Http3,
-        Coproduct::Inr(Coproduct::Inl(Taken)) => Whose::Claiming,
-        Coproduct::Inr(Coproduct::Inr(none)) => match none {},
+        Sum2::V0(_) => Whose::Http3,
+        Sum2::V1(Taken) => Whose::Claiming,
+        Sum2::Next(none) => match none {},
     }
 );
 start!(
     read_with_listing,
-    HList![Part, Listing],
+    List![Part, Listing],
     |known| match known {
-        Coproduct::Inl(_) => Whose::Http3,
-        Coproduct::Inr(Coproduct::Inl(Taken)) => Whose::Claiming,
-        Coproduct::Inr(Coproduct::Inr(none)) => match none {},
+        Sum2::V0(_) => Whose::Http3,
+        Sum2::V1(Taken) => Whose::Claiming,
+        Sum2::Next(none) => match none {},
     }
 );
-start!(read_alone, HList![Part], |known| match known {
-    Coproduct::Inl(_) => Whose::Http3,
-    Coproduct::Inr(none) => match none {},
+start!(read_alone, List![Part], |known| match known {
+    Sum1::V0(_) => Whose::Http3,
+    Sum1::Next(none) => match none {},
 });
 
 /// The stream starts with the signal 0x41 in two bytes, then two bytes

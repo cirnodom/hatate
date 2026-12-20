@@ -8,7 +8,7 @@ description = "HTTP Datagrams (RFC 9297) on HTTP/3: the SETTINGS_H3_DATAGRAM set
 
 [dependencies]
 bytes.workspace = true
-frunk_core.workspace = true
+nitori_hetero.workspace = true
 hatate_wire.workspace = true
 nitori_call.workspace = true
 nitori_io.workspace = true

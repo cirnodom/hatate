@@ -24,7 +24,7 @@ use crate::{
 type Buffer<'w, const N: usize> = UnitWriteBuffer<DataFrameWriter<'w, Shared>, [u8; N]>;
 
 /// A buffer of `N` bytes in front of `writer`.
-fn buffer<const N: usize>(writer: &mut Writer) -> Buffer<'_, N> {
+fn buffer<const N: usize>(writer: &mut Writer<impl RequestStreamRole>) -> Buffer<'_, N> {
     UnitWriteBuffer::new(writer.data_frame_writer(), [0; N]).unwrap()
 }
 
@@ -44,7 +44,7 @@ fn until_ready<F: Future>(future: F) -> (F::Output, usize) {
 #[test]
 fn a_full_buffer_is_written_as_one_frame_and_a_flush_writes_what_it_holds() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     let head = get(&[]);
     rig.run(open.writer.write_headers(&head)).unwrap();
     let mut wire = open.written();
@@ -72,7 +72,7 @@ fn a_full_buffer_is_written_as_one_frame_and_a_flush_writes_what_it_holds() {
         assert_eq!(open.peer_receive.read_available(), Vec::<u8>::new());
     }
     assert_eq!(
-        read_back(&mut rig, Role::Server, &wire),
+        read_back(&mut rig, Server, &wire),
         [
             Seen::Headers(head),
             Seen::Data(b"abcd".to_vec()),
@@ -85,7 +85,7 @@ fn a_full_buffer_is_written_as_one_frame_and_a_flush_writes_what_it_holds() {
 #[test]
 fn a_frame_longer_than_63_bytes_has_a_two_byte_length() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&get(&[]))).unwrap();
     open.written();
     let body = [7u8; 300];
@@ -104,7 +104,7 @@ fn a_frame_longer_than_63_bytes_has_a_two_byte_length() {
 #[test]
 fn buffered_frames_and_the_frames_written_around_them_keep_their_order() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     let head = response(200, &[]);
     let tail = trailers(&[("x-trailer", "done")]);
     rig.run(open.writer.write_frame(frame::Headers(&head)))
@@ -127,7 +127,7 @@ fn buffered_frames_and_the_frames_written_around_them_keep_their_order() {
     let bytes = open.written();
     open.writer.finish().unwrap();
     assert_eq!(
-        read_back(&mut rig, Role::Client, &bytes),
+        read_back(&mut rig, Client, &bytes),
         [
             Seen::Headers(head),
             Seen::Data(b"one".to_vec()),
@@ -142,7 +142,7 @@ fn buffered_frames_and_the_frames_written_around_them_keep_their_order() {
 #[test]
 fn a_tunnel_is_written_through_the_buffer() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     rig.run(open.writer.write_headers(&connect())).unwrap();
     {
         let mut buffer = pin!(buffer::<6>(&mut open.writer));
@@ -152,7 +152,7 @@ fn a_tunnel_is_written_through_the_buffer() {
     }
     let bytes = open.written();
     assert_eq!(
-        read_back(&mut rig, Role::Server, &bytes),
+        read_back(&mut rig, Server, &bytes),
         [
             Seen::Headers(connect()),
             Seen::Data(b"tunnel".to_vec()),
@@ -164,7 +164,7 @@ fn a_tunnel_is_written_through_the_buffer() {
 #[test]
 fn a_frame_out_of_place_is_refused_and_the_buffer_keeps_its_bytes() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Client);
+    let mut open = rig.writer(Client);
     {
         // Before the head.
         let mut buffer = pin!(buffer::<4>(&mut open.writer));
@@ -219,7 +219,7 @@ fn a_frame_out_of_place_is_refused_and_the_buffer_keeps_its_bytes() {
 #[test]
 fn a_stream_the_peer_stopped_fails_the_frame_and_the_writes_after_it() {
     let mut rig = Rig::new();
-    let mut open = rig.writer(Role::Server);
+    let mut open = rig.writer(Server);
     rig.run(open.writer.write_headers(&response(200, &[])))
         .unwrap();
     open.written();
@@ -397,7 +397,7 @@ impl QuicLayer for TrickleLayer {
 /// A client's writer on a [`TrickleSendStream`], with the head of a request
 /// written.
 struct Trickling {
-    writer: RequestStreamWriter<Rc<RefCell<ConnectionDriver<LayerChoices<TrickleLayer>>>>>,
+    writer: RequestStreamWriter<Rc<RefCell<ConnectionDriver<LayerChoices<TrickleLayer>>>>, Client>,
     /// The receiving end of the peer, with the head read.
     peer: MemoryReceiveStream,
     /// How many more bytes the sending end takes before it fails, if it does.
@@ -423,7 +423,7 @@ fn trickling_writer(step: usize) -> Trickling {
         ready: false,
         budget: budget.clone(),
     };
-    let mut writer = RequestStreamWriter::new(driver, send, Role::Client, None);
+    let mut writer = RequestStreamWriter::new(driver, send, Client, RequestRecord::new());
     let (written, _) = until_ready(writer.write_headers(&get(&[])));
     written.unwrap();
     peer_stream.receive.read_available();

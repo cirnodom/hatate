@@ -12,10 +12,11 @@ use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
     driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
     error::ConnectionError,
-    protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
+    protocol::{
+        FinalResponse, FindPartKept, PartKeeps, RequestAbort, StreamSide, TrackRequestStreams,
+    },
     quic::{DatagramLayer, StreamId},
 };
-use iku_semantics::status::StatusCode;
 use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds as _, RootOf},
@@ -173,13 +174,10 @@ where
 
     fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
         // A missing stream record cannot establish exclusive ownership.
-        let exclusive = |attached: Option<&mut crate::ownership::Attached>| {
-            attached.is_some_and(|rights| rights.is_exclusive(side))
-        };
-        with_datagrams(driver, |datagrams| exclusive(datagrams.attached(stream)))
+        with_datagrams(driver, |datagrams| datagrams.is_exclusive(stream, side))
             .or_else(|| {
                 driver.with_part_kept_mut::<crate::Part, _>(|remains| {
-                    exclusive(remains.attached(stream))
+                    remains.is_exclusive(stream, side)
                 })
             })
             .unwrap_or(false)
@@ -203,22 +201,17 @@ where
 
     fn final_response(
         driver: &mut ConnectionDriver<T>,
-        stream: StreamId,
-        side: StreamSide,
-        _status: StatusCode,
-    ) -> bool {
-        if let Some(aborted) =
-            with_datagrams(driver, |datagrams| datagrams.final_response(stream, side))
-        {
-            return aborted;
-        }
-        driver
-            .with_part_kept_mut::<crate::Part, _>(|remains| remains.final_response(stream))
-            .unwrap_or(false)
-    }
-
-    fn take_abort(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
-        with_datagrams(driver, |datagrams| datagrams.take_abort(stream, side)).unwrap_or(false)
+        response: FinalResponse<'_>,
+    ) -> Option<RequestAbort> {
+        let stream = response.stream;
+        with_datagrams(driver, |datagrams| {
+            datagrams.judge(stream, response.side, || response.abort_handle())
+        })
+        .or_else(|| {
+            driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.final_response(stream))
+        })
+        .unwrap_or(false)
+        .then_some(RequestAbort::DatagramWithoutSemantics)
     }
 }
 

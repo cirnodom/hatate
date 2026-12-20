@@ -2,7 +2,6 @@
 mod common;
 
 use common::{Ty, known, ty};
-use frunk_core::HList;
 use hatate_wire::{
     Role,
     frame::{GoawayId, Http3FrameType},
@@ -15,10 +14,11 @@ use hatate_wire::{
     test_support::{BorrowedFrames, PacedSlice},
 };
 use nitori_call::{ReceiverAccess, call};
+use nitori_hetero::List;
 use nitori_io::{Skip, Value};
 use sakuya_var_int::VarIntField;
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 hatate_wire::assert_claims_valid!(Parts);
 
 #[call(sync)]

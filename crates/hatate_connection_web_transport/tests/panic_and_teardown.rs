@@ -3,16 +3,16 @@
 //! instead of cascading panics or degrading to `Rejected`.
 mod common;
 
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::task::Poll;
 
 use bytes::Bytes;
 use common::{
-    End, EstablishedPair, Wt, connect, default_pair, poll, read_response, request_streams,
-    response, settle, write_response,
+    End, EstablishedPair, Sync, Wt, WtSession, connect, default_pair, poll, read_response,
+    request_streams, response, settle, write_response,
 };
 use hatate_connection::{
-    FinishRequestStreamError, ReadRequestStreamError, SharedConnectionDriver,
+    FinishRequestStreamError, ReadRequestStreamError, RequestStreamRole, SharedConnectionDriver,
     WriteRequestStreamError,
     driver_declarations::LocalSide,
     error::{ConnectionEnd, ConnectionEndedError},
@@ -21,7 +21,7 @@ use hatate_connection::{
 use hatate_connection_datagram::SendHttpDatagramError;
 use hatate_connection_web_transport::{
     CloseSessionError, DeclareSessionError, FinishSessionError, InactiveSessionError,
-    NextEventError, RequestDrainError, Session, SessionState,
+    NextEventError, RequestDrainError, Session, SessionEnd, SessionState,
 };
 use hatate_wire::error_code::ErrorCode;
 use iku_web_transport::{ApplicationErrorMessage, CloseSession};
@@ -78,7 +78,7 @@ impl EndKind {
 fn declare_and_session_methods_after_panic_never_cascade() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server, connect("/wt"));
-    let mut session = pin!(Session::declare(streams.client).unwrap());
+    let session = Session::declare(streams.client).unwrap();
     assert_eq!(session.state(), SessionState::Declared);
 
     // Also keep a second extended CONNECT request to test Session::declare after panic.
@@ -109,6 +109,7 @@ fn declare_and_session_methods_after_panic_never_cascade() {
     // Declared session keeps Declared state, never leaks connect_stream() after panic,
     // and reports NotEstablished for capsule operations without panicking.
     assert_eq!(session.state(), SessionState::Declared);
+    let mut session = pin!(cannot_start(session));
     assert!(session.as_mut().connect_stream().is_none());
     assert_eq!(
         session.datagram_sender().send(Bytes::from_static(b"hi")),
@@ -122,14 +123,101 @@ fn declare_and_session_methods_after_panic_never_cascade() {
         poll(pin!(session.datagram_receiver().receive())),
         Poll::Ready(None)
     ));
-    assert!(matches!(
-        poll(pin!(session.as_mut().next_event())),
-        Poll::Ready(Err(NextEventError::Inactive {
-            source: InactiveSessionError::NotEstablished
-        }))
-    ));
-    let _ = session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED);
+    session
+        .as_mut()
+        .abort(ErrorCode::H3_REQUEST_CANCELLED)
+        .unwrap();
     assert_eq!(session.state(), SessionState::Declared);
+}
+
+fn cannot_start<R: RequestStreamRole>(session: WtSession<R>) -> WtSession<R> {
+    let Err(error) = session.start::<Sync>() else {
+        panic!("an unestablished session cannot hand out a reader or writer")
+    };
+    assert_eq!(error.source, InactiveSessionError::NotEstablished);
+    error.session
+}
+
+/// Each operation gets a fresh session. A failed read or write ends it,
+/// so a second operation would only observe its termination reason.
+fn check_established<R: RequestStreamRole, P: RequestStreamRole>(
+    after_end: impl Fn() -> (WtSession<R>, ConnectionEnd, WtSession<P>),
+) {
+    // Keep the peer alive while testing each failure. Letting its stream
+    // ends drop would introduce a second reason for the operation to fail.
+    let (session, expected_end, _peer) = after_end();
+    let mut running = session.start::<Sync>().unwrap();
+    assert_eq!(
+        poll(Pin::new(&mut running.driver)),
+        Poll::Ready(SessionEnd::ReadFailed)
+    );
+    match poll(pin!(running.reader.next_event())) {
+        Poll::Ready(Err(NextEventError::Read {
+            source: ReadRequestStreamError::ConnectionEnded { source },
+        })) => assert_eq!(source.end, expected_end),
+        other => panic!("expected Read(ConnectionEnded({expected_end:?})), got {other:?}"),
+    }
+
+    // For a write, let the application take its turn before the driver
+    // sees the connection end on the read side.
+    let (session, expected_end, _peer) = after_end();
+    assert_eq!(session.state(), SessionState::Established);
+    let mut running = session.start::<Sync>().unwrap();
+    let close = CloseSession::new(0, ApplicationErrorMessage::default());
+    match poll(pin!(running.writer.close(&close))) {
+        Poll::Ready(Err(CloseSessionError::Write {
+            source: WriteRequestStreamError::ConnectionEnded { source },
+        })) => assert_eq!(source.end, expected_end),
+        other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
+    }
+    assert_eq!(
+        poll(Pin::new(&mut running.driver)),
+        Poll::Ready(SessionEnd::WriteFailed)
+    );
+
+    let (session, expected_end, _peer) = after_end();
+    assert_eq!(session.state(), SessionState::Established);
+    let mut running = session.start::<Sync>().unwrap();
+    match poll(pin!(running.writer.request_drain())) {
+        Poll::Ready(Err(RequestDrainError::Write {
+            source: WriteRequestStreamError::ConnectionEnded { source },
+        })) => assert_eq!(source.end, expected_end),
+        other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
+    }
+    assert_eq!(
+        poll(Pin::new(&mut running.driver)),
+        Poll::Ready(SessionEnd::WriteFailed)
+    );
+
+    let (session, expected_end, _peer) = after_end();
+    assert_eq!(session.state(), SessionState::Established);
+    let mut session = pin!(session);
+    assert!(session.as_mut().connect_stream().is_none());
+    check_finish(session.as_mut().finish(), expected_end);
+    assert_eq!(session.state(), SessionState::Established);
+
+    let (session, expected_end, _peer) = after_end();
+    let mut running = session.start::<Sync>().unwrap();
+    check_finish(running.writer.finish(), expected_end);
+    assert_eq!(
+        poll(Pin::new(&mut running.driver)),
+        Poll::Ready(SessionEnd::WriteFailed)
+    );
+}
+
+fn check_finish(
+    result: Result<(), FinishSessionError<hatate_connection::test_support::MemoryWriteError>>,
+    expected_end: ConnectionEnd,
+) {
+    match result {
+        Err(FinishSessionError::Finish {
+            source:
+                FinishRequestStreamError::ConnectionEnded {
+                    source: ConnectionEndedError { end },
+                },
+        }) => assert_eq!(end, expected_end),
+        other => panic!("expected Finish(ConnectionEnded({expected_end:?})), got {other:?}"),
+    }
 }
 
 #[test]
@@ -140,126 +228,23 @@ fn established_session_preserves_state_and_reports_connection_end_across_all_end
         EndKind::DriverDropped,
         EndKind::Panicked,
     ] {
-        // Test next_event() without calling session.state() beforehand.
-        let mut pair = EstablishedPair::new();
-        let expected_end = kind.trigger(&pair);
-        assert_eq!(pair.client.handle.end(), Some(expected_end.clone()));
-        assert_eq!(pair.client_session.state(), SessionState::Established);
-        assert!(pair.client_session.as_mut().connect_stream().is_none());
-        match poll(pin!(pair.client_session.as_mut().next_event())) {
-            Poll::Ready(Err(NextEventError::Read {
-                source: ReadRequestStreamError::ConnectionEnded { source },
-            })) => {
-                assert_eq!(source.end, expected_end);
-            }
-            other => panic!("expected Read(ConnectionEnded({expected_end:?})), got {other:?}"),
-        }
-        assert_eq!(pair.client_session.state(), SessionState::Established);
-
-        // Test close() on an established session after connection end.
-        let mut pair = EstablishedPair::new();
-        let expected_end = kind.trigger(&pair);
-        let close = CloseSession::new(0, ApplicationErrorMessage::default());
-        match poll(pin!(pair.client_session.as_mut().close(&close))) {
-            Poll::Ready(Err(CloseSessionError::Write {
-                source: WriteRequestStreamError::ConnectionEnded { source },
-            })) => {
-                assert_eq!(source.end, expected_end);
-            }
-            other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
-        }
-        assert_eq!(pair.client_session.state(), SessionState::Established);
-
-        // Test request_drain() on an established session after connection end.
-        let mut pair = EstablishedPair::new();
-        let expected_end = kind.trigger(&pair);
-        match poll(pin!(pair.client_session.as_mut().request_drain())) {
-            Poll::Ready(Err(RequestDrainError::Write {
-                source: WriteRequestStreamError::ConnectionEnded { source },
-            })) => {
-                assert_eq!(source.end, expected_end);
-            }
-            other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
-        }
-        assert_eq!(pair.client_session.state(), SessionState::Established);
-
-        // Test finish() on an established session after connection end.
-        let mut pair = EstablishedPair::new();
-        let expected_end = kind.trigger(&pair);
-        match pair.client_session.as_mut().finish() {
-            Err(FinishSessionError::Finish {
-                source:
-                    FinishRequestStreamError::ConnectionEnded {
-                        source: ConnectionEndedError { end },
-                    },
-            }) => {
-                assert_eq!(end, expected_end);
-            }
-            other => panic!("expected Finish(ConnectionEnded), got {other:?}"),
-        }
-        assert_eq!(pair.client_session.state(), SessionState::Established);
+        check_established(|| {
+            let pair = EstablishedPair::new();
+            let expected_end = kind.trigger(&pair);
+            assert_eq!(pair.client.handle.end(), Some(expected_end.clone()));
+            (pair.client_session, expected_end, pair.server_session)
+        });
     }
 }
 
 #[test]
 fn server_established_session_after_panic_preserves_state_via_writer_status() {
-    // Test next_event() on server session after server panic without calling state() beforehand.
-    let mut pair = EstablishedPair::new();
-    let expected_end = EndKind::Panicked.trigger_on(&pair.server, &pair.client);
-    assert_eq!(pair.server.handle.end(), Some(expected_end.clone()));
-    match poll(pin!(pair.server_session.as_mut().next_event())) {
-        Poll::Ready(Err(NextEventError::Read {
-            source: ReadRequestStreamError::ConnectionEnded { source },
-        })) => {
-            assert_eq!(source.end, expected_end);
-        }
-        other => panic!("expected Read(ConnectionEnded({expected_end:?})), got {other:?}"),
-    }
-    assert_eq!(pair.server_session.state(), SessionState::Established);
-    assert!(pair.server_session.as_mut().connect_stream().is_none());
-
-    // Test request_drain() on server session after server panic.
-    let mut pair = EstablishedPair::new();
-    let expected_end = EndKind::Panicked.trigger_on(&pair.server, &pair.client);
-    match poll(pin!(pair.server_session.as_mut().request_drain())) {
-        Poll::Ready(Err(RequestDrainError::Write {
-            source: WriteRequestStreamError::ConnectionEnded { source },
-        })) => {
-            assert_eq!(source.end, expected_end);
-        }
-        other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
-    }
-    assert_eq!(pair.server_session.state(), SessionState::Established);
-
-    // Test close() on server session after server panic.
-    let mut pair = EstablishedPair::new();
-    let expected_end = EndKind::Panicked.trigger_on(&pair.server, &pair.client);
-    let close = CloseSession::new(0, ApplicationErrorMessage::default());
-    match poll(pin!(pair.server_session.as_mut().close(&close))) {
-        Poll::Ready(Err(CloseSessionError::Write {
-            source: WriteRequestStreamError::ConnectionEnded { source },
-        })) => {
-            assert_eq!(source.end, expected_end);
-        }
-        other => panic!("expected Write(ConnectionEnded({expected_end:?})), got {other:?}"),
-    }
-    assert_eq!(pair.server_session.state(), SessionState::Established);
-
-    // Test finish() on server session after server panic.
-    let mut pair = EstablishedPair::new();
-    let expected_end = EndKind::Panicked.trigger_on(&pair.server, &pair.client);
-    match pair.server_session.as_mut().finish() {
-        Err(FinishSessionError::Finish {
-            source:
-                FinishRequestStreamError::ConnectionEnded {
-                    source: ConnectionEndedError { end },
-                },
-        }) => {
-            assert_eq!(end, expected_end);
-        }
-        other => panic!("expected Finish(ConnectionEnded), got {other:?}"),
-    }
-    assert_eq!(pair.server_session.state(), SessionState::Established);
+    check_established(|| {
+        let pair = EstablishedPair::new();
+        let expected_end = EndKind::Panicked.trigger_on(&pair.server, &pair.client);
+        assert_eq!(pair.server.handle.end(), Some(expected_end.clone()));
+        (pair.server_session, expected_end, pair.client_session)
+    });
 }
 
 #[test]
@@ -267,13 +252,10 @@ fn rejected_session_after_closed_and_panicked_preserves_state_and_reports_outcom
     for kind in [EndKind::Closed, EndKind::Panicked] {
         let (client, server) = default_pair();
         let streams = request_streams(&client, &server, connect("/wt"));
-        let mut server_session = pin!(Session::declare(streams.server).unwrap());
-        let mut client_session = pin!(Session::declare(streams.client).unwrap());
-        write_response(&[&client, &server], server_session.as_mut(), response(404));
-        assert_eq!(
-            read_response(&client, &server, client_session.as_mut()),
-            404
-        );
+        let mut server_session = Session::declare(streams.server).unwrap();
+        let mut client_session = Session::declare(streams.client).unwrap();
+        write_response(&[&client, &server], &mut server_session, response(404));
+        assert_eq!(read_response(&client, &server, &mut client_session), 404);
         assert_eq!(client_session.state(), SessionState::Rejected);
         assert_eq!(server_session.state(), SessionState::Rejected);
 
@@ -286,49 +268,23 @@ fn rejected_session_after_closed_and_panicked_preserves_state_and_reports_outcom
             EndKind::LayerEnded | EndKind::DriverDropped => unreachable!(),
         };
 
-        for (mut session, expected_end) in [
-            (client_session, expected_client_end),
-            (server_session, expected_server_end),
-        ] {
-            assert_eq!(session.state(), SessionState::Rejected);
-            assert!(matches!(
-                poll(pin!(session.as_mut().next_event())),
-                Poll::Ready(Err(NextEventError::Inactive {
-                    source: InactiveSessionError::NotEstablished
-                }))
-            ));
-            assert!(matches!(
-                poll(pin!(session.as_mut().request_drain())),
-                Poll::Ready(Err(RequestDrainError::Inactive {
-                    source: InactiveSessionError::NotEstablished
-                }))
-            ));
-            let close = CloseSession::new(0, ApplicationErrorMessage::default());
-            assert!(matches!(
-                poll(pin!(session.as_mut().close(&close))),
-                Poll::Ready(Err(CloseSessionError::Inactive {
-                    source: InactiveSessionError::NotEstablished
-                }))
-            ));
-            if matches!(kind, EndKind::Panicked) {
-                assert!(session.as_mut().connect_stream().is_none());
-            } else {
-                assert!(session.as_mut().connect_stream().is_some());
-            }
-            match session.as_mut().finish() {
-                Err(FinishSessionError::Finish {
-                    source:
-                        FinishRequestStreamError::ConnectionEnded {
-                            source: ConnectionEndedError { end },
-                        },
-                }) => {
-                    assert_eq!(end, expected_end);
-                }
-                other => {
-                    panic!("expected Finish(ConnectionEnded({expected_end:?})), got {other:?}")
-                }
-            }
-            assert_eq!(session.state(), SessionState::Rejected);
-        }
+        check_rejected(client_session, kind, expected_client_end);
+        check_rejected(server_session, kind, expected_server_end);
     }
+}
+
+fn check_rejected(
+    session: WtSession<impl RequestStreamRole>,
+    kind: EndKind,
+    expected_end: ConnectionEnd,
+) {
+    assert_eq!(session.state(), SessionState::Rejected);
+    let mut session = pin!(cannot_start(session));
+    if matches!(kind, EndKind::Panicked) {
+        assert!(session.as_mut().connect_stream().is_none());
+    } else {
+        assert!(session.as_mut().connect_stream().is_some());
+    }
+    check_finish(session.as_mut().finish(), expected_end);
+    assert_eq!(session.state(), SessionState::Rejected);
 }

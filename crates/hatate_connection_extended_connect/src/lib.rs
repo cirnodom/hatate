@@ -69,7 +69,6 @@ mod control;
 mod request;
 pub use control::*;
 
-use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
     ConnectionComposition, ConnectionHandle, Http, SharedConnection,
     protocol::{Fold, PartKeeps, PartStart, Selection},
@@ -111,10 +110,7 @@ impl PartStart for Part {
             Role::Server => local.enable_connect_protocol,
             Role::Client => None,
         };
-        HCons {
-            head: setting.map(Keyed::new),
-            tail: HNil,
-        }
+        nitori_driver::nitori_hetero::list![setting.map(Keyed::new)]
     }
 }
 

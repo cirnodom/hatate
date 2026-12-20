@@ -2,10 +2,11 @@
 use super::{Keyed, KeyedSetting, RESERVED_SETTING_IDENTIFIERS};
 use crate::registry::is_reserved;
 use alloc::vec::Vec;
-use core::{fmt, ops::Add};
-use frunk_core::{
-    coproduct::{CNil, Coproduct},
-    hlist::{HCons, HNil, Selector},
+use core::fmt;
+use nitori_hetero::{
+    for_list_sum_shapes,
+    list::{Concat, FullList, List, List0, Lookup, NonEmpty},
+    sum::{FullSum, Sum0},
 };
 use sakuya_var_int::{VarInt, VarIntField};
 
@@ -16,33 +17,22 @@ use sakuya_var_int::{VarInt, VarIntField};
 /// implements [`SettingsOf`], which joins the lists of its parts.
 pub trait SettingsPart {
     /// The setting types of the part, as a list used as a type only, such
-    /// as `HList![QpackMaxTableCapacity, MaxFieldSectionSize]`.
+    /// as `List![QpackMaxTableCapacity, MaxFieldSectionSize]`.
     type Settings: SettingList;
 }
 
 /// The setting types of a list of parts: the lists of the parts
 /// ([`SettingsPart::Settings`]) joined in the order of the parts.
 ///
-/// It is implemented for `HNil` and for `HCons<P, Ps>` of a part `P` and a
-/// list of parts `Ps`, such as `HList![hatate_wire::Part,
-/// hatate_wire_datagram::Part]`.
+/// For example, `List![hatate_wire::Part, hatate_wire_datagram::Part]`
+/// includes the HTTP/3 settings followed by the datagram setting.
 pub trait SettingsOf {
     /// The joined list: one flat list of setting types.
     type Settings: SettingList;
 }
 
-impl SettingsOf for HNil {
-    type Settings = HNil;
-}
-
-impl<P, Ps> SettingsOf for HCons<P, Ps>
-where
-    P: SettingsPart,
-    Ps: SettingsOf,
-    P::Settings: Add<Ps::Settings>,
-    <P::Settings as Add<Ps::Settings>>::Output: SettingList,
-{
-    type Settings = <P::Settings as Add<Ps::Settings>>::Output;
+impl SettingsOf for List0 {
+    type Settings = List0;
 }
 
 /// The identifiers that the types of a [`SettingList`] claim, in the order
@@ -70,25 +60,33 @@ impl SettingIdentifiers {
         }
         false
     }
+
+    const fn valid(&self) -> bool {
+        let mut identifiers = self;
+        while let Some((first, rest)) = identifiers.0 {
+            if rest.contains(first)
+                || RESERVED_SETTING_IDENTIFIERS.contains(first)
+                || is_reserved(first)
+            {
+                return false;
+            }
+            identifiers = rest;
+        }
+        true
+    }
 }
 
-/// A list of setting types: `HNil`, or `HCons<H, T>` of a setting type `H`
-/// and a list `T`, such as `HList![MaxFieldSectionSize, H3Datagram]`. The
-/// list is used as a type only; the values are in [`Settings`].
-///
-/// Each function handles the first type of the list and leaves the rest to
-/// the rest of the list.
+/// A flat list of setting types, such as
+/// `List![MaxFieldSectionSize, H3Datagram]`. The list is used as a type
+/// only. The values are in [`Settings`].
 pub trait SettingList {
-    /// One slot per type, in the order of the list: `HNil`, or
-    /// `HCons<Option<Keyed<H>>, T::Slots>`.
+    /// One `Option<Keyed<T>>` per type `T`, in list order.
     type Slots;
 
-    /// A setting of a type of the list: `CNil`, or
-    /// `Coproduct<Keyed<H>, T::Setting>`.
+    /// The sum of the [`Keyed`] types, in list order.
     type Setting;
 
-    /// The sum of the [`KeyedSetting::ValueError`]s of the types: `CNil`,
-    /// or `Coproduct<H::ValueError, T::ValueErrors>`.
+    /// The sum of the [`KeyedSetting::ValueError`]s, in list order.
     type ValueErrors;
 
     /// The identifiers the types claim.
@@ -132,118 +130,141 @@ pub trait SettingList {
     fn fields(setting: &Self::Setting) -> (VarIntField<VarInt>, VarIntField<VarInt>);
 }
 
-impl SettingList for HNil {
-    type Slots = HNil;
-    type Setting = CNil;
-    type ValueErrors = CNil;
+impl SettingList for List0 {
+    type Slots = List0;
+    type Setting = Sum0;
+    type ValueErrors = Sum0;
     const IDENTIFIERS: &'static SettingIdentifiers = &SettingIdentifiers::EMPTY;
     const CLAIMS_VALID: bool = true;
 
-    fn empty() -> HNil {
-        HNil
+    fn empty() -> List0 {
+        List0
     }
 
-    fn is_taken(_slots: &HNil, _identifier: VarInt) -> bool {
+    fn is_taken(_slots: &List0, _identifier: VarInt) -> bool {
         false
     }
 
     fn setting_of(
         _identifier: VarIntField<VarInt>,
         _value: VarIntField<VarInt>,
-    ) -> Option<Result<CNil, CNil>> {
+    ) -> Option<Result<Sum0, Sum0>> {
         None
     }
 
-    fn insert(_slots: &mut HNil, setting: &CNil) {
+    fn insert(_slots: &mut List0, setting: &Sum0) {
         match *setting {}
     }
 
-    fn present(_slots: &HNil) -> Vec<CNil> {
+    fn present(_slots: &List0) -> Vec<Sum0> {
         Vec::new()
     }
 
-    fn value_of(_slots: &HNil, _identifier: VarInt) -> Option<VarIntField<VarInt>> {
+    fn value_of(_slots: &List0, _identifier: VarInt) -> Option<VarIntField<VarInt>> {
         None
     }
 
-    fn fields(setting: &CNil) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
+    fn fields(setting: &Sum0) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
         match *setting {}
     }
 }
 
-impl<H: KeyedSetting, T: SettingList> SettingList for HCons<H, T> {
-    type Slots = HCons<Option<Keyed<H>>, T::Slots>;
-    type Setting = Coproduct<Keyed<H>, T::Setting>;
-    type ValueErrors = Coproduct<H::ValueError, T::ValueErrors>;
-    const IDENTIFIERS: &'static SettingIdentifiers =
-        &SettingIdentifiers::with(H::IDENTIFIER, T::IDENTIFIERS);
-    const CLAIMS_VALID: bool = T::CLAIMS_VALID
-        && !T::IDENTIFIERS.contains(H::IDENTIFIER)
-        && !RESERVED_SETTING_IDENTIFIERS.contains(H::IDENTIFIER)
-        && !is_reserved(H::IDENTIFIER);
-
-    fn empty() -> Self::Slots {
-        HCons {
-            head: None,
-            tail: T::empty(),
+macro_rules! setting_segment {
+    (empty $empty_list:path, $empty_sum:path) => {};
+    (segment $kl:ident::list::$list:ident, $ks:ident::sum::$sum:ident;
+        $rest:ident $tail:ident, $s:ident $next:ident;
+        $(($ty:ident $st:ident $slot:ident $variant:ident $index:literal))+
+    ) => {
+        // A part can contribute any number of settings. Concat repacks
+        // their first segment even when a part boundary splits a segment.
+        impl<$($ty,)+ $rest: FullList, Part, Parts> SettingsOf
+            for $kl::list::$list<$($ty,)+ $rest>
+        where
+            Self: NonEmpty<Head = Part, Tail = Parts>,
+            Part: SettingsPart<Settings: Concat<Parts::Settings, Output: SettingList>>,
+            Parts: SettingsOf<Settings: List>,
+        {
+            type Settings = <Part::Settings as Concat<Parts::Settings>>::Output;
         }
-    }
 
-    fn is_taken(slots: &Self::Slots, identifier: VarInt) -> bool {
-        if identifier == H::IDENTIFIER {
-            slots.head.is_some()
-        } else {
-            T::is_taken(&slots.tail, identifier)
+        impl<$($ty: KeyedSetting,)+ $rest> SettingList for $kl::list::$list<$($ty,)+ $rest>
+        where
+            $rest: FullList + SettingList<Slots: FullList, Setting: FullSum, ValueErrors: FullSum>,
+        {
+            type Slots = $kl::list::$list<$(Option<Keyed<$ty>>,)+ $rest::Slots>;
+            type Setting = $ks::sum::$sum<$(Keyed<$ty>,)+ $rest::Setting>;
+            type ValueErrors = $ks::sum::$sum<$($ty::ValueError,)+ $rest::ValueErrors>;
+            const IDENTIFIERS: &'static SettingIdentifiers =
+                setting_segment!(@ids $rest; $($ty,)+);
+            const CLAIMS_VALID: bool = Self::IDENTIFIERS.valid();
+
+            fn empty() -> Self::Slots {
+                $kl::list::$list($(None::<Keyed<$ty>>,)+ $rest::empty())
+            }
+
+            fn is_taken(slots: &Self::Slots, identifier: VarInt) -> bool {
+                let $kl::list::$list($($slot,)+ $tail) = slots;
+                $(if identifier == $ty::IDENTIFIER {
+                    return $slot.is_some();
+                })+
+                $rest::is_taken($tail, identifier)
+            }
+
+            fn setting_of(
+                identifier: VarIntField<VarInt>,
+                value: VarIntField<VarInt>,
+            ) -> Option<Result<Self::Setting, Self::ValueErrors>> {
+                $(if identifier.get() == $ty::IDENTIFIER {
+                    return Some($ty::from_value(value)
+                        .map(|setting| $ks::sum::$sum::$variant(Keyed::read(identifier, setting)))
+                        .map_err($ks::sum::$sum::$variant));
+                })+
+                $rest::setting_of(identifier, value).map(|result| {
+                    result.map($ks::sum::$sum::$next).map_err($ks::sum::$sum::$next)
+                })
+            }
+
+            fn insert(slots: &mut Self::Slots, setting: &Self::Setting) {
+                let $kl::list::$list($($slot,)+ $tail) = slots;
+                match setting {
+                    $($ks::sum::$sum::$variant(value) => *$slot = Some(*value),)+
+                    $ks::sum::$sum::$next(rest) => $rest::insert($tail, rest),
+                }
+            }
+
+            fn present(slots: &Self::Slots) -> Vec<Self::Setting> {
+                let $kl::list::$list($($slot,)+ $tail) = slots;
+                let mut settings = Vec::new();
+                $(if let Some(value) = $slot {
+                    settings.push($ks::sum::$sum::$variant(*value));
+                })+
+                settings.extend($rest::present($tail).into_iter().map($ks::sum::$sum::$next));
+                settings
+            }
+
+            fn value_of(slots: &Self::Slots, identifier: VarInt) -> Option<VarIntField<VarInt>> {
+                let $kl::list::$list($($slot,)+ $tail) = slots;
+                $(if identifier == $ty::IDENTIFIER {
+                    return $slot.as_ref().map(|setting| setting.setting().value());
+                })+
+                $rest::value_of($tail, identifier)
+            }
+
+            fn fields(setting: &Self::Setting) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
+                match setting {
+                    $($ks::sum::$sum::$variant(value) => (value.identifier(), value.setting().value()),)+
+                    $ks::sum::$sum::$next(rest) => $rest::fields(rest),
+                }
+            }
         }
-    }
-
-    fn setting_of(
-        identifier: VarIntField<VarInt>,
-        value: VarIntField<VarInt>,
-    ) -> Option<Result<Self::Setting, Self::ValueErrors>> {
-        if identifier.get() != H::IDENTIFIER {
-            return T::setting_of(identifier, value)
-                .map(|result| result.map(Coproduct::Inr).map_err(Coproduct::Inr));
-        }
-        Some(
-            H::from_value(value)
-                .map(|setting| Coproduct::Inl(Keyed::read(identifier, setting)))
-                .map_err(Coproduct::Inl),
-        )
-    }
-
-    fn insert(slots: &mut Self::Slots, setting: &Self::Setting) {
-        match setting {
-            Coproduct::Inl(setting) => slots.head = Some(*setting),
-            Coproduct::Inr(setting) => T::insert(&mut slots.tail, setting),
-        }
-    }
-
-    fn present(slots: &Self::Slots) -> Vec<Self::Setting> {
-        let rest = T::present(&slots.tail).into_iter().map(Coproduct::Inr);
-        slots
-            .head
-            .map(Coproduct::Inl)
-            .into_iter()
-            .chain(rest)
-            .collect()
-    }
-
-    fn value_of(slots: &Self::Slots, identifier: VarInt) -> Option<VarIntField<VarInt>> {
-        if identifier == H::IDENTIFIER {
-            slots.head.as_ref().map(|setting| setting.setting().value())
-        } else {
-            T::value_of(&slots.tail, identifier)
-        }
-    }
-
-    fn fields(setting: &Self::Setting) -> (VarIntField<VarInt>, VarIntField<VarInt>) {
-        match setting {
-            Coproduct::Inl(setting) => (setting.identifier(), setting.setting().value()),
-            Coproduct::Inr(setting) => T::fields(setting),
-        }
-    }
+    };
+    (@ids $rest:ident; ) => { $rest::IDENTIFIERS };
+    (@ids $rest:ident; $head:ident, $($ty:ident,)*) => {
+        &SettingIdentifiers::with($head::IDENTIFIER, setting_segment!(@ids $rest; $($ty,)*))
+    };
 }
+
+for_list_sum_shapes!(setting_segment);
 
 /// The settings of one SETTINGS frame for the list of setting types `L`: a
 /// slot for each type, filled as the parameters of the frame are
@@ -274,7 +295,7 @@ impl<L: SettingList> Settings<L> {
     /// infers: `settings.get::<MaxFieldSectionSize, _>()`.
     pub fn get<T, I>(&self) -> Option<&T>
     where
-        L::Slots: Selector<Option<Keyed<T>>, I>,
+        L::Slots: Lookup<Option<Keyed<T>>, I>,
         T: KeyedSetting,
     {
         self.slots.get().as_ref().map(Keyed::setting)

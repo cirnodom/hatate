@@ -24,7 +24,7 @@ use common::{
     read_frame, request_of, status_of, woken,
 };
 use hatate_connection::{
-    Headers, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders,
+    Client, Headers, PseudoHeaders, ReadRequestStreamError, RequestPseudoHeaders, Server,
     error::{ConnectionEnd, ConnectionError},
     test_support::MemoryBidirectionalStream,
 };
@@ -312,9 +312,9 @@ fn blocked_requests(
     played: &mut Played,
     count: usize,
 ) -> Vec<(
-    Reading,
+    Reading<Server>,
     MemoryBidirectionalStream,
-    hatate_connection::RequestStreamWriter<common::Shared>,
+    common::Writer<Server>,
 )> {
     (0..count)
         .map(|_| {
@@ -359,7 +359,7 @@ fn the_seventeenth_blocked_stream_fails_the_connection() {
 fn blocked_responses(
     played: &mut Played,
     count: usize,
-) -> Vec<(Reading, MemoryBidirectionalStream)> {
+) -> Vec<(Reading<Client>, MemoryBidirectionalStream)> {
     (0..count)
         .map(|_| {
             let (reader, writer, raw) = opened_request(played);

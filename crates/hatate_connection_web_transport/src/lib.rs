@@ -1,16 +1,14 @@
-//! WebTransport over HTTP/3 ([draft-ietf-webtrans-http3-17]) on an HTTP/3
-//! connection: the connection part, and the sessions the application
-//! declares on its request streams.
+//! WebTransport over HTTP/3 ([draft-ietf-webtrans-http3-17]) provides
+//! connection settings and sessions on extended CONNECT requests.
 //!
-//! A host selects it by listing [`Part`] in the protocol parts of its
-//! composition after extended CONNECT
-//! (`hatate_connection_extended_connect::Part`), with HTTP Datagrams
-//! (`hatate_connection_datagram::Part`) listed too, and gives the part its
-//! [`Settings`]. The layer of QUIC must send and receive datagrams
-//! ([`DatagramLayer`]) and tell whether the peer takes RESET_STREAM_AT
-//! frames ([`ResetStreamAtLayer`]): WebTransport requires extended CONNECT,
-//! HTTP datagrams, QUIC datagrams and the `reset_stream_at` transport
-//! parameter of both endpoints ([draft §3.1]).
+//! Select [`Part`] after extended CONNECT
+//! ([`hatate_connection_extended_connect::Part`]) and include HTTP Datagrams
+//! ([`hatate_connection_datagram::Part`]) in the same composition. Supply
+//! [`Settings`] for the WebTransport part. The QUIC layer must support
+//! datagrams ([`DatagramLayer`]) and report whether the peer accepts
+//! RESET_STREAM_AT frames ([`ResetStreamAtLayer`]). Both endpoints need
+//! extended CONNECT, HTTP and QUIC datagrams, and the `reset_stream_at`
+//! transport parameter ([draft §3.1]).
 //!
 //! ```
 //! use hatate_connection::{
@@ -46,47 +44,43 @@
 //! );
 //! ```
 //!
-//! Both endpoints send SETTINGS_WT_ENABLED with the value 1 by default: the
-//! server to say that it supports WebTransport ([draft §3.1]), and the
-//! client too, as a client of a draft version does to name the version it
-//! uses ([draft §7.1]). The settings of flow control are not sent, so flow
-//! control is off ([draft §5.1]), and a connection has at most one session
-//! at a time.
+//! Both endpoints send SETTINGS_WT_ENABLED with value 1 by default.
+//! The server advertises support ([draft §3.1]) and the client identifies
+//! its draft version ([draft §7.1]). WebTransport flow control is disabled
+//! and the connection admits one session at a time ([draft §5.1]).
 //!
-//! # Sessions
+//! # Handshake
 //!
-//! A session is an extended CONNECT request ([draft §3.2]) that the
-//! application declares to be one, before the final response, with
-//! [`Session::declare`]: a server once it read the head of the request, a
-//! client once it wrote it. This part checks that the request is an
-//! extended CONNECT request; what its `:protocol` names is the
-//! application's to judge, and declaring the request a session is that
-//! judgement. The session holds the two ends of the request stream, the
-//! CONNECT stream, and the sender and the receiver of its HTTP datagrams.
-//! Hand over a matching, complete reader and writer. If another task
-//! still holds a datagram handle, release it before declaring the session.
-//! [`DeclareSessionError::SharedRequest`] returns the pair for a retry.
+//! Check that the extended CONNECT request names the intended protocol.
+//! Call [`Session::declare`] after sending the request head on a client or
+//! receiving it on a server, before the final response ([draft §3.2]).
+//! Supply both complete ends of the same request and release any separate
+//! datagram handles first. [`DeclareSessionError::SharedRequest`] returns
+//! the pair for a retry.
 //!
-//! The session is established by a final response with a 2xx status
-//! ([draft §3.2]) other than 204, 205 and 206 (RFC 9297 §3.2), which the
-//! application writes (a server) or reads (a client) on the CONNECT stream
-//! ([`Session::connect_stream`]). A final response with another status
-//! rejects it: the HTTP datagrams of the request are dropped, those that
-//! came and those that come, and its sender and receiver no longer send or
-//! receive ([`SessionState`]). The application ends the CONNECT stream of
-//! a session in any state, finishing it ([`Session::finish`]) or aborting
-//! it with an HTTP/3 error code ([`Session::abort`]).
+//! Exchange one response head at a time with [`Session::write_response`]
+//! on the server and [`Session::read_response`] on the client. Only a
+//! rejected session lends the HTTP stream through [`Session::connect_stream`].
+//! Keep the session movable on the success path. Clone any datagram handles
+//! you need before passing the established session to [`Session::start`].
 //!
-//! Once established, the session no longer lends the CONNECT stream, whose
-//! data stream carries capsules ([draft §3.2]): it reads them and gives
-//! what they say as events ([`Session::next_event`], [`SessionEvent`]),
-//! the peer closing the session, asking for it to drain, or a capsule that
-//! the session does not interpret, with its value. The capsules of flow
-//! control are skipped, as flow control is off. It closes the session
-//! ([`Session::close`]) and asks the peer to drain it
-//! ([`Session::request_drain`]) with capsules of its own. A session that
-//! either endpoint closed or ended is terminated ([draft §6]), and the
-//! connection may have another.
+//! # Running a session
+//!
+//! Choose a [`nitori_sync::Synchronization`] when starting the session.
+//! [`RunningSession`] gives the application a driver, a reader and a writer.
+//! Poll [`SessionDriver`] to completion alongside the HTTP/3 connection
+//! driver, even between application calls. It returns a [`SessionEnd`].
+//!
+//! In the read loop, await [`SessionReader::next_event`] for each drain
+//! request, application capsule or peer close. Import [`FinishCapsule`]
+//! and call `capsule.finish()` on every application capsule, even an empty
+//! one. Dropping an outstanding payload ends the session. The writer can
+//! send a capsule while the reader is processing another one.
+//!
+//! Use [`SessionWriter::request_drain`] and [`SessionWriter::close`] for
+//! the session's own notifications, and [`SessionWriter::write_capsule`]
+//! for types the session leaves to the application. See [`Session`] for
+//! cancellation, datagram delivery and termination ([draft §6]).
 //!
 //! [draft-ietf-webtrans-http3-17]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17
 //! [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
@@ -111,7 +105,6 @@ mod driver;
 mod session;
 mod sessions;
 
-use frunk_core::hlist::{HCons, HNil};
 use hatate_connection::{
     ConnectionChoices, LayerOf,
     protocol::PartStart,
@@ -131,9 +124,12 @@ use nitori_driver::id::Numbered;
 pub use connection::{SessionNeeds, WebTransportConnection};
 pub use session::{
     CapsuleValue, ClientRequirement, CloseSessionError, ConnectStream, ConnectStreamReader,
-    ConnectStreamWriter, DeclareSessionError, FinishSessionError, InactiveSessionError,
-    NextEventError, ReceivedClose, RequestDrainError, ServerRequirement, Session, SessionEvent,
-    SessionState, TerminatedSessionError, UninterpretedCapsule, WriteCloseSessionCapsuleError,
+    ConnectStreamWriter, DeclareSessionError, FinishCapsule, FinishSessionError, HandshakeError,
+    InactiveSessionError, NextEventError, ReadCapsuleValueError, ReadResponseError, ReceivedClose,
+    RequestDrainError, ResponseHeaders, RunningSession, ServerRequirement, Session, SessionDriver,
+    SessionEnd, SessionEvent, SessionReader, SessionState, SessionWriter, StartSessionError,
+    TerminatedSessionError, UninterpretedCapsule, WriteCapsuleError, WriteCloseSessionCapsuleError,
+    WriteResponseError,
 };
 #[doc(hidden)]
 pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
@@ -338,9 +334,6 @@ impl PartStart for Part {
         local: Settings,
         _role: Role,
     ) -> <<hatate_wire_web_transport::Part as SettingsPart>::Settings as SettingList>::Slots {
-        HCons {
-            head: local.wt_enabled.map(Keyed::new),
-            tail: HNil,
-        }
+        nitori_driver::nitori_hetero::list![local.wt_enabled.map(Keyed::new)]
     }
 }

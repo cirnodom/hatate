@@ -25,7 +25,6 @@ mod handle;
 mod head;
 mod headers;
 mod message;
-mod method_slot;
 mod origins;
 #[allow(
     missing_docs,
@@ -42,6 +41,8 @@ pub mod quic;
 )]
 mod request;
 mod request_reader;
+mod request_record;
+mod request_role;
 mod request_writer;
 #[allow(
     missing_docs,
@@ -82,6 +83,7 @@ pub use request_reader::{
     ReceivedFieldLine, ReceivedRequestFrame, ReceivedStart, ReleasedReceiveStream,
     RequestStreamFrame, RequestStreamReader,
 };
+pub use request_role::{Client, RequestStreamRole, Server};
 pub use request_writer::{
     ConnectionSpecificFieldName, DataFrameWriter, DataFramesSink, DataPayloadSink,
     FinishRequestStreamError, RequestStreamWriter, WriteDataFrame, WriteRequestStreamError, frame,

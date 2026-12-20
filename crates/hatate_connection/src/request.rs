@@ -1,6 +1,5 @@
 //! The node of a request stream a client opened: reading the start of the
 //! stream, and then handing the stream over or refusing it.
-use frunk_core::coproduct::Coproduct;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -13,6 +12,7 @@ use hatate_wire::{
 };
 use nitori_call::{LentAccess, OnReceiver, call};
 use nitori_codec::{DecodeFrom, staged::MapIo};
+use nitori_driver::nitori_hetero::sum::Sum1;
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds},
     export_needs,
@@ -114,11 +114,11 @@ async fn read_stream_start<T: ConnectionComposition>(
             Err(Refusal::Stream(ErrorCode::H3_STREAM_CREATION_ERROR))
         }
         ReceivedStream::Known(known) => match known.into_stream() {
-            Coproduct::Inl(frames) => {
+            Sum1::V0(frames) => {
                 let mut frames =
                     frames.map_io(|stream| StoppedOnDrop::new(stream, stop_on_drop(Role::Server)));
                 if frames.frame_ref().frame_type()
-                    == FrameType::Known(Coproduct::Inl(RequestFrameType::Data))
+                    == FrameType::Known(Sum1::V0(RequestFrameType::Data))
                 {
                     // The connection closes, and with it the stream.
                     frames.into_io().done();
@@ -128,7 +128,7 @@ async fn read_stream_start<T: ConnectionComposition>(
                 }
                 Ok(frames)
             }
-            Coproduct::Inr(none) => match none {},
+            Sum1::Next(none) => match none {},
         },
     }
 }
@@ -244,13 +244,13 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
-    use frunk_core::coproduct::Coproduct;
     use hatate_wire::{
         Role,
         error_code::ErrorCode,
         frame::{FrameType, GoawayId, RequestFrameType},
     };
     use nitori_call::OnReceiver;
+    use nitori_driver::nitori_hetero::sum::Sum1;
     use sakuya_var_int::VarInt;
 
     use crate::{
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(request.id, id_of(&stream));
         assert_eq!(
             request.frames.frame().frame_type(),
-            FrameType::Known(Coproduct::Inl(RequestFrameType::Headers))
+            FrameType::Known(Sum1::V0(RequestFrameType::Headers))
         );
         assert_eq!(stream.receive.reset_code(), None);
     }
@@ -713,7 +713,7 @@ mod tests {
         let frame = request.frames.frame();
         assert_eq!(
             frame.frame_type(),
-            FrameType::Known(Coproduct::Inl(RequestFrameType::Headers))
+            FrameType::Known(Sum1::V0(RequestFrameType::Headers))
         );
         assert_eq!(
             frame.length().get().get(),
@@ -729,7 +729,7 @@ mod tests {
         };
         assert_eq!(
             frame.frame_type(),
-            FrameType::Known(Coproduct::Inl(RequestFrameType::Data))
+            FrameType::Known(Sum1::V0(RequestFrameType::Data))
         );
         assert_eq!(frame.length().get().get(), 1);
         assert_eq!(played.closed_with(), None);

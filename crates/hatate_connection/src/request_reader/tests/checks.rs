@@ -4,6 +4,13 @@ use super::*;
 /// A reader on `bytes`, which ends there, and the error of reading frames
 /// until one fails.
 fn error_of(role: Role, bytes: &[u8]) -> (Rig, ReadError, MemorySendStream) {
+    match role {
+        Role::Client => read_error(Client, bytes),
+        Role::Server => read_error(Server, bytes),
+    }
+}
+
+fn read_error(role: impl RequestStreamRole, bytes: &[u8]) -> (Rig, ReadError, MemorySendStream) {
     let mut rig = Rig::new();
     let (mut reader, raw) = rig.reader_on(role, bytes);
     raw.end();
@@ -248,7 +255,7 @@ fn the_lengths_of_the_data_frames_are_counted_against_the_content_length() {
         data_frame(b"de"),
     ]
     .concat();
-    let (mut reader, raw) = rig.reader_on(Role::Server, &exact);
+    let (mut reader, raw) = rig.reader_on(Server, &exact);
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     rig.run(async {
@@ -272,19 +279,20 @@ fn a_response_to_head_or_without_content_has_no_length_to_count() {
     let mut rig = Rig::new();
     for status in ["204", "304"] {
         let bytes = response(status, &[("content-length", "10")]);
-        let (mut reader, raw) = rig.reader_on(Role::Client, &bytes);
+        let (mut reader, raw) = rig.reader_on(Client, &bytes);
         raw.end();
         rig.run(read_frame(&mut reader)).unwrap();
         assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
     }
     let bytes = response("200", &[("content-length", "10")]);
-    let (mut reader, raw) = rig.reader_on(Role::Client, &bytes);
-    reader.set_request_method(Method::HEAD);
+    let slot = RequestRecord::new();
+    slot.set(&Method::HEAD);
+    let (mut reader, raw) = rig.reader_on_sharing(Client, &bytes, &slot);
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     assert_eq!(rig.run(read_frame(&mut reader)).unwrap(), Seen::End);
     // Without those, the length is counted.
-    let (mut reader, raw) = rig.reader_on(Role::Client, &bytes);
+    let (mut reader, raw) = rig.reader_on(Client, &bytes);
     raw.end();
     rig.run(read_frame(&mut reader)).unwrap();
     assert!(matches!(
@@ -302,7 +310,7 @@ fn informational_responses_come_before_the_final_one_and_101_is_malformed() {
         data_frame(b"x"),
     ]
     .concat();
-    let (mut reader, raw) = rig.reader_on(Role::Client, &bytes);
+    let (mut reader, raw) = rig.reader_on(Client, &bytes);
     raw.end();
     for status in [103, 200] {
         let Seen::Headers(Headers {

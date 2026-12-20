@@ -1,0 +1,336 @@
+//! Application code runs outside the session borrow even when the
+//! sending end is lent for just one poll.
+use crate::{
+    Rig, SUCCESS,
+    common::{data_frame, poll, response},
+    grant,
+};
+use core::{
+    pin::{Pin, pin},
+    task::Poll,
+};
+use hatate_connection_web_transport::{
+    SessionEnd, SessionEvent, TerminatedSessionError, WriteCapsuleError,
+};
+use hatate_wire_web_transport::WT_SESSION_GONE;
+use iku_capsule::{Capsule, CapsuleType};
+use nitori_call::ReceiverAccess;
+use nitori_codec::EncodeOn;
+use nitori_io::{
+    KnownLen, Write,
+    calls::{WriteAllError, WriteAllExt as _},
+};
+use nitori_sync::RefCellSynchronization;
+use sakuya_var_int::VarInt;
+
+fn ready() -> Rig {
+    let mut rig = Rig::declared();
+    rig.window.borrow_mut().remaining = SUCCESS.len();
+    assert!(matches!(
+        poll(pin!(rig.session.write_response(response(200)))),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rig.received.read_available(), SUCCESS);
+    rig
+}
+
+fn kind() -> CapsuleType {
+    CapsuleType::new(VarInt::from_u32(5))
+}
+
+#[test]
+fn an_unpolled_write_leaves_the_turn_available_but_an_interrupted_one_ends_the_session() {
+    for count in 0..6 {
+        let rig = ready();
+        let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+        let mut driver = pin!(running.driver);
+        assert!(poll(driver.as_mut()).is_pending());
+        drop(
+            running
+                .writer
+                .write_capsule(Capsule::new(kind(), *b"x").unwrap()),
+        );
+        assert!(rig.received.read_available().is_empty());
+        let wire = data_frame(b"\x05\x02ab");
+        rig.window.borrow_mut().remaining = count;
+        {
+            let capsule = Capsule::new(kind(), *b"ab").unwrap();
+            let mut current = pin!(running.writer.write_capsule(capsule));
+            assert!(poll(current.as_mut()).is_pending());
+            assert_eq!(rig.received.read_available(), &wire[..count]);
+            assert!(rig.window.borrow().waiting.is_some());
+        }
+        assert_eq!(
+            poll(driver.as_mut()),
+            Poll::Ready(SessionEnd::WriteCancelled)
+        );
+        assert_eq!(rig.received.reset_code(), Some(WT_SESSION_GONE));
+        assert_eq!(rig.request.stopped(), Some(WT_SESSION_GONE));
+        assert!(matches!(
+            poll(pin!(
+                running
+                    .writer
+                    .write_capsule(Capsule::new(kind(), []).unwrap())
+            )),
+            Poll::Ready(Err(WriteCapsuleError::Terminated {
+                source: TerminatedSessionError {
+                    end: SessionEnd::WriteCancelled
+                }
+            }))
+        ));
+    }
+}
+
+#[test]
+fn resuming_a_capsule_one_byte_at_a_time_does_not_replay_a_header_or_payload_byte() {
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let wire = data_frame(b"\x05\x02ab");
+    let capsule = Capsule::new(kind(), *b"ab").unwrap();
+    let mut current = pin!(running.writer.write_capsule(capsule));
+    assert!(poll(current.as_mut()).is_pending());
+    assert!(rig.received.read_available().is_empty());
+    for (index, &byte) in wire.iter().enumerate() {
+        grant(&rig.window, 1);
+        let step = poll(current.as_mut());
+        assert_eq!(rig.received.read_available(), [byte]);
+        assert_eq!(step.is_ready(), index + 1 == wire.len());
+        assert!(!matches!(step, Poll::Ready(Err(_))));
+    }
+}
+
+struct AfterWrite<F>(F);
+impl<F> KnownLen for AfterWrite<F> {
+    type Length = u64;
+    fn known_len(&self) -> u64 {
+        1
+    }
+}
+impl<'a, A: ReceiverAccess<Family: Write<(), Report = ()>>, F: FnOnce()> EncodeOn<&'a mut A>
+    for AfterWrite<F>
+{
+    type Output = u8;
+    type Error = WriteAllError<<A::Family as Write<()>>::Error>;
+    type EncodingOn = impl Future<Output = Result<Self::Output, Self::Error>>;
+    fn encode_on(self, io: &'a mut A) -> Self::EncodingOn {
+        async move {
+            io.write_all(&b"z"[..], ()).await?;
+            (self.0)();
+            Ok(17)
+        }
+    }
+}
+
+#[test]
+fn the_encoder_can_consume_an_event_from_the_same_session() {
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    rig.window.borrow_mut().remaining = usize::MAX;
+    rig.request
+        .write(&data_frame(&crate::common::drain_capsule()));
+    assert!(poll(Pin::new(&mut running.driver)).is_pending());
+    let payload = AfterWrite(|| {
+        assert!(matches!(
+            poll(pin!(running.reader.next_event())),
+            Poll::Ready(Ok(SessionEvent::DrainRequested(_)))
+        ));
+    });
+    let capsule = Capsule::new(kind(), payload).unwrap();
+    let Poll::Ready(Ok(output)) = poll(pin!(running.writer.write_capsule(capsule))) else {
+        panic!("the application write should have completed")
+    };
+    assert_eq!(output.payload, 17);
+    assert_eq!(rig.received.read_available(), data_frame(b"\x05\x01z"));
+    running.writer.finish().unwrap();
+}
+
+#[test]
+fn dropping_the_resident_during_an_encoder_poll_resets_the_returned_sending_end() {
+    let rig = ready();
+    let running = rig.session.start::<RefCellSynchronization>().unwrap();
+    rig.window.borrow_mut().remaining = usize::MAX;
+    let mut writer = running.writer;
+    let capsule = Capsule::new(kind(), AfterWrite(|| drop(running.driver))).unwrap();
+    assert!(matches!(
+        poll(pin!(writer.write_capsule(capsule))),
+        Poll::Ready(Err(WriteCapsuleError::Terminated {
+            source: TerminatedSessionError {
+                end: SessionEnd::DriverDropped
+            }
+        }))
+    ));
+    assert_eq!(rig.request.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(rig.received.reset_code(), Some(WT_SESSION_GONE));
+}
+
+#[test]
+fn unwinding_an_encoder_returns_the_stream_and_cancels_the_write() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    rig.window.borrow_mut().remaining = usize::MAX;
+    let capsule = Capsule::new(kind(), AfterWrite(|| panic!("application encoder"))).unwrap();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            let _ = poll(pin!(running.writer.write_capsule(capsule)));
+        }))
+        .is_err()
+    );
+    assert_eq!(
+        poll(Pin::new(&mut running.driver)),
+        Poll::Ready(SessionEnd::WriteCancelled)
+    );
+    assert_eq!(rig.request.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(rig.received.reset_code(), Some(WT_SESSION_GONE));
+}
+
+#[test]
+fn a_close_already_read_survives_driver_drop_while_the_writer_is_lent() {
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut driver = running.driver;
+    rig.window.borrow_mut().remaining = usize::MAX;
+    let request = &rig.request;
+    let payload = AfterWrite(move || {
+        request.write(&data_frame(&crate::common::close_capsule(7, b"bye")));
+        request.end();
+        // The close and FIN are complete. The writer has yet to return.
+        assert!(poll(Pin::new(&mut driver)).is_pending());
+        drop(driver);
+    });
+    let capsule = Capsule::new(kind(), payload).unwrap();
+    let written = poll(pin!(running.writer.write_capsule(capsule)));
+    let Poll::Ready(Ok(SessionEvent::Closed(close))) = poll(pin!(running.reader.next_event()))
+    else {
+        panic!("lost the peer's close before the writer returned: {written:?}")
+    };
+    assert_eq!(close.application_error_code(), 7);
+    assert_eq!(close.application_error_message(), "bye");
+    assert!(matches!(
+        written,
+        Poll::Ready(Err(WriteCapsuleError::Terminated {
+            source: TerminatedSessionError {
+                end: SessionEnd::PeerClosed
+            }
+        }))
+    ));
+    assert!(rig.received.finished());
+    assert_eq!(rig.received.reset_code(), None);
+}
+
+#[test]
+fn dropping_the_driver_does_not_replace_an_earlier_read_cancellation() {
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut driver = running.driver;
+    rig.window.borrow_mut().remaining = usize::MAX;
+    rig.request
+        .write(&data_frame(&crate::common::capsule(5, b"x")));
+    assert!(poll(Pin::new(&mut driver)).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(loan))) =
+        poll(pin!(running.reader.next_event()))
+    else {
+        panic!("expected the application capsule")
+    };
+    let payload = AfterWrite(move || {
+        drop(loan);
+        drop(driver);
+    });
+    let capsule = Capsule::new(kind(), payload).unwrap();
+    let written = poll(pin!(running.writer.write_capsule(capsule)));
+    assert!(
+        matches!(
+            written,
+            Poll::Ready(Err(WriteCapsuleError::Terminated {
+                source: TerminatedSessionError {
+                    end: SessionEnd::ReadCancelled
+                }
+            }))
+        ),
+        "unexpected cause: {written:?}"
+    );
+    assert_eq!(rig.request.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(rig.received.reset_code(), Some(WT_SESSION_GONE));
+}
+
+#[test]
+fn returning_the_writer_wakes_the_driver_after_it_saw_the_peers_fin() {
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    let mut driver = Pin::new(&mut running.driver);
+    rig.window.borrow_mut().remaining = usize::MAX;
+    let first = std::sync::Arc::new(crate::common::Signal::default());
+    let latest = std::sync::Arc::new(crate::common::Signal::default());
+    let payload = AfterWrite(|| {
+        rig.request.end();
+        assert!(first.poll(driver.as_mut()).is_pending());
+        // An executor may handle the first notification before the
+        // application returns from encoding its payload.
+        assert!(latest.poll(driver.as_mut()).is_pending());
+        let _ = latest.take();
+    });
+    let capsule = Capsule::new(kind(), payload).unwrap();
+    let written = poll(pin!(running.writer.write_capsule(capsule)));
+    assert!(matches!(
+        written,
+        Poll::Ready(Err(WriteCapsuleError::Terminated {
+            source: TerminatedSessionError {
+                end: SessionEnd::PeerClosed
+            }
+        }))
+    ));
+    assert!(latest.take(), "the driver is still waiting for the writer");
+    assert_eq!(
+        latest.poll(driver.as_mut()),
+        Poll::Ready(SessionEnd::PeerClosed)
+    );
+    assert!(matches!(
+        poll(pin!(running.reader.next_event())),
+        Poll::Ready(Ok(SessionEvent::Closed(_)))
+    ));
+}
+
+#[test]
+fn a_handed_out_value_observes_the_same_cause_as_the_driver_on_close_cancellation() {
+    use core::num::NonZeroUsize;
+    use hatate_connection_web_transport::ReadCapsuleValueError;
+    use iku_web_transport::{ApplicationErrorMessage, CloseSession};
+    use nitori_io::ReadChunkHostExt as _;
+    let rig = ready();
+    let mut running = rig.session.start::<RefCellSynchronization>().unwrap();
+    rig.request
+        .write(&data_frame(&crate::common::capsule(5, b"x")));
+    let mut driver = Pin::new(&mut running.driver);
+    assert!(poll(driver.as_mut()).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut capsule))) =
+        poll(pin!(running.reader.next_event()))
+    else {
+        panic!("expected the application capsule")
+    };
+    let signal = std::sync::Arc::new(crate::common::Signal::default());
+    let close = CloseSession::new(7, ApplicationErrorMessage::new("bye".to_owned()).unwrap());
+    let mut take = pin!(capsule.payload.read_chunk_unpin(NonZeroUsize::MIN));
+    {
+        let mut send = pin!(running.writer.close(&close));
+        assert!(poll(send.as_mut()).is_pending());
+        assert!(rig.window.borrow().waiting.is_some());
+        // The close is irreversible but might still fail or be cancelled.
+        assert!(
+            signal.poll(take.as_mut()).is_pending(),
+            "reported an end before the closing write had an outcome"
+        );
+    }
+    assert!(signal.take());
+    assert_eq!(
+        poll(driver.as_mut()),
+        Poll::Ready(SessionEnd::WriteCancelled)
+    );
+    assert!(matches!(
+        signal.poll(take.as_mut()),
+        Poll::Ready(Err(ReadCapsuleValueError::Terminated {
+            source: TerminatedSessionError {
+                end: SessionEnd::WriteCancelled
+            }
+        }))
+    ));
+}

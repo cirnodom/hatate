@@ -8,7 +8,6 @@ use core::{
     pin::pin,
     task::{Context, Waker},
 };
-use frunk_core::HList;
 use hatate_wire::poisonable::Poisonable;
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice};
 use hatate_wire::{
@@ -23,10 +22,11 @@ use hatate_wire::{
 };
 use nitori_call::{OnReceiver, ReceiverAccess, call};
 use nitori_codec::{DecodeFrom, PoisonError, payload::Chunks, prelude::*};
+use nitori_hetero::List;
 use nitori_io::{Read, ReadChunk, Value, Write};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, stream::ReadVarIntError};
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 
 /// What a PUSH_PROMISE frame leaves after its Push ID was read.
 #[derive(Debug, PartialEq, Eq)]

@@ -9,7 +9,6 @@ use super::{
 use crate::{
     BuildHeaders, ConnectionChoices, DecoderOrigins, DecoderOriginsOf, FrameHeader, HeadersKind,
     PseudoHeaderSource, PseudoHeaders, ReceivedFieldLine, ReceivedStart,
-    method_slot::MethodClass,
     origins::{
         CounterOf, DecodedField, EntryOf, FieldRead, Line, LineOf, Meta, ReadFields,
         ReferencedEntry, WireSource,
@@ -18,6 +17,7 @@ use crate::{
     qpack_table::DecoderTable,
     quic::StreamId,
     request_reader::{ReceivedLineOf, StartOf},
+    request_record::MethodClass,
 };
 use iku_pseudo_headers::{PseudoHeaderCollector, PseudoHeaderKind, ReadPseudoHeaderError};
 use iku_semantics::{

@@ -1,26 +1,37 @@
 //! The capsules the session writes: WT_CLOSE_SESSION, which ends the
-//! session ([`Session::close`]), and WT_DRAIN_SESSION
-//! ([`Session::request_drain`]), each the payload of a DATA frame of its own.
-use core::pin::Pin;
+//! session ([`SessionWriter::close`]), and WT_DRAIN_SESSION
+//! ([`SessionWriter::request_drain`]), each the payload of a DATA frame of its own.
+use core::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    task::Poll,
+};
 
 use hatate_connection::{
-    FinishRequestStreamError, RequestStreamWriter, WriteRequestStreamError, frame::Data,
+    DataFramesSink, FinishRequestStreamError, RequestStreamRole, RequestStreamWriter,
+    WriteRequestStreamError, frame::Data,
 };
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use iku_capsule::{CapsuleHeader, WriteCapsuleHeaderError, WriteCapsuleHeaderExt as _};
 use iku_web_transport::{
     CloseSession, DrainSession, WriteCloseSessionValueError, WriteCloseSessionValueExt as _,
 };
-use nitori_call::{DirectAccess, IntoReceiverAccess, ReceiverAccess};
+use nitori_call::{
+    DirectAccess, IntoReceiverAccess, LentCall, LentSlot, Operation, Receiver, ReceiverAccess,
+    Start,
+};
 use nitori_codec::{EncodeOn, Widen};
 use nitori_io::{Combine, KnownLen, Write};
+use nitori_sync::Synchronization;
 use snafu::{ResultExt as _, Snafu};
 
 use super::{
-    ConnectWriter, InactiveSessionError, Parts, SendErrorOf, Session, SessionState, panicked_state,
-    terminate,
+    FinishSessionError, InactiveSessionError, SendErrorOf, SessionEnd, SessionWriter,
+    TerminatedSessionError, finish_session_error,
+    running::{Life, Outcome, Work, wake},
 };
 use crate::connection::WebTransportConnection;
+use hatate_wire::error_code::ErrorCode;
 
 /// A WT_CLOSE_SESSION capsule, written whole as the payload of one DATA
 /// frame.
@@ -122,7 +133,7 @@ pub enum WriteCloseSessionCapsuleError<E> {
     },
 }
 
-/// Why [`Session::close`] did not close the session. `W` is the failure of
+/// Why [`SessionWriter::close`] did not close the session. `W` is the failure of
 /// the layer's sending end of the CONNECT stream.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
@@ -158,7 +169,7 @@ pub enum CloseSessionError<W> {
     },
 }
 
-/// Why [`Session::request_drain`] did not send WT_DRAIN_SESSION. `W` is the
+/// Why [`SessionWriter::request_drain`] did not send WT_DRAIN_SESSION. `W` is the
 /// failure of the layer's sending end of the CONNECT stream.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
@@ -183,143 +194,228 @@ pub enum RequestDrainError<W> {
     },
 }
 
-impl<S: WebTransportConnection> Session<S> {
-    /// Closes the session with `close`, its code and message ([draft §6]):
-    /// writes a WT_CLOSE_SESSION capsule in a DATA frame of its own,
-    /// finishes the CONNECT stream, and stops the peer from sending on it
-    /// with WT_SESSION_GONE. The peer finishes or resets its side of the
-    /// stream.
-    ///
-    /// The session is terminated by the close, from its start, whatever
-    /// comes of the writing: a capsule that could not be written leaves the
-    /// stream reset and the peer stopped, with WT_SESSION_GONE. Either way,
-    /// once the close returns or is dropped, the HTTP datagrams of the
-    /// session are no longer sent, and the connection no longer keeps it.
-    /// The session is closed once: a terminated session, whichever endpoint
-    /// ended it, is not closed again.
+// A single direction has one owner. While flow control is disabled,
+// no automatic writes compete for the boundary. Merely constructing
+// the future does not take the turn.
+enum Turn<S: WebTransportConnection, R: RequestStreamRole> {
+    Waiting,
+    BetweenPolls,
+    Polling(RequestStreamWriter<S, R>),
+}
+
+struct Writing<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
+    writer: &'a mut SessionWriter<S, R, Y>,
+    turn: Turn<S, R>,
+}
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+    for Writing<'_, S, R, Y>
+{
+    fn drop(&mut self) {
+        if !matches!(self.turn, Turn::Waiting) {
+            let _ = self.writer.0.visit(|work| {
+                // On unwind the application may still have the sending end.
+                if let Turn::Polling(writer) = core::mem::replace(&mut self.turn, Turn::Waiting) {
+                    work.writer.returned(writer);
+                }
+                if matches!(work.life, Life::Live | Life::LocalClose) {
+                    work.interrupt(Outcome::End(SessionEnd::WriteCancelled), WT_SESSION_GONE);
+                } else {
+                    wake(&mut work.reading);
+                    wake(&mut work.resident);
+                }
+            });
+        }
+    }
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
+    fn active(&self) -> Result<(), TerminatedSessionError> {
+        match self.end() {
+            Some(end) => Err(TerminatedSessionError { end }),
+            None => Ok(()),
+        }
+    }
+
+    fn finish_local(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
+        self.close_directions();
+        let result = self.writer.finish();
+        self.reader.stop_sending(WT_SESSION_GONE);
+        self.done(Outcome::End(if result.is_ok() {
+            SessionEnd::LocallyClosed
+        } else {
+            SessionEnd::WriteFailed
+        }));
+        result
+    }
+}
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+    SessionWriter<S, R, Y>
+{
+    // Hand the sending end out of the tree just for one synchronous poll.
+    // The payload's encoder can itself be waiting on the application reader.
+    // A concurrent close requests FIN or reset when this loan ends.
+    pub(super) async fn send<P, O, E, W>(
+        &mut self,
+        payload: P,
+        close: bool,
+        inactive: impl Fn(TerminatedSessionError) -> E,
+        write_error: impl Fn(WriteRequestStreamError<SendErrorOf<S>, !, W>) -> E,
+        complete: impl Fn(&mut Work<S, R>) -> Result<(), E>,
+    ) -> Result<O, E>
+    where
+        Data<P>: Operation<
+                DataFramesSink<S>,
+                Output = Result<O, WriteRequestStreamError<SendErrorOf<S>, !, W>>,
+                Yield = !,
+            > + for<'a> Start<'a, LentSlot<'a, DataFramesSink<S>>>,
+    {
+        let mut call = pin!(LentCall::<DataFramesSink<S>, _>::new(Data(payload)));
+        let mut writing = Writing {
+            writer: self,
+            turn: Turn::Waiting,
+        };
+        let result = poll_fn(|cx| {
+            let start = writing.writer.0.visit(|work| {
+                if matches!(writing.turn, Turn::Waiting) {
+                    work.active()?;
+                    if close {
+                        work.close_directions();
+                        work.life = Life::LocalClose;
+                    }
+                } else if !close || !matches!(work.life, Life::LocalClose) {
+                    work.active()?;
+                }
+                work.writing = Some(cx.waker().clone());
+                Ok::<_, TerminatedSessionError>(work.writer.take_for_poll())
+            });
+            let writer = start.and_then(core::convert::identity).map_err(&inactive)?;
+            writing.turn = Turn::Polling(writer);
+            let poll = {
+                let Turn::Polling(writer) = &mut writing.turn else {
+                    unreachable!("the write just took the sending end")
+                };
+                let mut sink = writer.data_frame_writer();
+                call.as_mut()
+                    .poll_return_with_views(pin!(Pin::new(&mut sink).view()), cx)
+            };
+            let Turn::Polling(writer) = core::mem::replace(&mut writing.turn, Turn::BetweenPolls)
+            else {
+                unreachable!("only this poll holds the sending end")
+            };
+            // Keep the application result outside the session borrow, including
+            // when it must be discarded because a concurrent read ended it.
+            writing
+                .writer
+                .0
+                .visit(|work| {
+                    work.writer.returned(writer);
+                    if (!close || !matches!(work.life, Life::LocalClose))
+                        && let Some(end) = work.end()
+                    {
+                        wake(&mut work.resident);
+                        wake(&mut work.reading);
+                        return Err(inactive(TerminatedSessionError { end }));
+                    }
+                    if poll.is_ready() {
+                        work.writing = None;
+                        if matches!(&poll, Poll::Ready(Err(_))) {
+                            work.interrupt(Outcome::End(SessionEnd::WriteFailed), WT_SESSION_GONE);
+                        } else {
+                            complete(work)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(&inactive)??;
+            poll.map_err(&write_error)
+        })
+        .await;
+        writing.turn = Turn::Waiting;
+        result
+    }
+
+    /// Sends WT_DRAIN_SESSION in one DATA frame. The application keeps
+    /// using the session while asking its peer to wind down.
     ///
     /// # Cancellation
     ///
-    /// Dropped while it writes the capsule, the close leaves the DATA frame
-    /// cut short, as a dropped [`RequestStreamWriter::write_frame`] does,
-    /// and resets the stream and stops the peer from sending on it, with
-    /// WT_SESSION_GONE.
+    /// After the writer takes the frame, cancellation terminates the session.
     ///
     /// # Errors
     ///
-    /// [`CloseSessionError`]: the session is not established or was
-    /// terminated, the capsule could not be written, or the stream could not
-    /// be finished after it; the session is terminated by all but the
-    /// first.
+    /// Returns a termination or the original error writing the capsule.
+    #[doc(alias = "WT_DRAIN_SESSION")]
+    pub async fn request_drain(&mut self) -> Result<(), RequestDrainError<SendErrorOf<S>>> {
+        self.send(
+            DrainSessionCapsule,
+            false,
+            |source| RequestDrainError::Inactive {
+                source: source.into(),
+            },
+            |source| RequestDrainError::Write { source },
+            |_| Ok(()),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Ends the session, writes the close capsule and sends FIN. Datagram
+    /// and stream admission ends as soon as the writer takes the close.
     ///
-    /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-    /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
+    /// # Cancellation
+    ///
+    /// Abandoning the frame resets CONNECT and requests a stop with
+    /// WT_SESSION_GONE even if the first byte is still blocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a termination or the error writing the capsule or FIN.
     #[doc(alias = "WT_CLOSE_SESSION")]
     pub async fn close(
-        self: Pin<&mut Self>,
+        &mut self,
         close: &CloseSession,
     ) -> Result<(), CloseSessionError<SendErrorOf<S>>> {
-        self.check_active()
-            .context(close_session_error::InactiveSnafu)?;
-        let parts = self.parts();
-        // [draft §6]: sending the capsule terminates the session; the close
-        // does, from its start.
-        terminate(parts.reading, &parts.reader, SessionState::Established);
-        let mut write = CapsuleWrite::new(parts);
-        write
-            .writer()
-            .write_frame(Data(CloseSessionCapsule(close)))
-            .await
-            .context(close_session_error::WriteSnafu)?;
-        let mut parts = write.written();
-        let finished = parts.writer.finish();
-        parts.reader.as_mut().stop_sending(WT_SESSION_GONE);
-        finished.context(close_session_error::FinishSnafu)
+        self.send(
+            CloseSessionCapsule(close),
+            true,
+            |source| CloseSessionError::Inactive {
+                source: source.into(),
+            },
+            |source| CloseSessionError::Write { source },
+            |work| {
+                work.finish_local()
+                    .context(close_session_error::FinishSnafu)
+            },
+        )
+        .await
+        .map(drop)
     }
 
-    /// Asks the peer to end the session as soon as it can ([draft §4.7]):
-    /// writes a WT_DRAIN_SESSION capsule in a DATA frame of its own. The
-    /// session goes on as before.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropped while it writes the capsule, the request leaves the DATA
-    /// frame cut short, as a dropped [`RequestStreamWriter::write_frame`]
-    /// does, and the capsules of the CONNECT stream broken off: the session
-    /// resets the stream and stops the peer from sending on it, with
-    /// WT_SESSION_GONE, and is terminated.
+    /// Ends the session with FIN and no close capsule.
     ///
     /// # Errors
     ///
-    /// [`RequestDrainError`]: the session is not established or was
-    /// terminated, or the capsule could not be written, which terminates
-    /// the session.
+    /// Fails if the session has already ended or sending FIN failed.
+    pub fn finish(&mut self) -> Result<(), FinishSessionError<SendErrorOf<S>>> {
+        self.0.visit(|work| {
+            work.active()?;
+            work.finish_local()
+                .context(finish_session_error::FinishSnafu)
+        })?
+    }
+
+    /// Aborts this CONNECT stream in both directions.
     ///
-    /// [draft §4.7]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.7
-    /// [`RequestStreamWriter::write_frame`]: hatate_connection::RequestStreamWriter::write_frame
-    #[doc(alias = "WT_DRAIN_SESSION")]
-    pub async fn request_drain(
-        self: Pin<&mut Self>,
-    ) -> Result<(), RequestDrainError<SendErrorOf<S>>> {
-        self.check_active()
-            .context(request_drain_error::InactiveSnafu)?;
-        let mut write = CapsuleWrite::new(self.parts());
-        write
-            .writer()
-            .write_data(DrainSessionCapsule)
-            .await
-            .context(request_drain_error::WriteSnafu)?;
-        write.written();
-        Ok(())
-    }
-}
-
-/// The parts of a session while it writes a capsule on the CONNECT stream.
-/// Dropped before the capsule is written, because the write failed or was
-/// dropped, the write leaves the capsules of the stream broken off: the
-/// session resets the stream and stops the peer from sending on it, with
-/// WT_SESSION_GONE, and is terminated.
-struct CapsuleWrite<'a, S: WebTransportConnection> {
-    /// The parts, until the capsule is written.
-    parts: Option<Parts<'a, S>>,
-}
-
-impl<'a, S: WebTransportConnection> CapsuleWrite<'a, S> {
-    /// For an active session, whose writer is open.
-    const fn new(parts: Parts<'a, S>) -> Self {
-        Self { parts: Some(parts) }
-    }
-
-    /// The writer of the CONNECT stream.
-    fn writer(&mut self) -> &mut RequestStreamWriter<S> {
-        let Some(Parts {
-            writer: ConnectWriter::Open(writer),
-            ..
-        }) = &mut self.parts
-        else {
-            // invariant: the session resets or finishes its writer only
-            // when it is terminated, or after the capsule is written.
-            unreachable!("an active session holds its writer")
-        };
-        writer
-    }
-
-    /// The capsule is written: the parts, given back.
-    fn written(mut self) -> Parts<'a, S> {
-        self.parts
-            .take()
-            // invariant: they are taken here only, which consumes the write.
-            .expect("the parts are held until the capsule is written")
-    }
-}
-
-impl<S: WebTransportConnection> Drop for CapsuleWrite<'_, S> {
-    fn drop(&mut self) {
-        if let Some(mut parts) = self.parts.take() {
-            let fallback = panicked_state(&parts.reader, parts.writer);
-            parts.writer.reset(WT_SESSION_GONE);
-            parts.reader.as_mut().stop_sending(WT_SESSION_GONE);
-            terminate(parts.reading, &parts.reader, fallback);
-        }
+    /// # Errors
+    ///
+    /// Returns the reason if the session already ended.
+    pub fn abort(&mut self, code: ErrorCode) -> Result<(), TerminatedSessionError> {
+        self.0.visit(|work| {
+            work.active()?;
+            work.interrupt(Outcome::End(SessionEnd::Aborted { code }), code);
+            Ok(())
+        })?
     }
 }

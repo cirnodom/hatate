@@ -2,10 +2,6 @@
 //! The parts of HTTP/3, HTTP Datagrams, Extended CONNECT and WebTransport in
 //! one list (RFC 9114 §9, RFC 9297 §2.1.1, RFC 9220 §3,
 //! draft-ietf-webtrans-http3-17 §3.1).
-use frunk_core::{
-    HList,
-    coproduct::{CNil, CoprodInjector},
-};
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
@@ -35,18 +31,22 @@ use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use hatate_wire_web_transport::{WtEnabled, WtEnabledValueError};
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::host::EncodeHostExt as _;
+use nitori_hetero::{
+    List,
+    sum::{Alternative, Sum0},
+};
 use nitori_io::{Read, Skip};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
-type All = HList![
+type All = List![
     hatate_wire::Part,
     hatate_wire_datagram::Part,
     hatate_wire_extended_connect::Part,
     hatate_wire_web_transport::Part
 ];
-type Http3Only = HList![hatate_wire::Part];
+type Http3Only = List![hatate_wire::Part];
 hatate_wire::assert_claims_valid!(All);
-hatate_wire::assert_claims_valid!(HList![
+hatate_wire::assert_claims_valid!(List![
     hatate_wire_web_transport::Part,
     hatate_wire_extended_connect::Part,
     hatate_wire_datagram::Part,
@@ -179,7 +179,7 @@ fn read_http3(payload: &[u8]) -> Http3Result {
 
 fn keyed<T: KeyedSetting, I>(setting: T) -> Setting<AllSetting>
 where
-    AllSetting: CoprodInjector<Keyed<T>, I>,
+    AllSetting: Alternative<Keyed<T>, I>,
 {
     Setting::Known(AllSetting::inject(Keyed::new(setting)))
 }
@@ -251,13 +251,18 @@ fn a_setting_is_found_by_its_type_in_the_sum() {
     let Setting::Known(wt) = &read[0] else {
         panic!("unknown")
     };
-    assert!(wt.get::<Keyed<H3Datagram>, _>().is_none());
-    assert!(wt.get::<Keyed<EnableConnectProtocol>, _>().is_none());
-    assert!(wt.get::<Keyed<WtEnabled>, _>().unwrap().setting().enabled());
+    assert!(nitori_hetero::sum::get::<Keyed<H3Datagram>, _, _>(wt).is_none());
+    assert!(nitori_hetero::sum::get::<Keyed<EnableConnectProtocol>, _, _>(wt).is_none());
+    assert!(
+        nitori_hetero::sum::get::<Keyed<WtEnabled>, _, _>(wt)
+            .unwrap()
+            .setting()
+            .enabled()
+    );
     let Setting::Known(connect) = &read[1] else {
         panic!("unknown")
     };
-    assert!(connect.get::<Keyed<WtEnabled>, _>().is_none());
+    assert!(nitori_hetero::sum::get::<Keyed<WtEnabled>, _, _>(connect).is_none());
 }
 
 #[test]
@@ -268,7 +273,7 @@ fn the_width_of_the_setting_is_kept() {
     let Setting::Known(wt) = &read[0] else {
         panic!()
     };
-    let wt = wt.get::<Keyed<WtEnabled>, _>().unwrap();
+    let wt = nitori_hetero::sum::get::<Keyed<WtEnabled>, _, _>(wt).unwrap();
     assert_eq!(wt.identifier_width(), VarIntWidth::Eight);
     assert_eq!(wt.setting().value().width(), VarIntWidth::Four);
     assert!(!wt.setting().enabled());
@@ -360,7 +365,7 @@ fn without_the_part_the_setting_is_unknown_and_unchecked() {
         assert_eq!(setting.value().get().get(), 2);
     }
     // The list of the other extensions does not know it either.
-    type Others = <HList![
+    type Others = <List![
         hatate_wire::Part,
         hatate_wire_datagram::Part,
         hatate_wire_extended_connect::Part
@@ -420,7 +425,7 @@ fn the_part_adds_no_frame_types_or_streams_of_its_own() {
     where
         P::FrameType: 'static,
     {
-        core::any::TypeId::of::<P::FrameType>() == core::any::TypeId::of::<CNil>()
+        core::any::TypeId::of::<P::FrameType>() == core::any::TypeId::of::<Sum0>()
     }
     assert!(none::<RequestStreamKind, hatate_wire_web_transport::Part>());
     assert!(none::<ControlStreamKind, hatate_wire_web_transport::Part>());
@@ -429,7 +434,7 @@ fn the_part_adds_no_frame_types_or_streams_of_its_own() {
         let value = VarInt::from_u32(value);
         for skipped in [false, true] {
             assert_eq!(
-                <HList![hatate_wire_web_transport::Part] as StreamSet<
+                <List![hatate_wire_web_transport::Part] as StreamSet<
                     ClientInitiatedUnidirectional,
                     All,
                 >>::judge(value, skipped),
@@ -439,7 +444,24 @@ fn the_part_adds_no_frame_types_or_streams_of_its_own() {
     }
 }
 
-type Reversed = HList![
+// An extension with no failure of its own must not erase the error
+// interface of other parts in a composed stream decoder.
+#[test]
+fn stream_failure_sums_expose_their_source_in_every_direction() {
+    fn check<E: core::error::Error + ErrorCodeOf<ErrorCode>>() {}
+    macro_rules! stream {
+        ($class:ty) => {
+            check::<PartsError<<All as StreamSet<$class, All>>::Rejection>>();
+            check::<PartsError<<All as StreamSet<$class, All>>::ReadError<PacedSliceError>>>();
+        };
+    }
+    stream!(ClientInitiatedUnidirectional);
+    stream!(ServerInitiatedUnidirectional);
+    stream!(ClientInitiatedBidirectional);
+    stream!(ServerInitiatedBidirectional);
+}
+
+type Reversed = List![
     hatate_wire_web_transport::Part,
     hatate_wire_extended_connect::Part,
     hatate_wire_datagram::Part,

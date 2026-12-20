@@ -7,7 +7,6 @@
 mod common;
 
 use common::{Ty, known, run, ty};
-use frunk_core::{HList, coproduct::Coproduct, hlist::HNil};
 use hatate_wire::test_support::{BorrowedFrames, PacedSlice, PacedSliceError};
 use hatate_wire::{
     Role,
@@ -22,10 +21,11 @@ use hatate_wire::{
     stream::kind::{ControlStreamKind, PushStreamKind, RequestStreamKind, StreamKind},
 };
 use nitori_call::{ReceiverAccess, call};
+use nitori_hetero::{List, list::List0, sum::Sum1};
 use nitori_io::Read;
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth};
 
-type Parts = HList![hatate_wire::Part];
+type Parts = List![hatate_wire::Part];
 hatate_wire::assert_claims_valid!(Parts);
 
 /// What a frame read says of its head.
@@ -85,7 +85,7 @@ where
 fn on_nothing(input: &[u8]) -> ReceivedResult<PacedSliceError> {
     PacedSlice::new(input).sync_read_on_unpin(
         RequestStreamKind,
-        core::marker::PhantomData::<HNil>,
+        core::marker::PhantomData::<List0>,
         Role::Server,
     )
 }
@@ -221,7 +221,7 @@ async fn first_is_goaway<F: Read<Metadata = ()>, A: ReceiverAccess<Family = F>>(
     };
     matches!(
         stream.frame().frame_type(),
-        FrameType::Known(Coproduct::Inl(ControlFrameType::Goaway))
+        FrameType::Known(Sum1::V0(ControlFrameType::Goaway))
     )
 }
 
@@ -249,8 +249,8 @@ fn the_type_a_frame_gives_is_the_enum_of_its_kind_of_stream() {
     assert!(PacedSlice::new(&[0x07, 0x01, 0x04]).sync_first_is_goaway_unpin());
     // The enums of the request and push streams are not the control one;
     // what they name is known to the compiler.
-    let _: fn(FrameType<Coproduct<RequestFrameType, frunk_core::coproduct::CNil>>) -> Ty = ty;
-    let _: fn(FrameType<Coproduct<PushFrameType, frunk_core::coproduct::CNil>>) -> Ty = ty;
+    let _: fn(FrameType<Sum1<RequestFrameType>>) -> Ty = ty;
+    let _: fn(FrameType<Sum1<PushFrameType>>) -> Ty = ty;
     assert_eq!(
         PacedSlice::new(&[0x01, 0x00]).sync_first_is_headers_unpin(RequestStreamKind),
         (true, true)

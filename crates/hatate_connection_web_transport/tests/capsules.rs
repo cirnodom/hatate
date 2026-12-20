@@ -1,6 +1,6 @@
 //! The capsules of established WebTransport sessions, on the in-memory
 //! layer: the negotiation fields of the request and the response, the
-//! CONNECT stream that the session stops lending once established, its
+//! CONNECT stream that the session lends only after rejection, its
 //! events, closing and draining both ways, the ending of the CONNECT stream
 //! without a capsule, and what a bare peer makes of them and makes them face
 //! (draft-ietf-webtrans-http3-17 §3.2, §3.3, §4.7, §5.4, §6; RFC 9297 §3).
@@ -9,22 +9,26 @@ mod bare_client;
 #[path = "capsules/bare_server.rs"]
 mod bare_server;
 mod common;
+#[path = "capsules/write.rs"]
+mod write;
 
 use std::pin::{Pin, pin};
 
 use bytes::Bytes;
 use common::{
-    End, EstablishedPair, Wt, WtSession, bytes, complete, connect, default_pair, establish,
-    read_response, read_response_head, request_streams, request_streams_with_head, response,
-    write_response,
+    End, EstablishedPair, Shared, Sync, Wt, WtSession, bytes, complete, connect, default_pair,
+    drive, establish, poll, read_response, read_response_head, request_streams,
+    request_streams_with_head, response, write_response,
 };
-use hatate_connection_datagram::SendHttpDatagramError;
+use hatate_connection::RequestStreamRole;
+use hatate_connection_datagram::{DatagramSender, SendHttpDatagramError};
 use hatate_connection_extended_connect::{
     RequestStreamFrame, headers_from_request, headers_from_response, into_request, into_response,
 };
 use hatate_connection_web_transport::{
-    CloseSessionError, FinishSessionError, InactiveSessionError, NextEventError, ReceivedClose,
-    RequestDrainError, Session, SessionEvent, SessionState, TerminatedSessionError,
+    CloseSessionError, FinishSessionError, InactiveSessionError, NextEventError, ReadResponseError,
+    ReceivedClose, RequestDrainError, ResponseHeaders, Session, SessionDriver, SessionEnd,
+    SessionEvent, SessionReader, SessionState, SessionWriter, TerminatedSessionError,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::field::{ReadField as _, SetField as _};
@@ -46,60 +50,96 @@ fn close_session(code: u32, message: &str) -> CloseSession {
     )
 }
 
-/// The next event must carry a WT_CLOSE_SESSION capsule. Return its value.
-fn expect_closed(ends: &[&End<Wt>], session: Pin<&mut WtSession>) -> CloseSession {
-    match complete(ends, session.next_event()) {
+/// Keep a sender borrowed before startup to check termination independently.
+struct Live<R: RequestStreamRole> {
+    driver: SessionDriver<Shared<Wt>, R, Sync>,
+    reader: SessionReader<Shared<Wt>, R, Sync>,
+    writer: SessionWriter<Shared<Wt>, R, Sync>,
+    sender: DatagramSender<Shared<Wt>>,
+}
+
+impl<R: RequestStreamRole> Live<R> {
+    fn new(session: WtSession<R>) -> Self {
+        assert_eq!(session.state(), SessionState::Established);
+        let sender = session.datagram_sender().clone();
+        let running = session.start::<Sync>().unwrap();
+        Self {
+            driver: running.driver,
+            reader: running.reader,
+            writer: running.writer,
+            sender,
+        }
+    }
+
+    fn cancel_wait(&mut self) {
+        let wait = drive(&mut self.driver, self.reader.next_event());
+        assert!(poll(pin!(wait)).is_pending());
+    }
+}
+
+fn expect_closed(ends: &[&End<Wt>], session: &mut Live<impl RequestStreamRole>) -> CloseSession {
+    match complete(
+        ends,
+        drive(&mut session.driver, session.reader.next_event()),
+    ) {
         Ok(SessionEvent::Closed(ReceivedClose::Capsule { value, .. })) => value,
         other => panic!("expected the session to be closed, got {other:?}"),
     }
 }
 
-/// That a session was terminated, as its events find it.
-const TERMINATED: InactiveSessionError = InactiveSessionError::Terminated {
-    source: TerminatedSessionError,
-};
-
-/// That the HTTP datagrams of `session` are no longer sent.
-fn sends_no_datagrams(session: &WtSession) {
+fn sends_no_datagrams(sender: &DatagramSender<Shared<Wt>>) {
     assert_eq!(
-        session.datagram_sender().send(Bytes::from_static(b"late")),
+        sender.send(Bytes::from_static(b"late")),
         Err(SendHttpDatagramError::SendSideClosed)
     );
 }
 
-/// That `session` was terminated: its events, its capsules and the ending
-/// of its CONNECT stream fail, it lends no CONNECT stream, and its datagrams
-/// are no longer sent.
-fn terminated(ends: &[&End<Wt>], mut session: Pin<&mut WtSession>) {
-    inactive(ends, session.as_mut(), TERMINATED);
-    assert!(matches!(
-        complete(ends, session.as_mut().close(&close_session(1, ""))),
-        Err(CloseSessionError::Inactive { source: TERMINATED })
-    ));
-    assert!(matches!(
-        complete(ends, session.as_mut().request_drain()),
-        Err(RequestDrainError::Inactive { source: TERMINATED })
-    ));
+fn not_established<R: RequestStreamRole>(session: WtSession<R>) -> WtSession<R> {
+    let Err(error) = session.start::<Sync>() else {
+        panic!("the session cannot start before a successful final response")
+    };
+    assert_eq!(error.source, InactiveSessionError::NotEstablished);
+    error.session
+}
+
+fn ended_before_start(mut session: Pin<&mut WtSession<impl RequestStreamRole>>, end: SessionEnd) {
+    let reason = TerminatedSessionError { end };
     assert!(matches!(
         session.as_mut().finish(),
-        Err(FinishSessionError::Terminated {
-            source: TerminatedSessionError
-        })
+        Err(FinishSessionError::Terminated { source }) if source == reason
     ));
     assert_eq!(
         session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED),
-        Err(TerminatedSessionError)
+        Err(reason)
     );
     assert!(session.as_mut().connect_stream().is_none());
-    sends_no_datagrams(&session);
+    sends_no_datagrams(session.datagram_sender());
 }
 
-/// Whether the next event of `session` fails as inactive with `which`.
-fn inactive(ends: &[&End<Wt>], session: Pin<&mut WtSession>, which: InactiveSessionError) {
-    match complete(ends, session.next_event()) {
-        Err(NextEventError::Inactive { source }) => assert_eq!(source, which),
-        other => panic!("expected an inactive session, got {other:?}"),
-    }
+fn terminated(ends: &[&End<Wt>], session: &mut Live<impl RequestStreamRole>, end: SessionEnd) {
+    let reason = TerminatedSessionError { end };
+    let inactive = InactiveSessionError::Terminated { source: reason };
+    assert!(matches!(
+        complete(ends, session.reader.next_event()),
+        Err(NextEventError::Inactive { source }) if source == inactive
+    ));
+    assert!(matches!(
+        complete(ends, session.writer.close(&close_session(1, ""))),
+        Err(CloseSessionError::Inactive { source }) if source == inactive
+    ));
+    assert!(matches!(
+        complete(ends, session.writer.request_drain()),
+        Err(RequestDrainError::Inactive { source }) if source == inactive
+    ));
+    assert!(matches!(
+        session.writer.finish(),
+        Err(FinishSessionError::Terminated { source }) if source == reason
+    ));
+    assert_eq!(
+        session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED),
+        Err(reason)
+    );
+    sends_no_datagrams(&session.sender);
 }
 
 #[test]
@@ -125,8 +165,8 @@ fn the_negotiation_fields_go_in_the_request_and_the_response() {
             .collect::<Vec<_>>(),
         ["chat-v2", "chat-v1"]
     );
-    let mut server_session = pin!(Session::declare(streams.server).unwrap());
-    let mut client_session = pin!(Session::declare(streams.client).unwrap());
+    let mut server_session = Session::declare(streams.server).unwrap();
+    let mut client_session = Session::declare(streams.client).unwrap();
 
     // It selects one in its response, which the client reads.
     let mut head = into_response(response(200)).unwrap();
@@ -134,8 +174,8 @@ fn the_negotiation_fields_go_in_the_request_and_the_response() {
         SelectedProtocolKey,
         SelectedProtocol::new(offered.protocols()[1].clone()),
     );
-    write_response(&ends, server_session.as_mut(), headers_from_response(&head));
-    let head = into_response(read_response_head(&ends, client_session.as_mut())).unwrap();
+    write_response(&ends, &mut server_session, headers_from_response(&head));
+    let head = read_response_head(&ends, &mut client_session);
     let selected = head.read_field(SelectedProtocolKey).unwrap().unwrap();
     assert_eq!(selected.protocol().as_str(), "chat-v1");
     assert_eq!(client_session.state(), SessionState::Established);
@@ -143,32 +183,30 @@ fn the_negotiation_fields_go_in_the_request_and_the_response() {
 }
 
 #[test]
-fn the_connect_stream_is_lent_until_the_session_is_established() {
+fn neither_side_lends_the_connect_stream_during_a_successful_handshake() {
+    // A session pinned to inspect the stream cannot then be moved into start.
+    // Exercise the same handshake at each point where it must be hidden.
+    for written in [false, true] {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        let streams = request_streams(&client, &server, connect("/session"));
+        let mut server_session = Session::declare(streams.server).unwrap();
+        let client_session = Session::declare(streams.client).unwrap();
+        if written {
+            write_response(&ends, &mut server_session, response(200));
+        }
+        assert!(pin!(server_session).as_mut().connect_stream().is_none());
+        assert!(pin!(client_session).as_mut().connect_stream().is_none());
+    }
+
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let streams = request_streams(&client, &server, connect("/session"));
-    let mut server_session = pin!(Session::declare(streams.server).unwrap());
-    let mut client_session = pin!(Session::declare(streams.client).unwrap());
-    assert!(server_session.as_mut().connect_stream().is_some());
-    assert!(client_session.as_mut().connect_stream().is_some());
-    // Before it is established, a session has no events and writes no
-    // capsules.
-    inactive(
-        &ends,
-        server_session.as_mut(),
-        InactiveSessionError::NotEstablished,
-    );
-    assert!(complete(&ends, client_session.as_mut().request_drain()).is_err());
-
-    write_response(&ends, server_session.as_mut(), response(200));
-    assert!(server_session.as_mut().connect_stream().is_none());
-    // The client lends it until it read the response.
-    assert!(client_session.as_mut().connect_stream().is_some());
-    assert_eq!(
-        read_response(&client, &server, client_session.as_mut()),
-        200
-    );
-    assert!(client_session.as_mut().connect_stream().is_none());
+    let mut server_session = not_established(Session::declare(streams.server).unwrap());
+    let mut client_session = not_established(Session::declare(streams.client).unwrap());
+    write_response(&ends, &mut server_session, response(200));
+    assert_eq!(read_response(&client, &server, &mut client_session), 200);
+    assert!(pin!(client_session).as_mut().connect_stream().is_none());
 }
 
 #[test]
@@ -176,22 +214,16 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
     let (client, server) = default_pair();
     let ends = [&client, &server];
     let streams = request_streams(&client, &server, connect("/session"));
-    let mut server_session = pin!(Session::declare(streams.server).unwrap());
-    let mut client_session = pin!(Session::declare(streams.client).unwrap());
-    write_response(&ends, server_session.as_mut(), response(404));
-    assert_eq!(
-        read_response(&client, &server, client_session.as_mut()),
-        404
-    );
+    let mut server_session = Session::declare(streams.server).unwrap();
+    let mut client_session = Session::declare(streams.client).unwrap();
+    write_response(&ends, &mut server_session, response(404));
+    assert_eq!(read_response(&client, &server, &mut client_session), 404);
     assert_eq!(server_session.state(), SessionState::Rejected);
 
     // A rejected session has no events; the server writes the rest of the
     // response, and finishes it.
-    inactive(
-        &ends,
-        client_session.as_mut(),
-        InactiveSessionError::NotEstablished,
-    );
+    let mut client_session = pin!(not_established(client_session));
+    let mut server_session = pin!(not_established(server_session));
     let mut stream = server_session.as_mut().connect_stream().unwrap();
     complete(
         &ends,
@@ -203,7 +235,7 @@ fn a_rejected_session_is_finished_after_the_rest_of_the_response() {
     server_session.as_mut().finish().unwrap();
     // It is terminated, and stays rejected.
     assert_eq!(server_session.state(), SessionState::Rejected);
-    terminated(&ends, server_session.as_mut());
+    ended_before_start(server_session.as_mut(), SessionEnd::LocallyClosed);
 
     // The client reads the whole response, to the end of the stream.
     let mut stream = client_session.as_mut().connect_stream().unwrap();
@@ -223,22 +255,32 @@ fn a_declared_session_is_aborted_with_a_code() {
     let ends = [&client, &server];
     let streams = request_streams(&client, &server, connect("/session"));
     let mut server_session = pin!(Session::declare(streams.server).unwrap());
-    let mut client_session = pin!(Session::declare(streams.client).unwrap());
+    let mut client_session = Session::declare(streams.client).unwrap();
     // The server rejects the session without a response.
     server_session
         .as_mut()
         .abort(ErrorCode::H3_REQUEST_REJECTED)
         .unwrap();
     assert_eq!(server_session.state(), SessionState::Declared);
-    terminated(&ends, server_session.as_mut());
+    ended_before_start(
+        server_session.as_mut(),
+        SessionEnd::Aborted {
+            code: ErrorCode::H3_REQUEST_REJECTED,
+        },
+    );
     // The connection no longer keeps it.
     let streams = request_streams(&client, &server, connect("/again"));
-    let mut again = pin!(Session::declare(streams.server).unwrap());
+    let mut again = Session::declare(streams.server).unwrap();
     // The client finds its request reset.
-    let mut stream = client_session.as_mut().connect_stream().unwrap();
-    let frame = complete(&ends, stream.reader.next_frame::<RequestStreamFrame<_>>());
-    assert_eq!(common::reset_code(frame), ErrorCode::H3_REQUEST_REJECTED);
-    write_response(&ends, again.as_mut(), response(200));
+    let read = complete(&ends, client_session.read_response::<ResponseHeaders>());
+    let Err(ReadResponseError::Read { source }) = read else {
+        panic!("expected the response read to fail on reset")
+    };
+    assert_eq!(
+        common::reset_code::<()>(Err(source)),
+        ErrorCode::H3_REQUEST_REJECTED
+    );
+    write_response(&ends, &mut again, response(200));
 }
 
 #[test]
@@ -247,21 +289,18 @@ fn final_responses_204_205_and_206_reject_the_session() {
         let (client, server) = default_pair();
         let ends = [&client, &server];
         let streams = request_streams(&client, &server, connect("/session"));
-        let mut server_session = pin!(Session::declare(streams.server).unwrap());
-        let mut client_session = pin!(Session::declare(streams.client).unwrap());
+        let mut server_session = Session::declare(streams.server).unwrap();
+        let mut client_session = Session::declare(streams.client).unwrap();
         // A server that writes one rejects the session.
-        write_response(&ends, server_session.as_mut(), response(status));
+        write_response(&ends, &mut server_session, response(status));
         assert_eq!(server_session.state(), SessionState::Rejected);
-        sends_no_datagrams(&server_session);
+        sends_no_datagrams(server_session.datagram_sender());
         // A client that reads one finds the session rejected, and aborts
         // it as malformed.
-        assert_eq!(
-            read_response(&client, &server, client_session.as_mut()),
-            status
-        );
+        assert_eq!(read_response(&client, &server, &mut client_session), status);
         assert_eq!(client_session.state(), SessionState::Rejected);
-        sends_no_datagrams(&client_session);
-        client_session
+        sends_no_datagrams(client_session.datagram_sender());
+        pin!(client_session)
             .as_mut()
             .abort(ErrorCode::H3_MESSAGE_ERROR)
             .unwrap();
@@ -270,71 +309,106 @@ fn final_responses_204_205_and_206_reject_the_session() {
     }
 }
 
-/// `closer` closes its session with code 7 and the message "bye", and the
-/// other end gets it: the session is terminated at both ends.
-fn closes(pair: &mut EstablishedPair, closer: Role) {
-    let ends = [&pair.client, &pair.server];
-    let (closing, closed) = match closer {
-        Role::Client => (&mut pair.client_session, &mut pair.server_session),
-        Role::Server => (&mut pair.server_session, &mut pair.client_session),
-    };
-    complete(&ends, closing.as_mut().close(&close_session(7, "bye"))).unwrap();
+/// Either endpoint can close a session.
+fn closes(
+    ends: &[&End<Wt>],
+    closing: WtSession<impl RequestStreamRole>,
+    closed: WtSession<impl RequestStreamRole>,
+) {
+    let mut closing = Live::new(closing);
+    let mut closed = Live::new(closed);
+    complete(
+        ends,
+        drive(
+            &mut closing.driver,
+            closing.writer.close(&close_session(7, "bye")),
+        ),
+    )
+    .unwrap();
     assert_eq!(
-        expect_closed(&ends, closed.as_mut()),
-        close_session(7, "bye")
+        complete(ends, &mut closing.driver),
+        SessionEnd::LocallyClosed
     );
-    for session in [closing, closed] {
-        // Terminated, and still established.
-        assert_eq!(session.state(), SessionState::Established);
-        terminated(&ends, session.as_mut());
-    }
+    assert_eq!(complete(ends, &mut closed.driver), SessionEnd::PeerClosed);
+    // The peer close remains available once, even after the driver returned.
+    let Ok(SessionEvent::Closed(ReceivedClose::Capsule { value, .. })) =
+        complete(ends, closed.reader.next_event())
+    else {
+        panic!("expected the saved peer close")
+    };
+    assert_eq!(value, close_session(7, "bye"));
+    terminated(ends, &mut closing, SessionEnd::LocallyClosed);
+    terminated(ends, &mut closed, SessionEnd::PeerClosed);
 }
 
 #[test]
 fn a_client_closes_the_session_with_a_code_and_a_message() {
-    let mut pair = EstablishedPair::new();
-    closes(&mut pair, Role::Client);
+    let pair = EstablishedPair::new();
+    closes(
+        &[&pair.client, &pair.server],
+        pair.client_session,
+        pair.server_session,
+    );
     // A terminated session is not kept: another is declared, at both ends.
-    let (client_session, server_session) = establish(&pair.client, &pair.server, "/again");
+    let common::Sessions {
+        client_session,
+        server_session,
+    } = establish(&pair.client, &pair.server, "/again");
     assert_eq!(client_session.state(), SessionState::Established);
     assert_eq!(server_session.state(), SessionState::Established);
 }
 
 #[test]
 fn a_server_closes_the_session_with_a_code_and_a_message() {
-    let mut pair = EstablishedPair::new();
-    closes(&mut pair, Role::Server);
+    let pair = EstablishedPair::new();
+    closes(
+        &[&pair.client, &pair.server],
+        pair.server_session,
+        pair.client_session,
+    );
     establish(&pair.client, &pair.server, "/again");
 }
 
 #[test]
 fn drain_is_requested_both_ways_and_the_session_goes_on() {
-    let mut pair = EstablishedPair::new();
+    let pair = EstablishedPair::new();
     let ends = [&pair.client, &pair.server];
-    complete(&ends, pair.client_session.as_mut().request_drain()).unwrap();
-    let event = complete(&ends, pair.server_session.as_mut().next_event()).unwrap();
-    assert!(matches!(event, SessionEvent::DrainRequested(_)));
-    complete(&ends, pair.server_session.as_mut().request_drain()).unwrap();
-    complete(&ends, pair.server_session.as_mut().request_drain()).unwrap();
+    let receiver = pair.server_session.datagram_receiver().clone();
+    let mut client = Live::new(pair.client_session);
+    let mut server = Live::new(pair.server_session);
+    complete(
+        &ends,
+        drive(&mut client.driver, client.writer.request_drain()),
+    )
+    .unwrap();
+    assert!(matches!(
+        complete(&ends, drive(&mut server.driver, server.reader.next_event())).unwrap(),
+        SessionEvent::DrainRequested(_)
+    ));
     for _ in 0..2 {
-        let event = complete(&ends, pair.client_session.as_mut().next_event()).unwrap();
-        assert!(matches!(event, SessionEvent::DrainRequested(_)));
+        complete(
+            &ends,
+            drive(&mut server.driver, server.writer.request_drain()),
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            complete(&ends, drive(&mut client.driver, client.reader.next_event())).unwrap(),
+            SessionEvent::DrainRequested(_)
+        ));
     }
 
-    // The session goes on: datagrams, then a close.
-    pair.client_session
-        .datagram_sender()
-        .send(Bytes::from_static(b"still"))
-        .unwrap();
-    let received = complete(&ends, pair.server_session.datagram_receiver().receive()).unwrap();
+    client.sender.send(Bytes::from_static(b"still")).unwrap();
+    let received = complete(&ends, receiver.receive()).unwrap();
     assert_eq!(bytes(received), b"still");
     complete(
         &ends,
-        pair.server_session.as_mut().close(&close_session(0, "")),
+        drive(
+            &mut server.driver,
+            server.writer.close(&close_session(0, "")),
+        ),
     )
     .unwrap();
-    assert_eq!(
-        expect_closed(&ends, pair.client_session.as_mut()),
-        close_session(0, "")
-    );
+    assert_eq!(expect_closed(&ends, &mut client), close_session(0, ""));
 }

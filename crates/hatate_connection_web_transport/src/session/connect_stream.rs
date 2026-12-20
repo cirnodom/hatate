@@ -5,7 +5,7 @@ use core::pin::Pin;
 use hatate_connection::{
     BuildHeaders, ConnectionHandle, Data, DataFrameWriter, DataPayload, DataStream,
     DataStreamReader, DecoderOrigins, DecoderOriginsOf, ReadRequestStreamError, ReceiveFrame,
-    ReceivedFieldLine, ReceivedStart, RequestStreamWriter, SharedConnection,
+    ReceivedFieldLine, ReceivedStart, RequestStreamRole, RequestStreamWriter, SharedConnection,
     WriteRequestStreamError,
     frame::{IntoHeaders, WriteFrame},
     protocol::{ReadRequest, Selected, SendRequest},
@@ -20,15 +20,13 @@ type StartOf<'a, R, S> = ReceivedStart<R, MetadataOf<S>, LineOf<S>, &'a Metadata
 
 /// The receiving end lent by [`Session::connect_stream`](super::Session::connect_stream).
 ///
-/// A client reads the response here, including any informational responses.
-/// After a rejection it can read the rest of the response as frames or as a
-/// data stream. Release both handles when a successful response establishes
-/// the session.
-pub struct ConnectStreamReader<'a, S: WebTransportConnection>(
-    pub(super) Pin<&'a mut DataStreamReader<S>>,
+/// A client can read the rest of a rejection as frames or as a data
+/// stream. The session has already read the final response head.
+pub struct ConnectStreamReader<'a, S: WebTransportConnection, R: RequestStreamRole>(
+    pub(super) Pin<&'a mut DataStreamReader<S, R>>,
 );
 
-impl<S: WebTransportConnection> ConnectStreamReader<'_, S> {
+impl<S: WebTransportConnection, R: RequestStreamRole> ConnectStreamReader<'_, S, R> {
     /// The identifier of the CONNECT stream.
     pub fn id(&self) -> StreamId {
         self.0.id()
@@ -70,14 +68,14 @@ impl<S: WebTransportConnection> ConnectStreamReader<'_, S> {
 
 /// The sending end lent by [`Session::connect_stream`](super::Session::connect_stream).
 ///
-/// A server writes the response here. Release both handles when it
-/// establishes the session. Use [`Session::finish`](super::Session::finish)
-/// or [`Session::abort`](super::Session::abort) to end the CONNECT stream.
-pub struct ConnectStreamWriter<'a, S: WebTransportConnection>(
-    pub(super) &'a mut RequestStreamWriter<S>,
+/// A server can write the content and trailers of its rejection. Use
+/// [`Session::finish`](super::Session::finish) or
+/// [`Session::abort`](super::Session::abort) to end the CONNECT stream.
+pub struct ConnectStreamWriter<'a, S: WebTransportConnection, R: RequestStreamRole>(
+    pub(super) &'a mut RequestStreamWriter<S, R>,
 );
 
-impl<S: WebTransportConnection> ConnectStreamWriter<'_, S> {
+impl<S: WebTransportConnection, R: RequestStreamRole> ConnectStreamWriter<'_, S, R> {
     /// The identifier of the CONNECT stream.
     pub const fn id(&self) -> StreamId {
         self.0.id()

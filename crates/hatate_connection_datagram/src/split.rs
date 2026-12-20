@@ -5,7 +5,8 @@ use hatate_connection::{
     BuildHeaders, ConnectionHandle, ConnectionLoan, Data, DataFrameWriter, DataPayload,
     DataStreamReader, DecoderOrigins, DecoderOriginsOf, FinishRequestStreamError, LayerOf,
     ReadRequestStreamError, ReceiveFrame, ReceivedFieldLine, ReceivedStart, ReleasedReceiveStream,
-    RequestStreamReader, RequestStreamWriter, SharedConnection, WriteRequestStreamError,
+    RequestStreamReader, RequestStreamRole, RequestStreamWriter, SharedConnection,
+    WriteRequestStreamError,
     frame::{IntoHeaders, WriteFrame},
     protocol::{ReadRequest, Selected, SendRequest, StreamSide},
     quic::{Metadata, QuicLayer, ReceiveError, SendError, StreamId},
@@ -99,6 +100,8 @@ fn attach<S: DatagramConnection>(
     });
 }
 
+type ReuniteResult<T, D> = Result<T, ReuniteDatagramsError<T, D>>;
+
 type Meta<S> = Metadata<LayerOf<<S as SharedConnection>::Choices>>;
 type LineOf<S> =
     <DecoderOriginsOf<<S as SharedConnection>::Choices> as DecoderOrigins<Meta<S>>>::Line;
@@ -108,7 +111,7 @@ type ReadResult<S, F> = Result<
     ReadRequestStreamError<ReceiveError<LayerOf<<S as SharedConnection>::Choices>>>,
 >;
 
-impl<S: DatagramConnection> SplitStream<RequestStreamReader<S>> {
+impl<S: DatagramConnection, R: RequestStreamRole> SplitStream<RequestStreamReader<S, R>> {
     /// Reunites this reader with a receiver for the same request.
     /// Other receivers keep sharing the same queue.
     ///
@@ -123,10 +126,7 @@ impl<S: DatagramConnection> SplitStream<RequestStreamReader<S>> {
     pub fn reunite(
         self,
         datagrams: DatagramReceiver<S>,
-    ) -> Result<
-        RequestStreamReader<S>,
-        ReuniteDatagramsError<RequestStreamReader<S>, DatagramReceiver<S>>,
-    > {
+    ) -> ReuniteResult<RequestStreamReader<S, R>, DatagramReceiver<S>> {
         if !self.origin.matches(&datagrams.share) {
             return Err(ReuniteDatagramsError {
                 parts: DatagramParts {
@@ -179,7 +179,7 @@ impl<S: DatagramConnection> SplitStream<RequestStreamReader<S>> {
     }
 
     /// Consumes this end to read DATA payloads as one data stream.
-    pub fn into_data_stream_reader(self) -> DataStreamReader<S> {
+    pub fn into_data_stream_reader(self) -> DataStreamReader<S, R> {
         self.end.into_data_stream_reader()
     }
 
@@ -191,7 +191,7 @@ impl<S: DatagramConnection> SplitStream<RequestStreamReader<S>> {
     }
 }
 
-impl<S: DatagramConnection> SplitStream<RequestStreamWriter<S>> {
+impl<S: DatagramConnection, R: RequestStreamRole> SplitStream<RequestStreamWriter<S, R>> {
     /// Reunites this writer with a sender for the same request. All
     /// existing senders keep their shares.
     ///
@@ -201,10 +201,7 @@ impl<S: DatagramConnection> SplitStream<RequestStreamWriter<S>> {
     pub fn reunite(
         self,
         datagrams: DatagramSender<S>,
-    ) -> Result<
-        RequestStreamWriter<S>,
-        ReuniteDatagramsError<RequestStreamWriter<S>, DatagramSender<S>>,
-    > {
+    ) -> ReuniteResult<RequestStreamWriter<S, R>, DatagramSender<S>> {
         if !self.origin.matches(&datagrams.share) {
             return Err(ReuniteDatagramsError {
                 parts: DatagramParts {

@@ -4,12 +4,11 @@
 //! rejection by the final response (draft-ietf-webtrans-http3-17 §3).
 mod common;
 
-use std::pin::pin;
-
 use bytes::Bytes;
 use common::{
     CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, default_pair, get,
     pair, read_response, request_streams, reset_code, response, settle, wire_connect,
+    write_response,
 };
 use hatate_connection::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
@@ -79,27 +78,15 @@ fn sessions_and_datagrams_can_be_borrowed_together_with_datagrams_last() {
 fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server, connect("/session"));
-    let mut server_session = pin!(Session::declare(streams.server).unwrap());
-    let mut client_session = pin!(Session::declare(streams.client).unwrap());
+    let mut server_session = Session::declare(streams.server).unwrap();
+    let mut client_session = Session::declare(streams.client).unwrap();
     assert_eq!(server_session.id(), client_session.id());
     assert_eq!(server_session.state(), SessionState::Declared);
     assert_eq!(client_session.state(), SessionState::Declared);
 
-    complete(
-        &[&client, &server],
-        server_session
-            .as_mut()
-            .connect_stream()
-            .unwrap()
-            .writer
-            .write_headers(response(200)),
-    )
-    .unwrap();
+    write_response(&[&client, &server], &mut server_session, response(200));
     assert_eq!(server_session.state(), SessionState::Established);
-    assert_eq!(
-        read_response(&client, &server, client_session.as_mut()),
-        200
-    );
+    assert_eq!(read_response(&client, &server, &mut client_session), 200);
     assert_eq!(client_session.state(), SessionState::Established);
 
     // The HTTP datagrams of the session go both ways.
@@ -130,8 +117,8 @@ fn both_roles_declare_and_a_2xx_response_establishes_the_session() {
 fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams() {
     let (client, server) = default_pair();
     let streams = request_streams(&client, &server, connect("/session"));
-    let mut server_session = pin!(Session::declare(streams.server).unwrap());
-    let mut client_session = pin!(Session::declare(streams.client).unwrap());
+    let mut server_session = Session::declare(streams.server).unwrap();
+    let mut client_session = Session::declare(streams.client).unwrap();
     // A datagram the client sends before the response waits for the
     // server's session.
     client_session
@@ -140,16 +127,7 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
         .unwrap();
     settle(&client, &server);
 
-    complete(
-        &[&client, &server],
-        server_session
-            .as_mut()
-            .connect_stream()
-            .unwrap()
-            .writer
-            .write_headers(response(404)),
-    )
-    .unwrap();
+    write_response(&[&client, &server], &mut server_session, response(404));
     assert_eq!(server_session.state(), SessionState::Rejected);
     assert!(
         complete(
@@ -165,10 +143,7 @@ fn a_final_response_other_than_2xx_rejects_the_session_and_drops_its_datagrams()
         Err(SendHttpDatagramError::SendSideClosed)
     );
 
-    assert_eq!(
-        read_response(&client, &server, client_session.as_mut()),
-        404
-    );
+    assert_eq!(read_response(&client, &server, &mut client_session), 404);
     assert_eq!(client_session.state(), SessionState::Rejected);
     assert_eq!(
         client_session

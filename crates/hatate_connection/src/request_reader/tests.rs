@@ -26,7 +26,7 @@ use sakuya_var_int::VarInt;
 
 use super::*;
 use crate::{
-    ConnectionDriver, Headers, LayerChoices, PseudoHeaders, RequestPseudoHeaders,
+    ConnectionDriver, Headers, LayerChoices, PseudoHeaders, RequestPseudoHeaders, Server,
     SharedConnectionDriver,
     codeless::CodelessReceiveStream,
     error::{ConnectionEnd, ConnectionError, FrameOrderError},
@@ -38,10 +38,10 @@ use crate::{
         MemorySendStream, memory_layers,
     },
 };
-use crate::{codeless::StoppedOnDrop, method_slot::MethodSlot};
+use crate::{codeless::StoppedOnDrop, request_record::RequestRecord};
 
 pub(crate) type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer>>>>;
-pub(crate) type Reader = RequestStreamReader<Shared>;
+pub(crate) type Reader<R> = RequestStreamReader<Shared, R>;
 /// The failure of a read of a request stream on the in-memory layer.
 pub(crate) type ReadError = ReadRequestStreamError<MemoryReadError>;
 
@@ -154,21 +154,25 @@ impl Rig {
 
     /// A reader of an endpoint in `role` on a request stream the peer
     /// opened.
-    pub(crate) fn reader(&mut self, role: Role, opened: Opened) -> (Reader, MemorySendStream) {
-        self.reader_sharing(role, opened, None)
+    pub(crate) fn reader<R: RequestStreamRole>(
+        &mut self,
+        role: R,
+        opened: Opened,
+    ) -> (Reader<R>, MemorySendStream) {
+        self.reader_sharing(role, opened, RequestRecord::new())
     }
 
     /// A reader as [`reader`](Self::reader), that shares the method of the
     /// request through `slot`, if given.
-    pub(crate) fn reader_sharing(
+    pub(crate) fn reader_sharing<R: RequestStreamRole>(
         &mut self,
-        role: Role,
+        role: R,
         opened: Opened,
-        slot: Option<MethodSlot>,
-    ) -> (Reader, MemorySendStream) {
+        slot: RequestRecord,
+    ) -> (Reader<R>, MemorySendStream) {
         let Opened { peer_send, receive } = opened;
         let id = receive.stream_id();
-        let on_drop = stop_on_drop(role);
+        let on_drop = stop_on_drop(R::ROLE);
         let mut io = Poisonable::new(StoppedOnDrop::new(
             CodelessReceiveStream::new(receive),
             on_drop,
@@ -176,7 +180,7 @@ impl Rig {
         let mut start = Box::pin(RequestFrames::<LayerChoices<MemoryLayer>>::read::<
             OnReceiver,
             _,
-        >(&mut io, role));
+        >(&mut io, R::ROLE));
         let state = loop {
             self.settle();
             if let Poll::Ready(read) = poll(&mut start) {
@@ -186,45 +190,45 @@ impl Rig {
         drop(start);
         let frames =
             RequestFrames::<LayerChoices<MemoryLayer>>::from_parts(FrameStreamParts { io, state });
-        let reader = Reader::new(self.shared.clone(), id, role, frames);
-        let reader = match slot {
-            Some(slot) => reader.with_method_slot(slot),
-            None => reader,
-        };
+        let reader = Reader::new(self.shared.clone(), id, role, frames, slot);
         (reader, peer_send)
     }
 
     /// A reader of `role` on a stream with `bytes` written to it.
-    pub(crate) fn reader_on(&mut self, role: Role, bytes: &[u8]) -> (Reader, MemorySendStream) {
+    pub(crate) fn reader_on<R: RequestStreamRole>(
+        &mut self,
+        role: R,
+        bytes: &[u8],
+    ) -> (Reader<R>, MemorySendStream) {
         let opened = self.open(bytes);
         self.reader(role, opened)
     }
 
     /// A reader of `role` that has read nothing of a stream with `bytes`
     /// written to it.
-    pub(crate) fn unread_reader_on(
+    pub(crate) fn unread_reader_on<R: RequestStreamRole>(
         &mut self,
-        role: Role,
+        role: R,
         bytes: &[u8],
-    ) -> (Reader, MemorySendStream) {
+    ) -> (Reader<R>, MemorySendStream) {
         let Opened { peer_send, receive } = self.open(bytes);
         let id = receive.stream_id();
         (
-            Reader::unread(self.shared.clone(), id, role, receive),
+            Reader::unread(self.shared.clone(), id, role, receive, RequestRecord::new()),
             peer_send,
         )
     }
 
     /// A reader of `role` on a stream with `bytes` written to it, that shares
     /// the method of the request through `slot`.
-    pub(crate) fn reader_on_sharing(
+    pub(crate) fn reader_on_sharing<R: RequestStreamRole>(
         &mut self,
-        role: Role,
+        role: R,
         bytes: &[u8],
-        slot: &MethodSlot,
-    ) -> (Reader, MemorySendStream) {
+        slot: &RequestRecord,
+    ) -> (Reader<R>, MemorySendStream) {
         let opened = self.open(bytes);
-        self.reader_sharing(role, opened, Some(slot.clone()))
+        self.reader_sharing(role, opened, slot.clone())
     }
 
     /// Runs `future` until it completes, with the connection polled in
@@ -274,7 +278,9 @@ pub(crate) enum Seen {
 }
 
 /// Reads the next frame, a DATA frame to its end.
-pub(crate) async fn read_frame(reader: &mut Reader) -> Result<Seen, ReadError> {
+pub(crate) async fn read_frame<R: RequestStreamRole>(
+    reader: &mut Reader<R>,
+) -> Result<Seen, ReadError> {
     match reader.next_frame::<RequestStreamFrame<_>>().await? {
         Some(RequestStreamFrame::Headers(headers)) => Ok(Seen::Headers(headers)),
         Some(RequestStreamFrame::Data(Data(mut payload))) => {

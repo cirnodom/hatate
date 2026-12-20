@@ -432,8 +432,8 @@ fn aborted_after_the_response() -> (
     MemoryLayer,
     Shared,
     hatate_connection::test_support::MemoryBidirectionalStream,
-    hatate_connection::RequestStreamReader<Shared>,
-    hatate_connection::RequestStreamWriter<Shared>,
+    hatate_connection::RequestStreamReader<Shared, hatate_connection::Server>,
+    hatate_connection::RequestStreamWriter<Shared, hatate_connection::Server>,
 ) {
     let (client, shared) = server(Config::default());
     let opened = open_request(&client);

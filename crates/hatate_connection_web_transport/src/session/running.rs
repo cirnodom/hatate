@@ -1,0 +1,309 @@
+//! The three entry points of an established session.
+use super::{
+    ConnectReader, ConnectWriter, InactiveSessionError, MetadataOf, NextEventError, ReceiveErrorOf,
+    ReceivedClose, Session, SessionEnd, TerminatedSessionError, WebTransportConnection,
+    event::Progress, forget,
+};
+use core::{
+    fmt,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+use hatate_connection::{RequestStreamReader, RequestStreamRole};
+use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
+use hatate_wire::error_code::ErrorCode;
+use hatate_wire_web_transport::WT_SESSION_GONE;
+use iku_capsule::CapsuleHeader;
+use nitori_sync::{SharedState as _, Synchronization};
+use snafu::Snafu;
+
+mod tree;
+use tree::Resident;
+
+/// The three owners of an established session. Poll the driver until it
+/// returns, even when neither application direction currently needs work.
+pub struct RunningSession<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization,
+> {
+    /// Drives the CONNECT stream between transfers to the application.
+    pub driver: SessionDriver<S, R, Y>,
+    /// Receives events in order, one at a time.
+    pub reader: SessionReader<S, R, Y>,
+    /// Sends one capsule at a time.
+    pub writer: SessionWriter<S, R, Y>,
+}
+
+/// The single resident driver of an established session.
+#[must_use = "the CONNECT stream needs its session driver to be polled"]
+pub struct SessionDriver<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization,
+>(Shared<S, R, Y>);
+/// The application reader of an established session.
+pub struct SessionReader<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization,
+>(pub(super) Shared<S, R, Y>);
+/// The application writer of an established session.
+pub struct SessionWriter<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization,
+>(pub(super) Shared<S, R, Y>);
+
+/// Why the original session could not be started.
+#[derive(Snafu)]
+#[snafu(display("could not start the WebTransport session"))]
+pub struct StartSessionError<S: WebTransportConnection, R: RequestStreamRole> {
+    /// The intact session, including all handshake progress.
+    pub session: Session<S, R>,
+    /// The session is not established or it is already terminated.
+    pub source: InactiveSessionError,
+}
+impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for StartSessionError<S, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartSessionError")
+            .field("stream", &self.session.id())
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
+    /// Installs the CONNECT stream in its own driver. The three entries
+    /// use the same synchronization family, selected by the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session unchanged if it has not been established or
+    /// has been terminated.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the caller takes back the original session without allocating on failure"
+    )]
+    pub fn start<Y: Synchronization>(
+        self,
+    ) -> Result<RunningSession<S, R, Y>, StartSessionError<S, R>> {
+        if let Err(source) = self.check_active() {
+            return Err(StartSessionError {
+                session: self,
+                source,
+            });
+        }
+        let ConnectReader::Handshake {
+            reader: Some(reader),
+        } = self.reader
+        else {
+            unreachable!("only a rejected session can have lent its body")
+        };
+        let work = Work {
+            reader,
+            writer: self.writer,
+            delivery: self.datagram_receiver,
+            _sender: self.datagram_sender,
+            life: Life::Live,
+            read: ReadTurn::Driver,
+            unread: 0,
+            resident: None,
+            reading: None,
+            writing: None,
+        };
+        let shared = Y::share(State::Running(Resident::new(work)));
+        Ok(RunningSession {
+            driver: SessionDriver(Shared(shared.clone())),
+            reader: SessionReader(Shared(shared.clone())),
+            writer: SessionWriter(Shared(shared)),
+        })
+    }
+}
+
+// The stream ends stay together. The resident call, not this component,
+// holds the pinned operation that may be part way through a DATA header.
+pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
+    pub(super) reader: RequestStreamReader<S, R>,
+    pub(super) writer: ConnectWriter<S, R>,
+    delivery: DeferredDatagrams<S>,
+    _sender: DatagramSender<S>,
+    pub(super) life: Life<S>,
+    pub(super) read: ReadTurn<MetadataOf<S>>,
+    pub(super) unread: u64,
+    pub(super) resident: Option<Waker>,
+    pub(super) reading: Option<Waker>,
+    pub(super) writing: Option<Waker>,
+}
+
+pub(super) enum ReadTurn<M> {
+    Driver,
+    Offered(CapsuleHeader<M>),
+    Drain(CapsuleHeader<M>),
+    // A blocked application read can ask the resident for the next frame.
+    Taken { next: Option<Waker> },
+}
+
+pub(super) enum Life<S: WebTransportConnection> {
+    Live,
+    LocalClose,
+    PeerClose,
+    Done(Outcome<S>),
+}
+
+// Only the reader takes a detail, once. The cause stays for everyone.
+pub(super) enum Outcome<S: WebTransportConnection> {
+    Closed(ReceivedClose<MetadataOf<S>>),
+    Failure(NextEventError<ReceiveErrorOf<S>>),
+    End(SessionEnd),
+}
+impl<S: WebTransportConnection> Outcome<S> {
+    pub(super) fn end(&self) -> SessionEnd {
+        match self {
+            Self::Closed(_) => SessionEnd::PeerClosed,
+            Self::Failure(_) => SessionEnd::ReadFailed,
+            Self::End(end) => *end,
+        }
+    }
+    pub(super) fn take(&mut self) -> Self {
+        let end = self.end();
+        core::mem::replace(self, Self::End(end))
+    }
+}
+pub(super) fn wake(slot: &mut Option<Waker>) {
+    if let Some(w) = slot.take() {
+        w.wake();
+    }
+}
+impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
+    pub(super) fn end(&self) -> Option<SessionEnd> {
+        match &self.life {
+            Life::Live => None,
+            Life::PeerClose => Some(SessionEnd::PeerClosed),
+            Life::LocalClose => Some(SessionEnd::LocallyClosed),
+            Life::Done(out) => Some(out.end()),
+        }
+    }
+    pub(super) fn close_directions(&mut self) {
+        if matches!(self.life, Life::Live) {
+            forget(&self.delivery, self.reader.id());
+        }
+    }
+    pub(super) fn done(&mut self, result: Outcome<S>) {
+        self.life = Life::Done(result);
+        if let ReadTurn::Taken { next } = &mut self.read {
+            wake(next);
+        }
+        wake(&mut self.reading);
+        wake(&mut self.writing);
+        wake(&mut self.resident);
+    }
+    pub(super) fn interrupt(&mut self, result: Outcome<S>, code: ErrorCode) {
+        self.close_directions();
+        self.reader.stop_sending(code);
+        self.writer.reset(code);
+        self.done(result);
+    }
+}
+
+enum State<S: WebTransportConnection + 'static, R: RequestStreamRole> {
+    Running(Resident<S, R>),
+    Ended(Outcome<S>),
+}
+pub(super) struct Shared<
+    S: WebTransportConnection + 'static,
+    R: RequestStreamRole,
+    Y: Synchronization,
+>(Y::SharedState<State<S, R>>);
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
+    Shared<S, R, Y>
+{
+    pub(super) fn visit<T>(
+        &self,
+        action: impl FnOnce(&mut Work<S, R>) -> T,
+    ) -> Result<T, TerminatedSessionError> {
+        self.0.with(|state| {
+            state
+                .visit(action)
+                .map_err(|out| TerminatedSessionError { end: out.end() })
+        })
+    }
+    pub(super) fn read<T>(
+        &self,
+        action: impl FnOnce(&mut Work<S, R>) -> T,
+        last: impl FnOnce(&mut Outcome<S>) -> T,
+    ) -> T {
+        self.0
+            .with(|state| state.visit(action).unwrap_or_else(last))
+    }
+}
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
+    // Never return a borrow into the tree. Transfer the single result to
+    // the outside before dropping the tree and both of its stream ends.
+    fn visit<T>(
+        &mut self,
+        action: impl FnOnce(&mut Work<S, R>) -> T,
+    ) -> Result<T, &mut Outcome<S>> {
+        if let Self::Running(driver) = self {
+            let result = driver.lend(|work| {
+                let value = action(work);
+                let finished = match &mut work.life {
+                    Life::Done(out) if !work.writer.polling() => Some(out.take()),
+                    _ => None,
+                };
+                (value, finished)
+            });
+            if let Some((value, done)) = result {
+                if let Some(out) = done {
+                    *self = Self::Ended(out);
+                }
+                return Ok(value);
+            }
+            // The root has no removal requests. Its only other exit is
+            // the driver's recovery after unwinding through an operation.
+            *self = Self::Ended(Outcome::End(SessionEnd::DriverDropped));
+        }
+        let Self::Ended(out) = self else {
+            unreachable!("the only running arm returned above")
+        };
+        Err(out)
+    }
+}
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Future
+    for SessionDriver<S, R, Y>
+{
+    type Output = SessionEnd;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.0.with(|state| {
+            if let State::Running(driver) = state {
+                driver.advance(cx);
+                let _ = state.visit(|work| {
+                    if matches!(work.life, Life::Done(_)) && work.writer.polling() {
+                        // The internal read call has completed. Its waker no
+                        // longer drives the task still awaiting this writer.
+                        work.resident = Some(cx.waker().clone());
+                    }
+                });
+            }
+            match state {
+                State::Running(_) => Poll::Pending,
+                State::Ended(out) => Poll::Ready(out.end()),
+            }
+        })
+    }
+}
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+    for SessionDriver<S, R, Y>
+{
+    fn drop(&mut self) {
+        let _ = self.0.visit(|work| {
+            // A completed read may still be waiting for the writer to return
+            // from an application poll. Preserve its result and FIN or reset.
+            if !matches!(work.life, Life::Done(_)) {
+                work.interrupt(Outcome::End(SessionEnd::DriverDropped), WT_SESSION_GONE);
+            }
+        });
+    }
+}
