@@ -2,12 +2,17 @@
 use core::future::{Future, poll_fn};
 
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamReader,
+    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamReader,
+    protocol::StreamSide,
     quic::{DatagramLayer, StreamId},
 };
 use nitori_driver::nitori_hetero::list_pat;
 
-use crate::connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams};
+use crate::{
+    DatagramParts, SplitDatagramsError,
+    connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams},
+    ownership::{Acquisition, Share},
+};
 
 /// Takes the receiver of HTTP datagrams of a request stream from its reader.
 pub trait DatagramReceiveExt<S: DatagramConnection> {
@@ -22,28 +27,71 @@ pub trait DatagramReceiveExt<S: DatagramConnection> {
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     fn datagram_receiver(&self) -> Result<DatagramReceiver<S>, NoDatagramSemanticsError>;
+
+    /// Separates this reader from the right to receive HTTP datagrams.
+    /// The returned stream continues at the same position. A successful
+    /// split declares datagram semantics, just like [`Self::datagram_receiver`].
+    /// Any receivers already taken keep sharing the same queue.
+    ///
+    /// # Errors
+    ///
+    /// [`SplitDatagramsError`] returns the original reader if the final
+    /// response was reached without datagram semantics.
+    fn split_datagrams(
+        self,
+    ) -> Result<DatagramParts<Self, DatagramReceiver<S>>, SplitDatagramsError<Self>>
+    where
+        Self: Sized;
 }
 
 impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
     fn datagram_receiver(&self) -> Result<DatagramReceiver<S>, NoDatagramSemanticsError> {
-        let connection = self.connection_handle();
-        let stream = self.id();
-        lend_datagrams(connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
-                datagrams.declare(stream)?;
-                datagrams.receiver_held(stream);
-                Ok(())
-            }
-            ConnectionLoan::Ended(ended) => {
-                ended.kept.declare(stream)?;
-                ended.kept.receiver_held(stream);
-                Ok(())
-            }
+        DatagramReceiver::acquire(self, Acquisition::Copy)
+    }
+
+    fn split_datagrams(
+        self,
+    ) -> Result<DatagramParts<Self, DatagramReceiver<S>>, SplitDatagramsError<Self>> {
+        match DatagramReceiver::acquire(&self, Acquisition::Split) {
+            Ok(receiver) => Ok(DatagramParts::new(self, receiver.share.origin(), receiver)),
+            Err(source) => Err(SplitDatagramsError { end: self, source }),
+        }
+    }
+}
+
+impl<S: DatagramConnection> DatagramReceiver<S> {
+    fn acquire(
+        reader: &RequestStreamReader<S>,
+        how: Acquisition,
+    ) -> Result<Self, NoDatagramSemanticsError> {
+        let connection = reader.connection_handle();
+        let stream = reader.id();
+        let share = lend_datagrams(connection, |loan| -> Result<_, NoDatagramSemanticsError> {
+            let attached = match loan {
+                ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
+                    datagrams.declare(stream)?;
+                    datagrams.receiver_held(stream);
+                    datagrams.attached(stream)
+                }
+                ConnectionLoan::Ended(ended) => {
+                    ended.kept.declare(stream)?;
+                    ended.kept.receiver_held(stream);
+                    ended.kept.attached(stream)
+                }
+            };
+            Ok(Share::acquire(attached, StreamSide::Receive, how))
         })?;
-        Ok(DatagramReceiver {
+        Ok(Self {
             connection: connection.clone(),
             stream,
+            share,
         })
+    }
+}
+
+impl<S: DatagramConnection> IsExclusive for DatagramReceiver<S> {
+    fn is_exclusive(&self) -> bool {
+        self.share.is_exclusive()
     }
 }
 
@@ -60,6 +108,7 @@ impl<S: DatagramConnection> DatagramReceiveExt<S> for RequestStreamReader<S> {
 ///
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub struct DatagramReceiver<S: DatagramConnection> {
+    pub(crate) share: Share,
     connection: ConnectionHandle<S>,
     stream: StreamId,
 }
@@ -76,6 +125,7 @@ impl<S: DatagramConnection> Clone for DatagramReceiver<S> {
             }
         });
         Self {
+            share: self.share.clone(),
             connection: self.connection.clone(),
             stream,
         }

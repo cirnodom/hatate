@@ -4,6 +4,8 @@
 //! for datagrams without semantics (RFC 9297 §2).
 #[path = "datagrams/semantics.rs"]
 mod semantics;
+#[path = "datagrams/split.rs"]
+mod split;
 
 use std::{
     cell::{Cell, RefCell},

@@ -2,8 +2,9 @@
 //! why one could not be sent ([`SendHttpDatagramError`]).
 use bytes::{Bytes, BytesMut};
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamWriter,
+    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamWriter,
     error::ConnectionEndedError,
+    protocol::StreamSide,
     quic::{DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError, StreamId},
 };
 use hatate_wire_datagram::{Datagram, QuarterStreamId, write_datagram};
@@ -11,7 +12,11 @@ use nitori_driver::nitori_hetero::list_pat;
 use sakuya_var_int::VarIntField;
 use snafu::{ResultExt as _, Snafu};
 
-use crate::connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams};
+use crate::{
+    DatagramParts, SplitDatagramsError,
+    connection::{DatagramConnection, NoDatagramSemanticsError, lend_datagrams},
+    ownership::{Acquisition, Share},
+};
 
 /// Takes the sender of HTTP datagrams of a request stream from its writer.
 pub trait DatagramSendExt<S: DatagramConnection> {
@@ -26,23 +31,68 @@ pub trait DatagramSendExt<S: DatagramConnection> {
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError>;
+
+    /// Separates this writer from the right to send HTTP datagrams.
+    /// A successful split declares datagram semantics, just like
+    /// [`Self::datagram_sender`]. Existing senders keep working until the
+    /// sending side closes.
+    ///
+    /// # Errors
+    ///
+    /// [`SplitDatagramsError`] returns the original writer if the final
+    /// response was reached without datagram semantics.
+    fn split_datagrams(
+        self,
+    ) -> Result<DatagramParts<Self, DatagramSender<S>>, SplitDatagramsError<Self>>
+    where
+        Self: Sized;
 }
 
 impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
     fn datagram_sender(&self) -> Result<DatagramSender<S>, NoDatagramSemanticsError> {
-        let connection = self.connection_handle();
-        let stream = self.id();
-        let layer = lend_datagrams(connection, |loan| match loan {
-            ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
-                datagrams.declare(stream)?;
-                Ok(Some(datagrams.layer().clone()))
-            }
-            ConnectionLoan::Ended(ended) => {
-                ended.kept.declare(stream)?;
-                Ok(None)
-            }
-        })?;
+        DatagramSender::acquire(self, Acquisition::Copy)
+    }
+
+    fn split_datagrams(
+        self,
+    ) -> Result<DatagramParts<Self, DatagramSender<S>>, SplitDatagramsError<Self>> {
+        match DatagramSender::acquire(&self, Acquisition::Split) {
+            Ok(sender) => Ok(DatagramParts::new(self, sender.share.origin(), sender)),
+            Err(source) => Err(SplitDatagramsError { end: self, source }),
+        }
+    }
+}
+
+impl<S: DatagramConnection> IsExclusive for DatagramSender<S> {
+    fn is_exclusive(&self) -> bool {
+        self.share.is_exclusive()
+    }
+}
+
+impl<S: DatagramConnection> DatagramSender<S> {
+    fn acquire(
+        writer: &RequestStreamWriter<S>,
+        how: Acquisition,
+    ) -> Result<Self, NoDatagramSemanticsError> {
+        let connection = writer.connection_handle();
+        let stream = writer.id();
+        let (layer, share) =
+            lend_datagrams(connection, |loan| -> Result<_, NoDatagramSemanticsError> {
+                let (layer, attached) = match loan {
+                    ConnectionLoan::Live(list_pat![datagrams, _, _]) => {
+                        datagrams.declare(stream)?;
+                        (Some(datagrams.layer().clone()), datagrams.attached(stream))
+                    }
+                    ConnectionLoan::Ended(ended) => {
+                        ended.kept.declare(stream)?;
+                        (None, ended.kept.attached(stream))
+                    }
+                };
+                let share = Share::acquire(attached, StreamSide::Send, how);
+                Ok((layer, share))
+            })?;
         Ok(DatagramSender {
+            share,
             connection: connection.clone(),
             stream,
             quarter_stream_id: VarIntField::shortest(
@@ -68,6 +118,7 @@ impl<S: DatagramConnection> DatagramSendExt<S> for RequestStreamWriter<S> {
 ///
 /// [RFC 9297 §2.1]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1
 pub struct DatagramSender<S: DatagramConnection> {
+    pub(crate) share: Share,
     connection: ConnectionHandle<S>,
     stream: StreamId,
     /// The Quarter Stream ID of the stream, in its shortest encoding, which
@@ -79,6 +130,7 @@ pub struct DatagramSender<S: DatagramConnection> {
 impl<S: DatagramConnection> Clone for DatagramSender<S> {
     fn clone(&self) -> Self {
         Self {
+            share: self.share.clone(),
             connection: self.connection.clone(),
             stream: self.stream,
             quarter_stream_id: self.quarter_stream_id,

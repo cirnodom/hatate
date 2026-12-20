@@ -89,6 +89,40 @@
 //! exceeds 2^60 − 1, fails the connection with H3_DATAGRAM_ERROR
 //! ([`ConnectionError::Datagram`](hatate_connection::error::ConnectionError::Datagram)).
 //!
+//! # Moving the stream and its datagrams separately
+//!
+//! A complete reader or writer can give out shared copies as above.
+//! To transfer its own right to receive or send datagrams, call
+//! [`DatagramReceiveExt::split_datagrams`] or [`DatagramSendExt::split_datagrams`].
+//! This leaves a [`SplitStream`] that can still process frames but cannot
+//! issue further datagram handles. Reuniting the two parts checks that
+//! they came from the same request. A clone from that request works too.
+//!
+//! ```
+//! # use std::{cell::RefCell, rc::Rc};
+//! # use hatate_connection::{
+//! #     ConnectionDriver, ConnectionHandle, Http, LayerChoices, test_support::MemoryLayer,
+//! # };
+//! # use hatate_connection_datagram::Part;
+//! # struct Mine;
+//! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
+//! use hatate_connection::IsExclusive;
+//! use hatate_connection_datagram::DatagramReceiveExt as _;
+//!
+//! async fn take_request(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {
+//!     let mut request = handle.accept_request().await.unwrap();
+//!     let parts = request.receive.split_datagrams().unwrap();
+//!     assert!(parts.datagrams.is_exclusive());
+//!     let receiver = parts.datagrams.clone();
+//!     request.receive = parts.stream.reunite(parts.datagrams).unwrap();
+//!     assert!(!receiver.is_exclusive());
+//! }
+//! ```
+//!
+//! A split declares datagram semantics. Reuniting keeps that declaration,
+//! any queued datagrams and every outstanding copy. A failed split returns
+//! the supplied end, and a failed reunion returns both parts.
+//!
 //! # Requests without datagram semantics
 //!
 //! Taking a sender or a receiver declares that the request has semantics
@@ -130,8 +164,10 @@ extern crate std;
 
 mod connection;
 mod driver;
+mod ownership;
 mod receiver;
 mod sender;
+mod split;
 mod streams;
 
 use core::num::NonZeroUsize;
@@ -159,6 +195,7 @@ pub use connection::{DatagramConnection, DatagramNeeds};
 pub use driver::DatagramDriverArgs;
 pub use receiver::{DatagramReceiveExt, DatagramReceiver};
 pub use sender::{DatagramLimits, DatagramSendExt, DatagramSender, SendHttpDatagramError};
+pub use split::{DatagramParts, ReuniteDatagramsError, SplitDatagramsError, SplitStream};
 #[doc(hidden)]
 pub use streams::{DatagramAuthority, StreamDatagramsRemains};
 

@@ -18,7 +18,7 @@ use hatate_connection::{
 use hatate_wire_datagram::{ReadDatagramError, read_datagram};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
-use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds};
+use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds, ownership::Attached};
 
 /// Authority proof granting external mutable access to [`StreamDatagrams`] and
 /// [`StreamDatagramsRemains`].
@@ -98,6 +98,7 @@ pub struct StreamDatagramsRemains<Y: DatagramLayer> {
 }
 
 struct KeptStream<D> {
+    attached: Attached,
     reader_held: bool,
     writer_held: bool,
     semantics: Semantics,
@@ -128,6 +129,10 @@ impl<Y: DatagramLayer> RemainsOfPart for StreamDatagramsRemains<Y> {
 }
 
 impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
+    pub(crate) fn attached(&mut self, stream: StreamId) -> Option<&mut Attached> {
+        self.streams.get_mut(&stream).map(|kept| &mut kept.attached)
+    }
+
     /// Checks whether the stream was already judged without datagram semantics
     /// before the connection ended, and marks undecided streams as declared.
     pub(crate) fn declare(&mut self, stream: StreamId) -> Result<(), NoDatagramSemanticsError> {
@@ -166,6 +171,7 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
     /// reclaiming the retained entry once no end or receiver remains.
     pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
         if let Some(kept) = self.streams.get_mut(&stream) {
+            kept.attached.release(side);
             match side {
                 StreamSide::Receive => kept.reader_held = false,
                 StreamSide::Send => kept.writer_held = false,
@@ -233,6 +239,9 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
 /// What the connection keeps of one request stream the application took
 /// over.
 struct TrackedStream<D> {
+    /// Shares held by the complete request ends, distinct from receiver
+    /// counts used to keep a queue alive.
+    attached: Attached,
     semantics: Semantics,
     receive: Side,
     send: Side,
@@ -354,8 +363,9 @@ impl<E> Queue<E> {
 }
 
 impl<D> TrackedStream<D> {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
+            attached: Attached::default(),
             semantics: Semantics::Undecided,
             receive: Side::Open,
             send: Side::Open,
@@ -405,6 +415,12 @@ impl<D> TrackedStream<D> {
 }
 
 impl<Y: DatagramLayer> StreamDatagrams<Y> {
+    pub(crate) fn attached(&mut self, stream: StreamId) -> Option<&mut Attached> {
+        self.streams
+            .get_mut(&stream)
+            .map(|tracked| &mut tracked.attached)
+    }
+
     /// Nothing kept yet, with the bounds and the setting of `bounds` and the
     /// cloned `layer`.
     pub(crate) const fn new(bounds: DatagramDriverArgs, layer: Y) -> Self {
@@ -541,6 +557,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
             return;
         };
+        tracked.attached.release(side);
         match side {
             StreamSide::Receive => tracked.reader_held = false,
             StreamSide::Send => tracked.writer_held = false,
@@ -724,6 +741,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                 streams.insert(
                     stream,
                     KeptStream {
+                        attached: tracked.attached,
                         reader_held: tracked.reader_held,
                         writer_held: tracked.writer_held,
                         semantics: tracked.semantics,
