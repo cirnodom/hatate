@@ -179,6 +179,19 @@ fn commit<S: WebTransportConnection, T>(
 
 impl<S: WebTransportConnection> Session<S, Client> {
     /// Reads one informational or final response using the supplied builder.
+    ///
+    /// Choose [`ResponseHeaders`] for all fields. A custom builder may skip
+    /// fields it does not need. Its output must still provide the response
+    /// status through [`iku_semantics::head::ResponseControl`].
+    ///
+    /// # Errors
+    ///
+    /// [`ReadResponseError::Build`] means this head was valid and consumed
+    /// but the builder could not represent it. No partial head is returned.
+    /// Check [`Self::state`] before continuing. A final response still settles
+    /// the handshake, including access to a rejected response's body through
+    /// [`Self::connect_stream`]. Other failures report a stream error or an
+    /// inactive handshake.
     pub async fn read_response<B: BuildHeaders>(
         &mut self,
     ) -> Result<B::Output, ReadResponseError<ReceiveErrorOf<S>, B::Error>>
@@ -219,6 +232,13 @@ impl<S: WebTransportConnection> Session<S, Client> {
 impl<S: WebTransportConnection> Session<S, Server> {
     /// Writes one informational or final response. A refusal is decided
     /// before encoding, an acceptance only on the last successful write.
+    ///
+    /// # Errors
+    ///
+    /// Reports an inactive handshake or the original response writer error.
+    /// An interruption partway through the successful HEADERS frame leaves
+    /// [`Self::state`] at [`SessionState::Declared`]. Use [`Self::abort`] to
+    /// end that exchange. The request writer cannot restart a partial frame.
     pub async fn write_response<H: IntoHeaders>(
         &mut self,
         headers: H,

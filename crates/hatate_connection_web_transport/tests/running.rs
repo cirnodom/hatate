@@ -1,5 +1,7 @@
 //! The application and the session driver take turns on a real CONNECT
 //! stream over the in-memory layer. No timer or task scheduler is needed.
+#[path = "running/collect.rs"]
+mod collect;
 mod common;
 #[path = "running/wake.rs"]
 mod wake;
