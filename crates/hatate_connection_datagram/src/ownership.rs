@@ -69,6 +69,16 @@ pub(crate) enum Acquisition {
 }
 
 impl Attached {
+    /// A complete end already owns this direction before its first use.
+    /// Once a group exists, the attached share must be its only holder.
+    pub(crate) fn is_exclusive(&self, side: StreamSide) -> bool {
+        let share = match side {
+            StreamSide::Receive => &self.receive,
+            StreamSide::Send => &self.send,
+        };
+        share.as_ref().is_none_or(IsExclusive::is_exclusive)
+    }
+
     fn side(&mut self, side: StreamSide) -> &mut Option<Share> {
         match side {
             StreamSide::Receive => &mut self.receive,

@@ -215,6 +215,18 @@ pub struct RequestStreamWriter<S: SharedConnection> {
     final_response: Option<iku_semantics::status::StatusCode>,
 }
 
+/// Includes independent senders for this request, such as copies of
+/// its HTTP datagram sender. The receiving side is independent.
+impl<S: SharedConnection> crate::IsExclusive for RequestStreamWriter<S> {
+    fn is_exclusive(&self) -> bool {
+        crate::protocol::request_end_is_exclusive(
+            self.connection.shared(),
+            self.id,
+            StreamSide::Send,
+        )
+    }
+}
+
 impl<S: SharedConnection> RequestStreamWriter<S> {
     /// The writer of the stream `send` is the sending end of, for an
     /// endpoint in `role`.

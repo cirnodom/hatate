@@ -171,6 +171,20 @@ where
 {
     const TRACKS: bool = true;
 
+    fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
+        // A missing stream record cannot establish exclusive ownership.
+        let exclusive = |attached: Option<&mut crate::ownership::Attached>| {
+            attached.is_some_and(|rights| rights.is_exclusive(side))
+        };
+        with_datagrams(driver, |datagrams| exclusive(datagrams.attached(stream)))
+            .or_else(|| {
+                driver.with_part_kept_mut::<crate::Part, _>(|remains| {
+                    exclusive(remains.attached(stream))
+                })
+            })
+            .unwrap_or(false)
+    }
+
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
         with_datagrams(driver, |datagrams| datagrams.delivered(stream));
     }

@@ -364,10 +364,23 @@ pub enum StreamSide {
 /// borrow the shared connection again.
 #[doc(hidden)]
 pub trait TrackRequestStreams<T: ConnectionComposition> {
-    /// Whether telling the part does anything. The connection tells a list
-    /// of parts only when one of them tracks, so that a composition without
-    /// such a part does not borrow the connection to tell it.
+    /// Whether the part tracks requests, including any rights it shares.
+    /// When no part tracks requests, the connection skips notifications
+    /// and exclusivity queries without borrowing the driver.
     const TRACKS: bool = false;
+
+    /// Whether this part leaves the complete end of `stream` as the only
+    /// holder of the right to operate `side`. A part that can give out
+    /// independent handles sets [`TRACKS`](Self::TRACKS) and accounts for
+    /// them here, including after connection end. This query must not
+    /// acquire a handle or change the request's state.
+    fn is_exclusive(
+        _driver: &mut ConnectionDriver<T>,
+        _stream: StreamId,
+        _side: StreamSide,
+    ) -> bool {
+        true
+    }
 
     /// The application took over the request stream `stream`: a server
     /// accepted it, or a client opened it.
@@ -419,6 +432,20 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
 /// HTTP/3 itself keeps nothing of the request streams beyond the core.
 impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
 
+// HTTP/3 checked the original QUIC ends before taking them over. Only
+// the parts can share additional rights while the application holds a
+// complete end.
+pub(crate) fn request_end_is_exclusive<S: crate::SharedConnection>(
+    shared: &S,
+    stream: StreamId,
+    side: StreamSide,
+) -> bool {
+    !ConnectionDriver::<S::Composition>::TRACKS
+        || shared.with(|driver| {
+            <S::Composition as ConnectionComposition>::Protocol::is_exclusive(driver, stream, side)
+        })
+}
+
 mod kept;
 pub use kept::{FindPartKept, PartKeeps, PartListKeeps};
 
@@ -436,6 +463,11 @@ macro_rules! track_request_streams {
         > TrackRequestStreams<T> for $krate::list::$shape<$head, $($ty,)* $r>
         {
             const TRACKS: bool = $head::TRACKS $(|| $ty::TRACKS)* || $r::TRACKS;
+            fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
+                $head::is_exclusive(driver, stream, side)
+                    $(&& $ty::is_exclusive(driver, stream, side))*
+                    && $r::is_exclusive(driver, stream, side)
+            }
             fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
                 $head::delivered(driver, stream);
                 $($ty::delivered(driver, stream);)*

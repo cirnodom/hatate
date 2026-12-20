@@ -517,6 +517,9 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Ac
 
 /// Accepts the bidirectional streams the peer opens ([RFC 9114 §6.1]).
 ///
+/// A shared end from the local layer causes HTTP/3 to abandon this
+/// stream before judging its use. The connection keeps accepting.
+///
 /// A server turns a stream away if its own GOAWAY frame, sent or asked for,
 /// has the identifier of the stream or a lower one: the request on it has
 /// not been and will not be processed, which the peer is told with
@@ -543,7 +546,23 @@ pub async fn accept_requests<
         let list_pat![quic, _, _, _, _] = view.needs();
         quic.layer.clone()
     });
-    while let Ok(BidirectionalStream { receive, send }) = layer.accept_bidirectional().await {
+    while let Ok(stream) = layer.accept_bidirectional().await {
+        let BidirectionalStream { receive, send } =
+            match crate::exclusive::take_bidirectional(stream) {
+                Ok(ends) => ends,
+                Err(error) => {
+                    host.with(|mut view| {
+                        let list_pat![quic, _, closing, tables, _] = view.needs();
+                        // A client-initiated stream can have outstanding
+                        // sections even if we have read none of its bytes
+                        // (RFC 9204 §2.2.2.2).
+                        if quic.role == Role::Server {
+                            tables.cancel_stream(closing, error.stream);
+                        }
+                    });
+                    continue;
+                }
+            };
         host.with(|mut view| {
             let list_pat![quic, local, closing, tables, requests] = view.needs();
             accepted_bidirectional::<T>(

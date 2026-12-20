@@ -29,6 +29,8 @@ fn shared_handles_survive_reuniting_and_splitting_again() {
     let reader = receive.stream.reunite(receive.datagrams).unwrap();
     assert!(!sender.is_exclusive());
     assert!(!receiver.is_exclusive());
+    assert!(!writer.is_exclusive());
+    assert!(!reader.is_exclusive());
     // Reuniting does not withdraw the request's datagram semantics.
     complete(
         &client,
@@ -70,7 +72,10 @@ fn directly_acquired_handles_share_their_direction_with_the_complete_end() {
     let (client, server) = default_pair();
     let request = request_streams(&client, &server, request());
     let sender = request.server_writer.datagram_sender().unwrap();
+    assert!(!request.server_writer.is_exclusive());
+    assert!(request.server_reader.is_exclusive());
     let receiver = request.server_reader.datagram_receiver().unwrap();
+    assert!(!request.server_reader.is_exclusive());
     assert!(!sender.is_exclusive());
     assert!(!receiver.is_exclusive());
 
@@ -85,6 +90,31 @@ fn directly_acquired_handles_share_their_direction_with_the_complete_end() {
     assert!(receive.datagrams.is_exclusive());
     complete(&client, &server, send.stream.write_headers(response(200))).unwrap();
     send.stream.finish().unwrap();
+}
+
+#[test]
+fn complete_ends_count_only_their_own_external_datagram_handles_after_teardown() {
+    let (client, server) = default_pair();
+    let streams = request_streams(&client, &server, request());
+    let receiver = streams.client_reader.datagram_receiver().unwrap();
+    let send = streams.client_writer.split_datagrams().unwrap();
+    let sender = send.datagrams.clone();
+    let writer = send.stream.reunite(send.datagrams).unwrap();
+    assert!(!streams.client_reader.is_exclusive());
+    assert!(!writer.is_exclusive());
+    assert!(streams.server_reader.is_exclusive());
+    assert!(streams.server_writer.is_exclusive());
+
+    client.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
+    settle(&client, &server);
+    assert!(client.ended.get());
+    assert!(!streams.client_reader.is_exclusive());
+    assert!(!writer.is_exclusive());
+    drop(receiver);
+    assert!(streams.client_reader.is_exclusive());
+    assert!(!writer.is_exclusive());
+    drop(sender);
+    assert!(writer.is_exclusive());
 }
 
 #[test]
@@ -143,6 +173,9 @@ fn a_matching_stream_id_on_another_connection_does_not_reunite() {
 fn splitting_too_late_returns_both_usable_stream_ends() {
     let (client, server) = default_pair();
     let mut request = request_streams(&client, &server, request());
+    // Checking ownership must not declare datagram semantics.
+    assert!(request.server_reader.is_exclusive());
+    assert!(request.server_writer.is_exclusive());
     complete(
         &client,
         &server,
@@ -157,6 +190,8 @@ fn splitting_too_late_returns_both_usable_stream_ends() {
     };
     assert_eq!(read.source, NoDatagramSemanticsError);
     assert_eq!(write.source, NoDatagramSemanticsError);
+    assert!(read.end.is_exclusive());
+    assert!(write.end.is_exclusive());
     assert!(write.end.is_paired_with(&read.end));
     request.client_writer.finish().unwrap();
     read_to_end(&client, &server, &mut read.end);
@@ -217,6 +252,7 @@ fn a_split_end_keeps_its_identity_and_queue_across_connection_end() {
     assert!(send.datagrams.is_exclusive());
     let writer = send.stream.reunite(send.datagrams).unwrap();
     let sender = writer.datagram_sender().unwrap();
+    assert!(!writer.is_exclusive());
     assert!(!sender.is_exclusive());
     assert!(matches!(
         sender.send(Bytes::from_static(b"after end")),

@@ -1,6 +1,8 @@
 use core::fmt;
 
-use hatate_connection::{ConnectionLoan, error::ConnectionEndedError, quic::BidirectionalStream};
+use hatate_connection::{
+    ConnectionLoan, IsExclusive, error::ConnectionEndedError, quic::BidirectionalStream,
+};
 use hatate_connection_datagram::{DatagramReceiveExt as _, DatagramSendExt as _};
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_datagram::H3Datagram;
@@ -21,7 +23,11 @@ impl<S: WebTransportConnection> Session<S> {
     ///
     /// The session takes the two ends of the stream, and the sender and the
     /// receiver of its HTTP datagrams, which declares that the request has
-    /// semantics for them (RFC 9297 §2).
+    /// semantics for them (RFC 9297 §2). Supply the complete reader and
+    /// writer. A split end must be reunited with its datagram handle,
+    /// and all other handles for those datagrams must be released.
+    /// A previous check cannot replace the check here as the caller
+    /// could have made another copy in the meantime.
     ///
     /// The connection has at most one session at a time ([draft §5.1]); it
     /// keeps a session until a final response rejects it, the session is
@@ -47,7 +53,11 @@ impl<S: WebTransportConnection> Session<S> {
     ///
     /// Both ends are also returned unchanged if the connection ended,
     /// the request is not an extended CONNECT request, the final response
-    /// was reached, or the peer's SETTINGS have not arrived.
+    /// was reached, another holder can operate either direction or its
+    /// datagrams, or the peer's SETTINGS have not arrived. A shared
+    /// request retains its queue and takes no session slot. The application
+    /// can try again once the other copies have been released, provided
+    /// the final response has not been reached.
     ///
     /// If the peer lacks a required setting or transport parameter
     /// ([draft §3.1]), or the connection already has a session
@@ -73,6 +83,10 @@ impl<S: WebTransportConnection> Session<S> {
         }
         let stream = request.send.id();
         let extended_connect = request.send.request_is_extended_connect();
+        // We hold the complete pair. Once exclusive, neither end can be
+        // shared again unless we issue another handle ourselves. Check
+        // outside the session loan and apply the error priority inside.
+        let exclusive = request.receive.is_exclusive() && request.send.is_exclusive();
         let connection = request.send.connection_handle().clone();
         let sent_h3_datagram = connection.with_local_settings(|settings| {
             settings
@@ -97,6 +111,9 @@ impl<S: WebTransportConnection> Session<S> {
                 };
                 if final_response {
                     return Err(Refusal::FinalResponseReached);
+                }
+                if !exclusive {
+                    return Err(Refusal::SharedRequest);
                 }
                 let Some(peer) = peer.settings() else {
                     return Err(Refusal::SettingsPending);
@@ -163,6 +180,7 @@ impl<S: WebTransportConnection> Session<S> {
                 Refusal::FinalResponseReached => {
                     error::FinalResponseReachedSnafu { request }.build()
                 }
+                Refusal::SharedRequest => error::SharedRequestSnafu { request }.build(),
                 Refusal::SettingsPending => error::SettingsPendingSnafu { request }.build(),
                 Refusal::ServerRequirementNotMet(requirement) => {
                     error::ServerRequirementNotMetSnafu {
@@ -244,6 +262,7 @@ enum Refusal {
     ConnectionEnded(ConnectionEndedError),
     NotExtendedConnect,
     FinalResponseReached,
+    SharedRequest,
     SettingsPending,
     ServerRequirementNotMet(ServerRequirement),
     ClientRequirementNotMet(ClientRequirement),
@@ -350,6 +369,13 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
         /// The two ends of the stream.
         request: Request<S>,
     },
+    /// Another holder can still operate an end of this request or its
+    /// datagrams. Neither end was reset or stopped by this call.
+    #[snafu(display("another holder can operate the request or its datagrams"))]
+    SharedRequest {
+        /// The two ends, to try again once the other handles are gone.
+        request: Request<S>,
+    },
     /// The peer's SETTINGS have not arrived: whether it meets the
     /// requirements of WebTransport is not known. A server does not handle
     /// a WebTransport request before the client's SETTINGS arrived
@@ -434,6 +460,7 @@ impl<S: WebTransportConnection> fmt::Debug for DeclareSessionError<S> {
             Self::FinalResponseReached { .. } => f
                 .debug_struct("FinalResponseReached")
                 .finish_non_exhaustive(),
+            Self::SharedRequest { .. } => f.debug_struct("SharedRequest").finish_non_exhaustive(),
             Self::SettingsPending { .. } => {
                 f.debug_struct("SettingsPending").finish_non_exhaustive()
             }

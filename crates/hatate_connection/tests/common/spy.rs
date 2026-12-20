@@ -53,8 +53,8 @@ struct WriteLimit {
 
 #[derive(Default)]
 struct SpyState {
-    shared_end: Option<(StreamId, StreamSide)>,
-    shared_end_used: bool,
+    shared_ends: Vec<(StreamId, StreamSide)>,
+    shared_stream_io: bool,
     uni_order: Vec<StreamId>,
     uni_writes: BTreeMap<StreamId, Vec<u8>>,
     uni_write_counts: BTreeMap<StreamId, usize>,
@@ -69,10 +69,10 @@ struct SpyState {
 }
 
 impl SpyState {
-    fn record_use(shared: &Arc<Mutex<Self>>, stream: StreamId, side: StreamSide) {
+    fn record_io(shared: &Arc<Mutex<Self>>, stream: StreamId) {
         let mut state = Self::lock(shared);
-        if state.shared_end == Some((stream, side)) {
-            state.shared_end_used = true;
+        if state.shared_ends.iter().any(|&(id, _)| id == stream) {
+            state.shared_stream_io = true;
         }
     }
 
@@ -97,16 +97,15 @@ impl SpyLayer {
         }
     }
 
-    /// Report one end as shared when the connection takes it from the layer.
-    pub fn with_shared_end(inner: MemoryLayer, stream: StreamId, side: StreamSide) -> Self {
-        let layer = Self::new(inner);
-        SpyState::lock(&layer.state).shared_end = Some((stream, side));
-        layer
+    /// Mark an end before the connection takes it from the layer.
+    pub fn mark_shared(&self, stream: StreamId, side: StreamSide) {
+        SpyState::lock(&self.state).shared_ends.push((stream, side));
     }
 
-    /// Whether the connection attempted I/O or closed the shared end itself.
-    pub fn shared_end_used(&self) -> bool {
-        SpyState::lock(&self.state).shared_end_used
+    /// A read, skip, write or FIN on either end of any marked stream.
+    /// STOP_SENDING and RESET_STREAM are observed separately at the peer.
+    pub fn shared_stream_io(&self) -> bool {
+        SpyState::lock(&self.state).shared_stream_io
     }
 
     pub fn encoder_bytes(&self) -> Vec<u8> {
@@ -224,7 +223,7 @@ impl Write<()> for SpySendStream {
     {
         let this = host.get_pin_mut().get_mut();
         let id = this.inner.stream_id();
-        SpyState::record_use(&this.state, id, StreamSide::Send);
+        SpyState::record_io(&this.state, id);
         let mut available = input.remaining();
         if this.is_uni {
             let mut state = SpyState::lock(&this.state);
@@ -317,7 +316,9 @@ impl Write<()> for SpySendStream {
 
 impl hatate_connection::IsExclusive for SpySendStream {
     fn is_exclusive(&self) -> bool {
-        SpyState::lock(&self.state).shared_end != Some((self.stream_id(), StreamSide::Send))
+        !SpyState::lock(&self.state)
+            .shared_ends
+            .contains(&(self.stream_id(), StreamSide::Send))
             && hatate_connection::IsExclusive::is_exclusive(&self.inner)
     }
 }
@@ -328,12 +329,11 @@ impl SendStream for SpySendStream {
     }
 
     fn finish(&mut self) -> Result<(), MemoryWriteError> {
-        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Send);
+        SpyState::record_io(&self.state, self.stream_id());
         self.inner.finish()
     }
 
     fn reset(&mut self, code: ErrorCode) {
-        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Send);
         self.inner.reset(code);
     }
 }
@@ -349,7 +349,7 @@ family_receiver!(impl [] for SpyReceiveStream);
 
 impl SpyReceiveStream {
     fn should_delay(&self, cx: &Context<'_>) -> bool {
-        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Receive);
+        SpyState::record_io(&self.state, self.stream_id());
         if !self.is_uni || self.is_encoder != Some(true) {
             return false;
         }
@@ -452,7 +452,9 @@ impl Skip for SpyReceiveStream {
 
 impl hatate_connection::IsExclusive for SpyReceiveStream {
     fn is_exclusive(&self) -> bool {
-        SpyState::lock(&self.state).shared_end != Some((self.stream_id(), StreamSide::Receive))
+        !SpyState::lock(&self.state)
+            .shared_ends
+            .contains(&(self.stream_id(), StreamSide::Receive))
             && hatate_connection::IsExclusive::is_exclusive(&self.inner)
     }
 }
@@ -463,7 +465,6 @@ impl ReceiveStream for SpyReceiveStream {
     }
 
     fn stop_sending(&mut self, code: ErrorCode) {
-        SpyState::record_use(&self.state, self.stream_id(), StreamSide::Receive);
         self.inner.stop_sending(code);
     }
 }

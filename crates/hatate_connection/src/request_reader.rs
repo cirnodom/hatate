@@ -260,6 +260,18 @@ impl<S: SharedConnection> Drop for RequestStreamReader<S> {
     }
 }
 
+/// Includes independent receivers for this request, such as copies of
+/// its HTTP datagram receiver. The sending side is independent.
+impl<S: SharedConnection> crate::IsExclusive for RequestStreamReader<S> {
+    fn is_exclusive(&self) -> bool {
+        crate::protocol::request_end_is_exclusive(
+            self.connection.shared(),
+            self.id,
+            StreamSide::Receive,
+        )
+    }
+}
+
 impl<S: SharedConnection> RequestStreamReader<S> {
     /// The reader of the stream `id` for an endpoint in `role`, whose `frames`
     /// are at the first frame that the dispatch of the stream read, and

@@ -34,6 +34,19 @@ pub enum SingleStreamKind {
     QpackDecoder,
 }
 
+/// The QUIC layer handed over a bidirectional stream with another holder
+/// of at least one local end. HTTP/3 requests a stop and a reset with
+/// H3_INTERNAL_ERROR and releases both ends without using the stream.
+/// Other streams on the connection can still be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("the QUIC layer shared the {side:?} end of bidirectional stream {stream:?}"))]
+pub struct SharedBidirectionalStreamError {
+    /// The stream that HTTP/3 could not take over.
+    pub stream: StreamId,
+    /// The shared direction, or [`StreamSide::Receive`] when both were shared.
+    pub side: StreamSide,
+}
+
 /// Why a connection ends with an error ([RFC 9114 §8]): the code it is
 /// closed with is [`code`](Self::code).
 ///

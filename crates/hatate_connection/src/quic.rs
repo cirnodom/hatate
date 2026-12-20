@@ -102,11 +102,13 @@ pub struct BidirectionalStream<R, W> {
 ///
 /// # Ownership of stream ends
 ///
-/// Opening or accepting a stream hands over exclusive access to each
-/// local end. The ends must pass [`IsExclusive`] on handover, before
-/// HTTP/3 reads, writes or dispatches the stream. A layer
-/// can share transport state without giving another handle access to the
-/// same direction. A protocol that takes over an end may share it later.
+/// Each end reports whether its holder has exclusive access to its
+/// direction ([`IsExclusive`]). A layer can share transport state without
+/// granting another handle access to that direction.
+///
+/// HTTP/3 requires exclusive access when opening a request and before
+/// dispatching an incoming stream. A protocol that takes over an end may
+/// share it later.
 ///
 /// # Cancellation
 ///

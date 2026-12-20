@@ -63,6 +63,9 @@
 //! application's to judge, and declaring the request a session is that
 //! judgement. The session holds the two ends of the request stream, the
 //! CONNECT stream, and the sender and the receiver of its HTTP datagrams.
+//! Hand over a matching, complete reader and writer. If another task
+//! still holds a datagram handle, release it before declaring the session.
+//! [`DeclareSessionError::SharedRequest`] returns the pair for a retry.
 //!
 //! The session is established by a final response with a 2xx status
 //! ([draft §3.2]) other than 204, 205 and 206 (RFC 9297 §3.2), which the

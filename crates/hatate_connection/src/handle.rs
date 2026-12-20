@@ -15,7 +15,7 @@ use crate::{
     ConnectionComposition, ConnectionEnded, ConnectionLoan, KeptOutside, RequestStreamReader,
     RequestStreamWriter, SharedConnection,
     composition::RequestLayerError,
-    error::{ConnectionEnd, ConnectionEndedError, SendGoawayError},
+    error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
     method_slot::MethodSlot,
     quic::{BidirectionalStream, QuicLayer as _, ReceiveStream as _, SendStream},
     state::DispatchedRequest,
@@ -55,6 +55,13 @@ pub enum OpenRequestError {
     /// [RFC 9114 §3]: https://www.rfc-editor.org/rfc/rfc9114.html#section-3
     #[snafu(display("a server opens no request streams"))]
     NotClient,
+    /// The layer did not hand over both ends exclusively. HTTP/3 gave
+    /// this stream up before writing any part of the request.
+    #[snafu(transparent)]
+    SharedStream {
+        /// The affected stream and direction.
+        source: SharedBidirectionalStreamError,
+    },
     /// The server sent a GOAWAY frame: no new request is sent on the
     /// connection ([RFC 9114 §5.2]).
     ///
@@ -210,13 +217,15 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// # Errors
     ///
     /// [`OpenRequestError`]: this endpoint is a server, the server sent a
-    /// GOAWAY frame ([RFC 9114 §5.2]), or the connection ended.
+    /// GOAWAY frame ([RFC 9114 §5.2]), the connection ended, or the
+    /// layer handed over a shared stream ([`OpenRequestError::SharedStream`]).
     ///
     /// # Cancellation
     ///
     /// Dropping the future before the stream was opened loses nothing. The
     /// stream is opened by the last step of the future, so a future that
-    /// completes gives the stream.
+    /// succeeds gives both ends. A shared stream is given up in that
+    /// same step.
     ///
     /// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
     /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
@@ -242,7 +251,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             mut receive,
             mut send,
         } = match layer.open_bidirectional().await {
-            Ok(opened) => opened,
+            Ok(opened) => crate::exclusive::take_bidirectional(opened)?,
             Err(_) => {
                 // The layer ended: the connection completes soon.
                 let end = poll_fn(|cx| self.shared.with(|driver| driver.poll_end(cx))).await;
