@@ -5,8 +5,10 @@
 //! states that it supports WebTransport over HTTP/3, and the error codes
 //! [`WT_ALPN_ERROR`], [`WT_REQUIREMENTS_NOT_MET`],
 //! [`WT_BUFFERED_STREAM_REJECTED`] and [`WT_SESSION_GONE`].
-//! Put [`Part`] in a connection's list of parts to read the setting; without
-//! it, the setting is unknown and ignored.
+//! Select [`Part`] to read the setting and both WebTransport stream starts.
+//! Without it, the setting is unknown and ignored. [`StreamHeader`] retains
+//! the encoding and metadata of both fields. Application data follows
+//! the session ID. [`StreamErrorCode`] maps application errors to HTTP/3.
 //!
 //! # Draft versions
 //!
@@ -22,6 +24,7 @@
 //! [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 //! [draft §9.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-9.2
 #![no_std]
+#![feature(impl_trait_in_assoc_type)]
 #![forbid(unsafe_code)]
 #![warn(
     missing_docs,
@@ -32,11 +35,18 @@
 
 use hatate_wire::{
     error_code::ErrorCode,
-    frame::set::{FramePart, FramePartOn},
+    frame::{
+        codec::UnexpectedFrameTypeError,
+        set::{FramePart, FramePartOn},
+    },
     registry::ClaimedValues,
     settings::{KeyedSetting, set::SettingsPart},
     stream::{
-        class::StreamClass,
+        TypedStream,
+        class::{
+            ClientInitiatedBidirectional, ClientInitiatedUnidirectional,
+            ServerInitiatedBidirectional, ServerInitiatedUnidirectional,
+        },
         kind::StreamKind,
         part::{StreamPart, StreamVerdict},
     },
@@ -47,6 +57,13 @@ use nitori_hetero::{List, sum::Sum0};
 use nitori_io::{Combine, Read, Value};
 use sakuya_var_int::{VarInt, VarIntField};
 use snafu::Snafu;
+
+mod stream_header;
+use stream_header::finish_header;
+pub use stream_header::{
+    ReadStreamHeaderError, SessionId, SessionIdError, StreamHeader, StreamStart,
+    WriteStreamHeaderError,
+};
 
 /// WT_ALPN_ERROR (0x0817b3dd): a WebTransport session was aborted because
 /// the negotiation of the application protocol failed, which the endpoint
@@ -83,8 +100,8 @@ pub const WT_BUFFERED_STREAM_REJECTED: ErrorCode = ErrorCode::new(VarInt::from_u
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 pub const WT_SESSION_GONE: ErrorCode = ErrorCode::new(VarInt::from_u32(0x170d_7b68));
 
-/// The part of WebTransport over HTTP/3: one setting, no frame types or
-/// stream types (the streams of WebTransport are not read by this part yet).
+/// The WebTransport setting, unidirectional stream type and bidirectional
+/// stream signal. The signal occupies a frame type number without a Length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Part;
 
@@ -165,39 +182,182 @@ impl SettingsPart for Part {
     type Settings = List![WtEnabled];
 }
 
+const SIGNAL: VarInt = VarInt::from_u32(0x41);
+const STREAM: VarInt = VarInt::from_u32(0x54);
+
 impl FramePart for Part {
     const FRAME_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
+    const STREAM_SIGNALS: &'static ClaimedValues = &ClaimedValues::new(&[SIGNAL..=SIGNAL]);
 }
 
-/// No frame types, on any kind of stream.
+/// A WebTransport signal can only open a stream.
 impl<K: StreamKind> FramePartOn<K> for Part {
     type FrameType = Sum0;
 }
 
 impl StreamTypePart for Part {
-    const STREAM_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
+    const STREAM_TYPES: &'static ClaimedValues = &ClaimedValues::new(&[STREAM..=STREAM]);
 }
 
-/// No streams of its own, in any class.
-impl<C: StreamClass, L> StreamPart<C, L> for Part {
-    type Claimed = Sum0;
-    type Rejection = !;
-    type Stream<I, M> = Sum0;
-    type ReadError<E> = !;
+/// A decoded WebTransport stream header and the original source at
+/// the first application byte. Both stream classes yield the same parts.
+#[derive(Debug)]
+pub struct StreamParts<I, M> {
+    /// The stream type or signal and the session ID.
+    pub header: StreamHeader<M>,
+    /// The underlying byte stream, positioned after both fields.
+    pub io: I,
+}
 
-    fn map_stream_io<I, U, M>(stream: Sum0, _map: impl FnOnce(I) -> U) -> Sum0 {
-        match stream {}
+// Only the stream classifier constructs the typed streams. Their header
+// cannot be replaced with one from the other registry.
+macro_rules! received_stream {
+    ($name:ident, $description:literal) => {
+        #[doc = $description]
+        #[derive(Debug)]
+        pub struct $name<I, M>(StreamParts<I, M>);
+
+        impl<I, M> $name<I, M> {
+            /// The original stream header, including field widths and metadata.
+            pub const fn header(&self) -> &StreamHeader<M> {
+                &self.0.header
+            }
+
+            /// Recover the stream header and the source without copying either.
+            pub fn into_parts(self) -> StreamParts<I, M> {
+                self.0
+            }
+        }
+    };
+}
+
+received_stream!(
+    UniStream,
+    "A unidirectional stream after the classifier read its header."
+);
+received_stream!(
+    BiStream,
+    "The initiating direction of a bidirectional stream after its header."
+);
+
+impl<I, M> TypedStream for UniStream<I, M> {
+    fn stream_type(&self) -> VarInt {
+        STREAM
     }
+}
 
-    fn judge(_value: VarInt, _skipped: bool) -> StreamVerdict<Sum0, !> {
+fn unidirectional(value: VarInt, _: bool) -> StreamVerdict<(), !> {
+    if value == STREAM {
+        StreamVerdict::Claimed(())
+    } else {
         StreamVerdict::NotClaimed
     }
+}
 
-    async fn read<I: ReceiverAccess<Family: Read<Metadata = M>>, M: Combine + Unpin + Clone>(
-        claimed: Sum0,
-        _field: Value<VarIntField<VarInt>, M>,
-        _io: I,
-    ) -> Result<Sum0, !> {
-        match claimed {}
+fn bidirectional(value: VarInt, skipped: bool) -> StreamVerdict<(), UnexpectedFrameTypeError> {
+    if value != SIGNAL {
+        return StreamVerdict::NotClaimed;
+    }
+    if skipped {
+        StreamVerdict::Error(UnexpectedFrameTypeError::NotAllowedOnStream { frame_type: value })
+    } else {
+        StreamVerdict::Claimed(())
+    }
+}
+
+// Both initiators use the same start in each direction. The classifier
+// has already consumed the type or signal when it hands the stream over.
+macro_rules! stream_part {
+    ($stream:ident, $start:ident, $judge:ident, $rejection:ty, $($class:ty),+) => {
+        $(impl<L> StreamPart<$class, L> for Part {
+            type Claimed = ();
+            type Rejection = $rejection;
+            type Stream<I, M> = $stream<I, M>;
+            type ReadError<E> = ReadStreamHeaderError<E>;
+
+            fn map_stream_io<I, U, M>(
+                stream: $stream<I, M>,
+                map: impl FnOnce(I) -> U,
+            ) -> $stream<U, M> {
+                let StreamParts { header, io } = stream.into_parts();
+                $stream(StreamParts { header, io: map(io) })
+            }
+
+            fn judge(value: VarInt, skipped: bool) -> StreamVerdict<(), $rejection> {
+                $judge(value, skipped)
+            }
+
+            async fn read<
+                I: ReceiverAccess<Family: Read<Metadata = M>>,
+                M: Combine + Unpin + Clone,
+            >(
+                (): (),
+                signal: Value<VarIntField<VarInt>, M>,
+                mut io: I,
+            ) -> Result<$stream<I, M>, ReadStreamHeaderError<<I::Family as Read>::Error>> {
+                Ok($stream(StreamParts {
+                    header: finish_header(StreamStart::$start, signal, &mut io).await?,
+                    io,
+                }))
+            }
+        })+
+    };
+}
+
+stream_part!(
+    UniStream,
+    Unidirectional,
+    unidirectional,
+    !,
+    ClientInitiatedUnidirectional,
+    ServerInitiatedUnidirectional
+);
+stream_part!(
+    BiStream,
+    Bidirectional,
+    bidirectional,
+    UnexpectedFrameTypeError,
+    ClientInitiatedBidirectional,
+    ServerInitiatedBidirectional
+);
+
+/// An application error of a WebTransport data stream, before mapping it
+/// into the HTTP/3 error space ([draft §4.4]).
+///
+/// [draft §4.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.4
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamErrorCode(u32);
+
+impl StreamErrorCode {
+    const FIRST: u64 = 0x52e4_a40f_a8db;
+    const LAST: u64 = 0x52e5_ac98_3162;
+
+    /// Wraps the 32-bit code supplied by the application.
+    pub const fn new(code: u32) -> Self {
+        Self(code)
+    }
+
+    /// The original application code.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Returns the application code for a RESET_STREAM or STOP_SENDING
+    /// error. Reserved values and codes outside the application range
+    /// return `None`. Application code zero is a valid result.
+    pub fn of(code: ErrorCode) -> Option<Self> {
+        let raw = code.value().get();
+        if !(Self::FIRST..=Self::LAST).contains(&raw) || code.is_reserved() {
+            return None;
+        }
+        let n = raw - Self::FIRST;
+        u32::try_from(n - n / 31).ok().map(Self)
+    }
+
+    /// Maps the code into HTTP/3, skipping its reserved values.
+    pub fn http_code(self) -> ErrorCode {
+        let n = u64::from(self.0);
+        // invariant: even the largest mapped application code fits.
+        ErrorCode::new(VarInt::new(Self::FIRST + n + n / 30).expect("fits a QUIC code"))
     }
 }

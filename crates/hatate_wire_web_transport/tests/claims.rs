@@ -1,11 +1,8 @@
-//! The claimed values of each part agree with what the part reads, for the
-//! parts of the extensions too (the package of RFC 9114 cannot test them,
-//! which would need a dependency on them): the frame types a part claims are
-//! those it has on some kind of stream, and the stream types it claims are
-//! the unidirectional stream values it does not leave to others.
+//! Check which frames, stream starts and settings each part claims,
+//! both on its own and in combination with the other extensions.
 use hatate_wire::{
-    frame::set::{FrameSet, FrameSetOn},
-    registry::ClaimedValue,
+    frame::set::{FramePart, FrameSet, FrameSetOn},
+    registry::{ClaimedValue, ClaimedValues},
     settings::{
         KeyedSetting,
         set::{SettingList, SettingsOf, SettingsPart},
@@ -15,7 +12,7 @@ use hatate_wire::{
         kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
         part::{StreamSet, StreamVerdict},
     },
-    stream_type::StreamTypeSet,
+    stream_type::{StreamTypePart, StreamTypeSet},
 };
 use nitori_hetero::List;
 use sakuya_var_int::VarInt;
@@ -61,10 +58,13 @@ where
 {
     assert!(!probes().is_empty());
     for value in probes() {
+        let ordinary = on_some_kind::<L>(value);
+        let signal = L::STREAM_SIGNALS.contains(value);
+        assert!(!(ordinary && signal), "{name}: ambiguous type {value:?}");
         assert_eq!(
-            <L as FrameSet>::FRAME_TYPES.contains(value),
-            on_some_kind::<L>(value),
-            "{name}: frame type {value:?}"
+            L::FRAME_TYPES.contains(value),
+            ordinary || signal,
+            "{name}: frame registry {value:?}"
         );
         // What a server opens is claimed or not; what a client opens may
         // also be rejected, which only a claimed value is.
@@ -102,7 +102,14 @@ fn the_claims_of_the_list_of_all_parts_agree_with_what_it_reads() {
         hatate_wire_extended_connect::Part,
         hatate_wire_web_transport::Part
     ];
+    type Reversed = List![
+        hatate_wire_web_transport::Part,
+        hatate_wire_extended_connect::Part,
+        hatate_wire_datagram::Part,
+        hatate_wire::Part
+    ];
     agree::<All>("all parts");
+    agree::<Reversed>("all parts reversed");
     for value in probes() {
         assert_eq!(
             <<All as SettingsOf>::Settings as SettingList>::IDENTIFIERS.contains(value),
@@ -113,7 +120,7 @@ fn the_claims_of_the_list_of_all_parts_agree_with_what_it_reads() {
 }
 
 #[test]
-fn the_part_claims_its_one_setting_and_nothing_else() {
+fn the_part_claims_one_setting_one_stream_type_and_one_signal() {
     use hatate_wire_web_transport::WtEnabled;
     type WebTransport = List![hatate_wire_web_transport::Part];
     assert_eq!(WtEnabled::IDENTIFIER.get(), 0x20b8_933b);
@@ -123,11 +130,78 @@ fn the_part_claims_its_one_setting_and_nothing_else() {
                 .contains(value),
             value == WtEnabled::IDENTIFIER
         );
-        for claimed in [
-            <WebTransport as FrameSet>::FRAME_TYPES.contains(value),
-            <WebTransport as StreamTypeSet>::STREAM_TYPES.contains(value),
-        ] {
-            assert!(!claimed, "{value:?}");
-        }
+        let signal = value.get() == 0x41;
+        let unidirectional = value.get() == 0x54;
+        type Wt = hatate_wire_web_transport::Part;
+        assert!(!Wt::FRAME_TYPES.contains(value), "{value:?}");
+        assert_eq!(Wt::STREAM_SIGNALS.contains(value), signal, "{value:?}");
+        assert_eq!(
+            Wt::STREAM_TYPES.contains(value),
+            unidirectional,
+            "{value:?}"
+        );
+        assert_eq!(
+            WebTransport::FRAME_TYPES.contains(value),
+            signal,
+            "{value:?}"
+        );
+        assert_eq!(
+            WebTransport::STREAM_SIGNALS.contains(value),
+            signal,
+            "{value:?}"
+        );
+        assert_eq!(
+            WebTransport::STREAM_TYPES.contains(value),
+            unidirectional,
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn signals_reserve_frame_numbers_in_both_orders_but_not_unidirectional_types() {
+    type Wt = hatate_wire_web_transport::Part;
+    const SIGNAL: VarInt = VarInt::from_u32(0x41);
+    const STREAM: VarInt = VarInt::from_u32(0x54);
+    struct Ordinary;
+    impl FramePart for Ordinary {
+        const FRAME_TYPES: &'static ClaimedValues = &ClaimedValues::new(&[SIGNAL..=SIGNAL]);
+    }
+    struct SamePart;
+    impl FramePart for SamePart {
+        const FRAME_TYPES: &'static ClaimedValues = Ordinary::FRAME_TYPES;
+        const STREAM_SIGNALS: &'static ClaimedValues = Wt::STREAM_SIGNALS;
+    }
+    struct InvalidSignal<const VALUE: u32>;
+    impl<const VALUE: u32> FramePart for InvalidSignal<VALUE> {
+        const FRAME_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
+        const STREAM_SIGNALS: &'static ClaimedValues =
+            &ClaimedValues::new(&[VarInt::from_u32(VALUE)..=VarInt::from_u32(VALUE)]);
+    }
+    struct SameStream;
+    impl StreamTypePart for SameStream {
+        const STREAM_TYPES: &'static ClaimedValues = &ClaimedValues::new(&[STREAM..=STREAM]);
+    }
+    struct OtherRegistry;
+    impl StreamTypePart for OtherRegistry {
+        const STREAM_TYPES: &'static ClaimedValues = Wt::STREAM_SIGNALS;
+    }
+    impl FramePart for OtherRegistry {
+        const FRAME_TYPES: &'static ClaimedValues = Wt::STREAM_TYPES;
+    }
+    const {
+        assert!(!<List![Ordinary, Wt] as FrameSet>::CLAIMS_VALID);
+        assert!(!<List![Wt, Ordinary] as FrameSet>::CLAIMS_VALID);
+        assert!(!<List![Wt, Wt] as FrameSet>::CLAIMS_VALID);
+        assert!(!<List![SamePart] as FrameSet>::CLAIMS_VALID);
+        // HTTP/2 PRIORITY and a reserved frame number.
+        assert!(!<List![InvalidSignal<0x02>] as FrameSet>::CLAIMS_VALID);
+        assert!(!<List![InvalidSignal<0x21>] as FrameSet>::CLAIMS_VALID);
+        assert!(!<List![SameStream, Wt] as StreamTypeSet>::CLAIMS_VALID);
+        assert!(!<List![Wt, SameStream] as StreamTypeSet>::CLAIMS_VALID);
+        assert!(<List![OtherRegistry, Wt] as FrameSet>::CLAIMS_VALID);
+        assert!(<List![Wt, OtherRegistry] as FrameSet>::CLAIMS_VALID);
+        assert!(<List![OtherRegistry, Wt] as StreamTypeSet>::CLAIMS_VALID);
+        assert!(<List![Wt, OtherRegistry] as StreamTypeSet>::CLAIMS_VALID);
     }
 }

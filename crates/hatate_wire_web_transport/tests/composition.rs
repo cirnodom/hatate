@@ -420,7 +420,7 @@ fn the_setting_is_written_and_read_back() {
 }
 
 #[test]
-fn the_part_adds_no_frame_types_or_streams_of_its_own() {
+fn the_part_adds_no_ordinary_frame_to_any_kind_of_stream() {
     fn none<K: hatate_wire::stream::kind::StreamKind, P: FramePartOn<K>>() -> bool
     where
         P::FrameType: 'static,
@@ -430,18 +430,6 @@ fn the_part_adds_no_frame_types_or_streams_of_its_own() {
     assert!(none::<RequestStreamKind, hatate_wire_web_transport::Part>());
     assert!(none::<ControlStreamKind, hatate_wire_web_transport::Part>());
     assert!(none::<PushStreamKind, hatate_wire_web_transport::Part>());
-    for value in 0..0x100u32 {
-        let value = VarInt::from_u32(value);
-        for skipped in [false, true] {
-            assert_eq!(
-                <List![hatate_wire_web_transport::Part] as StreamSet<
-                    ClientInitiatedUnidirectional,
-                    All,
-                >>::judge(value, skipped),
-                StreamVerdict::NotClaimed
-            );
-        }
-    }
 }
 
 // An extension with no failure of its own must not erase the error
@@ -488,29 +476,45 @@ fn verdict<T, R: ErrorCodeOf<ErrorCode>>(verdict: StreamVerdict<T, R>) -> Verdic
 }
 
 #[test]
-fn the_part_changes_no_verdict_of_the_list_in_any_class() {
-    macro_rules! same {
-        ($class:ty, $value:expr, $skipped:expr) => {
-            let http3 = verdict(<Http3Only as StreamSet<$class, Http3Only>>::judge(
-                $value, $skipped,
-            ));
+fn only_the_two_webtransport_starts_change_the_verdict_in_either_order() {
+    type WtOnly = List![hatate_wire_web_transport::Part];
+    macro_rules! check {
+        ($class:ty, $value:expr, $skipped:expr, $wt:expr) => {{
+            let wt = $wt;
+            assert_eq!(
+                verdict(<WtOnly as StreamSet<$class, All>>::judge($value, $skipped)),
+                wt,
+                "WT alone: {} {:?} skipped={}",
+                stringify!($class),
+                $value,
+                $skipped,
+            );
+            let expected = if wt == Verdict::NotClaimed {
+                verdict(<Http3Only as StreamSet<$class, Http3Only>>::judge(
+                    $value, $skipped,
+                ))
+            } else {
+                wt
+            };
             assert_eq!(
                 verdict(<All as StreamSet<$class, All>>::judge($value, $skipped)),
-                http3,
-                "{} {:?}",
+                expected,
+                "HTTP first: {} {:?} skipped={}",
                 stringify!($class),
-                $value
+                $value,
+                $skipped,
             );
             assert_eq!(
                 verdict(<Reversed as StreamSet<$class, Reversed>>::judge(
                     $value, $skipped
                 )),
-                http3,
-                "{} {:?}",
+                expected,
+                "WT first: {} {:?} skipped={}",
                 stringify!($class),
-                $value
+                $value,
+                $skipped,
             );
-        };
+        }};
     }
     let mut values: Vec<u64> = (0..0x100)
         .chain([0x3fff, 0x4000, 0x20b8_933b, (1 << 62) - 1])
@@ -521,10 +525,33 @@ fn the_part_changes_no_verdict_of_the_list_in_any_class() {
     for value in values {
         let value = VarInt::new(value).unwrap();
         for skipped in [false, true] {
-            same!(ClientInitiatedBidirectional, value, skipped);
-            same!(ServerInitiatedBidirectional, value, skipped);
-            same!(ClientInitiatedUnidirectional, value, skipped);
-            same!(ServerInitiatedUnidirectional, value, skipped);
+            let uni = || {
+                if value.get() == 0x54 {
+                    Verdict::Claimed
+                } else {
+                    Verdict::NotClaimed
+                }
+            };
+            let bi = || match (value.get(), skipped) {
+                (0x41, false) => Verdict::Claimed,
+                (0x41, true) => Verdict::Error(ErrorCode::H3_FRAME_UNEXPECTED),
+                _ => Verdict::NotClaimed,
+            };
+            check!(ClientInitiatedBidirectional, value, skipped, bi());
+            check!(ServerInitiatedBidirectional, value, skipped, bi());
+            check!(ClientInitiatedUnidirectional, value, skipped, uni());
+            check!(ServerInitiatedUnidirectional, value, skipped, uni());
+            if value.get() != 0x41 {
+                // RFC 9114 §6.1: no ordinary request on a server-opened stream.
+                assert_eq!(
+                    verdict(
+                        <All as StreamSet<ServerInitiatedBidirectional, All>>::judge(
+                            value, skipped
+                        )
+                    ),
+                    Verdict::ErrorUnlessClaimed(ErrorCode::H3_STREAM_CREATION_ERROR),
+                );
+            }
         }
     }
 }

@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17): the SETTINGS_WT_ENABLED setting and the error codes"
+description = "WebTransport over HTTP/3 settings, stream headers and error codes (draft-ietf-webtrans-http3-17)"
 
 [dependencies]
+nitori_codec.workspace = true
 nitori_hetero.workspace = true
 hatate_wire.workspace = true
 nitori_call.workspace = true
@@ -20,5 +21,4 @@ hatate_wire_datagram.workspace = true
 hatate_wire_extended_connect.workspace = true
 hatate_wire_qpack.workspace = true
 nitori_call.workspace = true
-nitori_codec.workspace = true
 nitori_io = { workspace = true, features = ["std"] }
