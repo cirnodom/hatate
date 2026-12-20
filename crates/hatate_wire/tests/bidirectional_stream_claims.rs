@@ -1,6 +1,6 @@
 #![feature(impl_trait_in_assoc_type)]
-//! A part that has a frame type of its own on bidirectional streams, as
-//! WebTransport has 0x41: HTTP/3's verdict on a client's stream that starts
+//! A part that uses a frame type as a bidirectional stream signal, as
+//! WebTransport uses 0x41: HTTP/3's verdict on a client's stream that starts
 //! with it gives way to the part's claim, and stands if no part claims it.
 use frunk_core::{
     HList,
@@ -47,7 +47,8 @@ struct Taken;
 macro_rules! parts {
     ($part:ty, $claims:expr) => {
         impl FramePart for $part {
-            const FRAME_TYPES: &'static ClaimedValues = &TYPES;
+            const FRAME_TYPES: &'static ClaimedValues = &ClaimedValues::NONE;
+            const STREAM_SIGNALS: &'static ClaimedValues = &TYPES;
         }
 
         impl<K: StreamKind> FramePartOn<K> for $part {
@@ -198,7 +199,8 @@ start!(read_alone, HList![Part], |known| match known {
     Coproduct::Inr(none) => match none {},
 });
 
-/// The stream starts with the value 0x41 in two bytes, then a Length.
+/// The stream starts with the signal 0x41 in two bytes, then two bytes
+/// for the part taking the stream.
 const WIRE: [u8; 4] = [0x40, 0x41, 0x00, 0xaa];
 
 #[test]

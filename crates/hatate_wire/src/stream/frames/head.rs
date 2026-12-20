@@ -3,11 +3,15 @@ use crate::{
     Role,
     frame::{
         Frame,
-        codec::{ReadFrameError, ReadFrameHeadError, check_frame_type, read_length, read_type},
-        set::FrameSetOn,
+        codec::{
+            ReadFrameError, ReadFrameHeadError, UnexpectedFrameTypeError, check_frame_type,
+            read_length, read_type,
+        },
+        set::{FrameSet, FrameSetOn, is_stream_signal},
     },
     poisonable::PoisonableError,
 };
+use core::marker::PhantomData;
 use nitori_call::ReceiverAccess;
 use nitori_codec::{DecodeFrom, DecodeOn, Poison, Whole};
 use nitori_io::{Combine, Read, Value};
@@ -43,20 +47,20 @@ pub(super) async fn read_after_type<
     ))
 }
 
-/// The Type and Length of a frame, as read and before the type is checked.
-struct HeadBytes<M> {
-    r#type: Value<VarIntField<VarInt>, M>,
-    length: Value<VarIntField<VarInt>, M>,
+/// The bytes to read as a [`Whole`]. The list selects the syntax. A
+/// stream signal is complete at the end of its Type. The position and
+/// role checks follow the complete read, so a rejection leaves the
+/// poison state clean.
+enum NextHeadBytes<L, M> {
+    End,
+    Signal(VarInt, PhantomData<fn() -> L>),
+    Frame {
+        r#type: Value<VarIntField<VarInt>, M>,
+        length: Value<VarIntField<VarInt>, M>,
+    },
 }
 
-/// The head of the next frame as one value, or `None` if the stream ends
-/// before its first byte: the value that is read as a [`Whole`].
-///
-/// The type is checked after the value is read: the check needs the role of
-/// the endpoint, which a [`DecodeOn`] value has no place for.
-struct NextHeadBytes<M>(Option<HeadBytes<M>>);
-
-impl<'x, S, M> DecodeOn<&'x mut S> for NextHeadBytes<M>
+impl<'x, S, L: FrameSet, M> DecodeOn<&'x mut S> for NextHeadBytes<L, M>
 where
     S: ReceiverAccess<Family: Read<Metadata = M>>,
     M: Combine + Unpin,
@@ -67,10 +71,14 @@ where
     fn decode_on(io: &'x mut S) -> Self::DecodingOn {
         async move {
             let Some(r#type) = read_type(&mut *io).await? else {
-                return Ok(Self(None));
+                return Ok(Self::End);
             };
+            let value = r#type.value.get();
+            if is_stream_signal::<L>(value) {
+                return Ok(Self::Signal(value, PhantomData));
+            }
             let length = read_length(&mut *io).await?;
-            Ok(Self(Some(HeadBytes { r#type, length })))
+            Ok(Self::Frame { r#type, length })
         }
     }
 }
@@ -95,7 +103,7 @@ where
     A: ReceiverAccess<Family: Read<Error = PoisonableError<E>, Metadata = M> + Poison>,
     M: Combine + Unpin,
 {
-    let Whole(NextHeadBytes(bytes)) = match Whole::<NextHeadBytes<M>>::decode_from(&mut *io).await {
+    let Whole(bytes) = match Whole::<NextHeadBytes<L, M>>::decode_from(&mut *io).await {
         Ok(whole) => whole,
         Err(source) => {
             return Err(match source.into_host() {
@@ -106,14 +114,19 @@ where
             });
         }
     };
-    let Some(HeadBytes { r#type, length }) = bytes else {
-        return Ok(None);
+    let unexpected = |source| ReadFirstFrameError::Head {
+        source: ReadFrameHeadError::Unexpected { source },
     };
-    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role).map_err(|source| {
-        ReadFirstFrameError::Head {
-            source: ReadFrameHeadError::Unexpected { source },
+    let (r#type, length) = match bytes {
+        NextHeadBytes::End => return Ok(None),
+        NextHeadBytes::Signal(frame_type, _) => {
+            return Err(unexpected(UnexpectedFrameTypeError::NotAllowedOnStream {
+                frame_type,
+            }));
         }
-    })?;
+        NextHeadBytes::Frame { r#type, length } => (r#type, length),
+    };
+    let frame_type = check_frame_type::<L, K>(r#type.value.get(), role).map_err(unexpected)?;
     // invariant: the frame type is the value that was read at this width.
     let value =
         VarIntField::new(frame_type, r#type.value.width()).expect("the width held the value");

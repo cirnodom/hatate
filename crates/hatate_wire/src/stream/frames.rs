@@ -42,7 +42,11 @@ use head::{read_after_type, read_head};
 ///
 /// The stream keeps the poison state of the [`Whole`] values read from its IO
 /// ([`Poisonable`]); the IO itself is any receiver or access. Each head is
-/// read as one. A call dropped before the first byte of a head leaves the IO
+/// read as one. This includes the Type and Length for an ordinary frame,
+/// even one that is not allowed here. A
+/// [`stream signal`](crate::frame::set::FrameSet::STREAM_SIGNALS) has
+/// only the Type and is rejected without reading another byte.
+/// A call dropped before the first byte of a head leaves the IO
 /// as it was; one dropped or failing after a byte leaves the stream refusing
 /// every read ([`NextFrameError::Refused`]). A head whose type was rejected
 /// was read whole, so the stream is not poisoned; it remembers the rejection

@@ -118,6 +118,21 @@ impl ClaimedValues {
         !self.excludes(&RangeInclusive::new(value, value))
     }
 
+    /// Empty parts and reversed ranges claim no values.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.excludes(&(VarInt::ZERO..=VarInt::MAX))
+    }
+
+    /// A single point declared as one range, for a direct comparison.
+    pub(crate) const fn single_point(&self) -> Option<VarInt> {
+        match self.0 {
+            Values::Ranges([range]) if range.start().get() == range.end().get() => {
+                Some(*range.start())
+            }
+            _ => None,
+        }
+    }
+
     /// Whether no value of `self` is reserved ([`is_reserved`]).
     pub const fn avoids_reserved(&self) -> bool {
         match self.0 {
