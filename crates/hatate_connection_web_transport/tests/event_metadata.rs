@@ -1,11 +1,12 @@
 //! Mark each byte on the receiving side of a real WebTransport session.
-//! A field's metadata must reproduce exactly its own bytes, in wire order.
+//! A field's metadata must reproduce its bytes and their stream offsets in wire order.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
 
 use std::{
     cell::RefCell,
     num::NonZeroUsize,
+    ops::Range,
     pin::{Pin, pin},
     rc::Rc,
     task::{Context, Poll},
@@ -36,16 +37,30 @@ use nitori_io::{
 use sakuya_var_int::VarIntWidth;
 
 #[derive(Default, Clone)]
-struct Marks(Vec<u8>);
+struct Marks {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+}
 
 impl Combine for Marks {
     fn combine(mut self, next: Self) -> Self {
-        self.0.extend(next.0);
+        self.bytes.extend(next.bytes);
+        self.offsets.extend(next.offsets);
         self
     }
 }
 
-struct Marked(MemoryReceiveStream);
+struct Marked {
+    stream: MemoryReceiveStream,
+    offset: usize,
+}
+
+impl Marked {
+    fn new(stream: MemoryReceiveStream) -> Self {
+        Self { stream, offset: 0 }
+    }
+}
+
 family_receiver!(impl [] for Marked);
 
 impl Read for Marked {
@@ -84,12 +99,20 @@ impl ReadChunk for Marked {
     where
         Self: 'v,
     {
-        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        let this = host.get_pin_mut().get_mut();
+        let mut view = Pin::new(&mut this.stream).view();
         MemoryReceiveStream::poll_read_chunk(Pin::new(&mut view), cx, NonZeroUsize::MIN).map_ok(
             |chunk| {
-                chunk.map(|segment| ChunkSegment {
-                    metadata: Marks(segment.chunk.to_vec()),
-                    chunk: segment.chunk,
+                chunk.map(|segment| {
+                    let start = this.offset;
+                    this.offset += segment.chunk.len();
+                    ChunkSegment {
+                        metadata: Marks {
+                            bytes: segment.chunk.to_vec(),
+                            offsets: (start..this.offset).collect(),
+                        },
+                        chunk: segment.chunk,
+                    }
                 })
             },
         )
@@ -106,17 +129,21 @@ impl Skip for Marked {
     where
         Self: 'v,
     {
-        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
-        MemoryReceiveStream::poll_skip(Pin::new(&mut view), cx, maximum)
+        let this = host.get_pin_mut().get_mut();
+        let mut view = Pin::new(&mut this.stream).view();
+        MemoryReceiveStream::poll_skip(Pin::new(&mut view), cx, maximum).map_ok(|count| {
+            this.offset += count.unwrap_or_default();
+            count
+        })
     }
 }
 
 impl ReceiveStream for Marked {
     fn stream_id(&self) -> StreamId {
-        self.0.stream_id()
+        self.stream.stream_id()
     }
     fn stop_sending(&mut self, code: ErrorCode) {
-        self.0.stop_sending(code)
+        self.stream.stop_sending(code)
     }
 }
 
@@ -136,7 +163,11 @@ impl QuicLayer for MarkedLayer {
     type Ended<'a> = <MemoryLayer as QuicLayer>::Ended<'a>;
 
     fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
-        async { QuicLayer::accept_unidirectional(&self.0).await.map(Marked) }
+        async {
+            QuicLayer::accept_unidirectional(&self.0)
+                .await
+                .map(Marked::new)
+        }
     }
 
     fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
@@ -147,7 +178,7 @@ impl QuicLayer for MarkedLayer {
         async {
             let stream = QuicLayer::accept_bidirectional(&self.0).await?;
             Ok(Bidi {
-                receive: Marked(stream.receive),
+                receive: Marked::new(stream.receive),
                 send: stream.send,
             })
         }
@@ -157,7 +188,7 @@ impl QuicLayer for MarkedLayer {
         async {
             let stream = QuicLayer::open_bidirectional(&self.0).await?;
             Ok(Bidi {
-                receive: Marked(stream.receive),
+                receive: Marked::new(stream.receive),
                 send: stream.send,
             })
         }
@@ -207,6 +238,7 @@ type Shared = Rc<RefCell<ConnectionDriver<MarkedWt>>>;
 struct Rig {
     _peer: MemoryLayer,
     stream: MemoryBidirectionalStream,
+    sent: usize,
     session: Pin<Box<Session<Shared>>>,
     driver: Shared,
 }
@@ -241,7 +273,8 @@ impl Rig {
         let control = peer.open_unidirectional();
         control.write(&CLIENT_CONTROL);
         let stream = peer.open_bidirectional();
-        stream.send.write(&wire_connect());
+        let request_head = wire_connect();
+        stream.send.write(&request_head);
         let mut request = complete(&driver, handle.accept_request()).unwrap();
         let head = complete(
             &driver,
@@ -264,13 +297,28 @@ impl Rig {
         Self {
             _peer: peer,
             stream,
+            sent: request_head.len(),
             session,
             driver,
         }
     }
 
-    fn send(&self, capsules: &[u8]) {
-        self.stream.send.write(&data_frame(capsules))
+    fn write_frames(&mut self, frames: &[u8]) {
+        self.stream.send.write(frames);
+        self.sent += frames.len();
+    }
+
+    /// Offsets of just the DATA payload, measured by the sending side.
+    fn send(&mut self, capsules: &[u8]) -> Range<usize> {
+        self.write_frames(&data_frame(capsules));
+        self.sent - capsules.len()..self.sent
+    }
+
+    fn fragmented(&mut self, capsules: &[u8]) -> Vec<usize> {
+        capsules
+            .iter()
+            .flat_map(|&byte| self.send(&[byte]))
+            .collect()
     }
 
     /// Poll the next event until it needs more input, then drop the read.
@@ -301,7 +349,9 @@ impl Rig {
 // WT_CLOSE_SESSION in four bytes, length six in two bytes.
 const CLOSE: &[u8] = &[0x80, 0, 0x28, 0x43, 0x40, 6, 1, 2, 3, 4, b'o', b'k'];
 
-fn verify(close: ReceivedClose<Marks>) {
+fn verify(close: ReceivedClose<Marks>, offsets: impl IntoIterator<Item = usize>) {
+    let offsets: Vec<_> = offsets.into_iter().collect();
+    assert_eq!(offsets.len(), CLOSE.len());
     assert_eq!(close.application_error_code(), 0x01020304);
     assert_eq!(close.application_error_message(), "ok");
     let ReceivedClose::Capsule { header, value } = close else {
@@ -310,25 +360,35 @@ fn verify(close: ReceivedClose<Marks>) {
     let h = header.capsule_header();
     assert_eq!(h.capsule_type_field().width(), VarIntWidth::Four);
     assert_eq!(h.length_field().width(), VarIntWidth::Two);
-    assert_eq!(h.capsule_type.metadata.0, &CLOSE[..4]);
-    assert_eq!(h.length.metadata.0, &CLOSE[4..6]);
-    assert_eq!(value.application_error_code.metadata.0, &CLOSE[6..10]);
-    assert_eq!(value.application_error_message.metadata.0, b"ok");
+    assert_eq!(h.capsule_type.metadata.bytes, &CLOSE[..4]);
+    assert_eq!(h.length.metadata.bytes, &CLOSE[4..6]);
+    assert_eq!(value.application_error_code.metadata.bytes, &CLOSE[6..10]);
+    assert_eq!(value.application_error_message.metadata.bytes, b"ok");
+    assert_eq!(h.capsule_type.metadata.offsets, &offsets[..4]);
+    assert_eq!(h.length.metadata.offsets, &offsets[4..6]);
+    assert_eq!(
+        value.application_error_code.metadata.offsets,
+        &offsets[6..10]
+    );
+    assert_eq!(
+        value.application_error_message.metadata.offsets,
+        &offsets[10..]
+    );
 }
 
 #[test]
 fn no_progress_then_after_close_then_fin() {
     let mut rig = Rig::new();
     rig.cancel();
-    rig.send(&CLOSE[..6]);
+    let head = rig.send(&CLOSE[..6]);
     rig.cancel();
     rig.cancel();
-    rig.send(&CLOSE[6..]);
+    let value = rig.send(&CLOSE[6..]);
     rig.cancel();
     assert!(rig.stream.receive.finished());
     rig.cancel();
     rig.stream.send.end();
-    verify(rig.close());
+    verify(rig.close(), head.chain(value));
     assert!(matches!(
         complete(&rig.driver, rig.session.as_mut().next_event()),
         Err(NextEventError::Inactive { .. })
@@ -339,10 +399,10 @@ fn no_progress_then_after_close_then_fin() {
 fn split_everywhere_and_finish_immediately() {
     for split in 1..CLOSE.len() {
         let mut rig = Rig::new();
-        rig.send(&CLOSE[..split]);
-        rig.send(&CLOSE[split..]);
+        let first = rig.send(&CLOSE[..split]);
+        let second = rig.send(&CLOSE[split..]);
         rig.stream.send.end();
-        verify(rig.close());
+        verify(rig.close(), first.chain(second));
     }
 }
 
@@ -363,12 +423,12 @@ fn partial_header_code_or_message_is_interrupted() {
 fn trailing_data_is_rejected_without_losing_close() {
     for wait in [false, true] {
         let mut rig = Rig::new();
-        rig.send(CLOSE);
+        let positions = rig.send(CLOSE);
         if wait {
             rig.cancel();
         }
         rig.send(b"x");
-        verify(rig.close());
+        verify(rig.close(), positions);
         assert_eq!(rig.stream.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
         assert_eq!(
             rig.stream.receive.reset_code(),
@@ -392,8 +452,8 @@ fn skipped_tail_does_not_leak_into_drain() {
         let SessionEvent::UninterpretedCapsuleReceived(mut capsule) = rig.event() else {
             panic!("expected an uninterpreted capsule")
         };
-        assert_eq!(capsule.header.capsule_type.metadata.0, [0x40, 5]);
-        assert_eq!(capsule.header.length.metadata.0, [0x40, 3]);
+        assert_eq!(capsule.header.capsule_type.metadata.bytes, [0x40, 5]);
+        assert_eq!(capsule.header.length.metadata.bytes, [0x40, 3]);
         assert_eq!(
             capsule.header.capsule_type_field().width(),
             VarIntWidth::Two
@@ -402,14 +462,59 @@ fn skipped_tail_does_not_leak_into_drain() {
             .unwrap()
             .unwrap();
         assert_eq!(&first.chunk[..], b"a");
-        assert_eq!(first.metadata.0, b"a");
+        assert_eq!(first.metadata.bytes, b"a");
     }
     let SessionEvent::DrainRequested(header) = rig.event() else {
         panic!("expected WT_DRAIN_SESSION")
     };
-    assert_eq!(header.capsule_type.metadata.0, [0x80, 0, 0x78, 0xae]);
-    assert_eq!(header.length.metadata.0, [0x40, 0]);
+    assert_eq!(header.capsule_type.metadata.bytes, [0x80, 0, 0x78, 0xae]);
+    assert_eq!(header.length.metadata.bytes, [0x40, 0]);
     assert_eq!(header.length_field().width(), VarIntWidth::Two);
+}
+
+#[test]
+fn field_offsets_survive_fragmented_skip_and_wait_for_fin() {
+    let mut rig = Rig::new();
+    let driver = rig.driver.clone();
+    let unknown = rig.fragmented(&[0x40, 5, 0x40, 4, 0, 0]);
+    {
+        let SessionEvent::UninterpretedCapsuleReceived(mut capsule) = rig.event() else {
+            panic!("expected an uninterpreted capsule")
+        };
+        assert_eq!(capsule.header.capsule_type.metadata.bytes, [0x40, 5]);
+        assert_eq!(capsule.header.capsule_type.metadata.offsets, &unknown[..2]);
+        assert_eq!(capsule.header.length.metadata.bytes, [0x40, 4]);
+        assert_eq!(capsule.header.length.metadata.offsets, &unknown[2..4]);
+        let first = complete(&driver, capsule.value.read_chunk_unpin(NonZeroUsize::MIN))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first.chunk[..], &[0]);
+        assert_eq!(first.metadata.bytes, [0]);
+        assert_eq!(first.metadata.offsets, &unknown[4..5]);
+    }
+
+    // Only one of the three unread bytes is available. Neither empty DATA
+    // nor a reserved frame containing identical bytes can satisfy the skip.
+    rig.write_frames(&[0, 0, 0x21, 2, 0, 0]);
+    rig.cancel();
+    rig.fragmented(&[0, 0]);
+    let drain = rig.fragmented(&[0x80, 0, 0x78, 0xae, 0x40, 0]);
+    let SessionEvent::DrainRequested(header) = rig.event() else {
+        panic!("expected WT_DRAIN_SESSION")
+    };
+    assert_eq!(header.capsule_type.metadata.bytes, [0x80, 0, 0x78, 0xae]);
+    assert_eq!(header.capsule_type.metadata.offsets, &drain[..4]);
+    assert_eq!(header.length.metadata.bytes, [0x40, 0]);
+    assert_eq!(header.length.metadata.offsets, &drain[4..]);
+
+    // An unknown frame repeats the message bytes between the two DATA frames.
+    let mut positions = rig.fragmented(&CLOSE[..11]);
+    rig.write_frames(&[0x2a, 2, b'o', b'k']);
+    positions.extend(rig.fragmented(&CLOSE[11..]));
+    rig.cancel();
+    assert!(rig.stream.receive.finished());
+    rig.stream.send.end();
+    verify(rig.close(), positions);
 }
 
 #[test]
@@ -426,7 +531,8 @@ fn fin_has_no_header_but_explicit_empty_close_has_one() {
     let ReceivedClose::Capsule { header, value } = rig.close() else {
         panic!("expected an explicit close")
     };
-    assert_eq!(header.capsule_header().length.metadata.0, [4]);
-    assert_eq!(value.application_error_code.metadata.0, [0; 4]);
-    assert!(value.application_error_message.metadata.0.is_empty());
+    assert_eq!(header.capsule_header().length.metadata.bytes, [4]);
+    assert_eq!(value.application_error_code.metadata.bytes, [0; 4]);
+    assert!(value.application_error_message.metadata.bytes.is_empty());
+    assert!(value.application_error_message.metadata.offsets.is_empty());
 }
