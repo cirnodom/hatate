@@ -313,6 +313,12 @@ impl<S: SharedConnection> RequestStreamReader<S> {
         self
     }
 
+    pub(crate) fn shares_method_slot(&self, slot: &MethodSlot) -> bool {
+        self.method_slot
+            .as_ref()
+            .is_some_and(|own| own.same_request(slot))
+    }
+
     /// The identifier of the request stream ([RFC 9114 §6.1]).
     ///
     /// [RFC 9114 §6.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.1

@@ -39,19 +39,23 @@ impl<S: WebTransportConnection> Session<S> {
     ///
     /// # Errors
     ///
-    /// [`DeclareSessionError`], checked in the order of its variants, of
-    /// which those of the other role do not occur. The connection ended,
-    /// the request is not an extended CONNECT request or its final response
-    /// was reached, or the peer's SETTINGS have not arrived: the two ends
-    /// are given back as they were. A client finds the server's SETTINGS or
-    /// transport parameters short of what WebTransport requires, or the
-    /// connection keeps another session: the two ends are given back as
-    /// they were, and the client does not establish the session
-    /// ([draft §3.1], [draft §5.1]); the request was sent already, and the
-    /// application resets the stream. A server finds the client's short, or the
-    /// connection keeps another session: the server resets the stream and
-    /// stops the client from sending on it, with H3_MESSAGE_ERROR
-    /// ([draft §3.1]) or with H3_REQUEST_REJECTED ([draft §5.1]).
+    /// Checks follow the order of the [`DeclareSessionError`] variants,
+    /// skipping those of the other role. The first check is whether the
+    /// reader and writer belong to the same request at this endpoint.
+    /// A mismatch returns both unchanged, even if the connection has ended,
+    /// before taking a session slot or acquiring either datagram handle.
+    ///
+    /// Both ends are also returned unchanged if the connection ended,
+    /// the request is not an extended CONNECT request, the final response
+    /// was reached, or the peer's SETTINGS have not arrived.
+    ///
+    /// If the peer lacks a required setting or transport parameter
+    /// ([draft §3.1]), or the connection already has a session
+    /// ([draft §5.1]), the result depends on the role. A client gets
+    /// both ends back unchanged and the application resets the stream
+    /// of the request it already sent. A server resets the stream and
+    /// stops the client from sending on it, with H3_MESSAGE_ERROR for
+    /// missing requirements or H3_REQUEST_REJECTED for a second session.
     ///
     /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
@@ -64,6 +68,9 @@ impl<S: WebTransportConnection> Session<S> {
     pub fn declare(request: Request<S>) -> Result<Self, DeclareSessionError<S>> {
         use declare_session_error as error;
 
+        if !request.send.is_paired_with(&request.receive) {
+            return error::MismatchedRequestSnafu { request }.fail();
+        }
         let stream = request.send.id();
         let extended_connect = request.send.request_is_extended_connect();
         let connection = request.send.connection_handle().clone();
@@ -309,6 +316,14 @@ impl fmt::Display for ClientRequirement {
 #[derive(Snafu)]
 #[snafu(module)]
 pub enum DeclareSessionError<S: WebTransportConnection> {
+    /// The reader and writer did not come from opening or accepting the
+    /// same request. Neither end has been reset or stopped by this call.
+    #[snafu(display("the reader and writer do not belong to the same request"))]
+    MismatchedRequest {
+        /// The two ends as supplied, which can be paired again with their
+        /// original counterparts.
+        request: Request<S>,
+    },
     /// The connection has ended.
     #[snafu(display("the connection has ended"))]
     ConnectionEnded {
@@ -406,6 +421,9 @@ pub enum DeclareSessionError<S: WebTransportConnection> {
 impl<S: WebTransportConnection> fmt::Debug for DeclareSessionError<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MismatchedRequest { .. } => {
+                f.debug_struct("MismatchedRequest").finish_non_exhaustive()
+            }
             Self::ConnectionEnded { source, .. } => f
                 .debug_struct("ConnectionEnded")
                 .field("source", source)

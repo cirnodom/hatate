@@ -248,6 +248,20 @@ impl<S: SharedConnection> RequestStreamWriter<S> {
         self.id
     }
 
+    /// Whether this writer and `reader` were returned together by one call to
+    /// [`ConnectionHandle::open_request`] or [`ConnectionHandle::accept_request`].
+    ///
+    /// The stream identifiers must match, and the ends must share the same
+    /// request at this endpoint. Different connections can use the same
+    /// stream identifier, even for requests with the same method.
+    pub fn is_paired_with(&self, reader: &crate::RequestStreamReader<S>) -> bool {
+        self.id == reader.id()
+            && self
+                .method
+                .as_ref()
+                .is_some_and(|slot| reader.shares_method_slot(slot))
+    }
+
     /// The connection handle of this request stream.
     pub const fn connection_handle(&self) -> &ConnectionHandle<S> {
         &self.connection

@@ -87,6 +87,11 @@ impl MethodSlot {
         Self::default()
     }
 
+    /// Each request gets a fresh slot shared by its reader and writer.
+    pub(crate) fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Notes the method of the request.
     #[cfg(test)]
     pub(crate) fn set(&self, method: &Method) {
