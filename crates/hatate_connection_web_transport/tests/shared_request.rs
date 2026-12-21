@@ -438,6 +438,7 @@ fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
 
         // The transport supplies the wakeup. The pending call must see the
         // abort before it can return the now available byte.
+        wake.take();
         peer.write(b"x");
         assert!(wake.take());
         assert!(matches!(
