@@ -179,8 +179,9 @@ impl<S: WebTransportConnection> Session<S, Client> {
     /// but the builder could not represent it. No partial head is returned.
     /// Check [`Self::state`] before continuing. A final response still settles
     /// the handshake, including access to a rejected response's body through
-    /// [`Self::connect_stream`]. Other failures report a stream error or an
-    /// inactive handshake.
+    /// [`Self::connect_stream`]. A stream failure ends the session and
+    /// revokes all early streams and datagrams before returning the
+    /// original error. Later calls report an inactive handshake.
     pub async fn read_response<B: BuildHeaders>(
         &mut self,
     ) -> Result<B::Output, ReadResponseError<ReceiveErrorOf<S>, B::Error>>
@@ -216,6 +217,19 @@ impl<S: WebTransportConnection> Session<S, Client> {
             },
         )
         .await
+        .inspect_err(|error| {
+            // The response reader cannot recover from a stream failure.
+            // A local builder error is inside the Ok result.
+            super::forget(&self.datagram_receiver, stream);
+            self.end = Some(super::SessionEnd::ReadFailed);
+            let code = match error {
+                ReadRequestStreamError::Malformed { .. } => {
+                    hatate_wire::error_code::ErrorCode::H3_MESSAGE_ERROR
+                }
+                _ => hatate_wire_web_transport::WT_SESSION_GONE,
+            };
+            self.writer.reset(code);
+        })
         .context(read_response_error::ReadSnafu)?;
         head.context(read_response_error::BuildSnafu)
     }

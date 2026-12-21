@@ -1,6 +1,6 @@
 //! A single value lent by the reader. The application can keep it until
 //! it has made its decision, without blocking the writer.
-use super::super::SessionEnd;
+use super::super::{SessionEnd, running::Life};
 use super::{
     NextEventError, Outcome, ReadTurn, ReceiveErrorOf, SessionReader, TerminatedSessionError,
     WebTransportConnection, wake,
@@ -10,9 +10,11 @@ use core::{
     fmt,
     num::NonZeroUsize,
     pin::{Pin, pin},
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
-use hatate_connection::{DataFrames, DataFramesSource, ReadRequestStreamError, RequestStreamRole};
+use hatate_connection::{
+    DataFrames, DataFramesSource, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
+};
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use nitori_call::{Receiver, ReceiverFamily, Segmented};
 use nitori_io::{
@@ -42,7 +44,9 @@ pub enum ReadCapsuleValueError<E> {
 
 /// The bytes of one uninterpreted capsule. The caller must finish the
 /// enclosing capsule explicitly, including after reading its final byte.
-/// The reader never sees payload from the next capsule.
+/// The reader never sees payload from the next capsule. A FIN before
+/// the declared end terminates the session with [`SessionEnd::ReadFailed`].
+/// The read loop receives [`NextEventError::Truncated`] once.
 pub struct CapsuleValue<
     'a,
     S: WebTransportConnection + 'static,
@@ -76,6 +80,31 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
     }
 }
 
+// A synchronous application poll can unwind. Return its direction before
+// acting on cancellation so another task never waits for a lost reader.
+struct Reading<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> {
+    owner: &'a SessionReader<S, R, Y>,
+    input: Option<RequestStreamReader<S, R>>,
+    unread: u64,
+}
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Drop
+    for Reading<'_, S, R, Y>
+{
+    fn drop(&mut self) {
+        if let Some(input) = self.input.take() {
+            let _ = self.owner.0.visit(|work| {
+                work.reader.returned(input);
+                if matches!(work.life, Life::Live) {
+                    work.interrupt(Outcome::End(SessionEnd::ReadCancelled), WT_SESSION_GONE);
+                } else {
+                    wake(&mut work.resident);
+                }
+            });
+        }
+    }
+}
+
 /// A call borrows only this entry. Each IO operation obtains and releases
 /// the session state inside its own synchronous poll, before control
 /// returns to application code. No tree component is lent to a decoder.
@@ -99,11 +128,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             &mut Context<'_>,
         ) -> Poll<Result<T, ReadRequestStreamError<ReceiveErrorOf<S>>>>,
     ) -> Poll<Result<T, ReadCapsuleValueError<ReceiveErrorOf<S>>>> {
-        self.reader.0.read(
+        let mut loan = ready!(self.reader.0.read(
             |work| {
                 if work.end().is_some() {
-                    // Like next_event, wait for the closing write's outcome.
-                    // A cancellation or failure may still change its cause.
+                    // A closing write or an outstanding poll can still
+                    // affect the final result.
                     work.reading = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
@@ -123,21 +152,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                     }
                     return Poll::Pending;
                 }
-                let mut value = ReadLimit::borrowing(frames, &mut work.unread);
-                match poll(&mut value, cx) {
-                    Poll::Pending => {
-                        work.reading = Some(cx.waker().clone());
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(value)) => {
-                        work.reading = None;
-                        Poll::Ready(Ok(value))
-                    }
-                    Poll::Ready(Err(source)) => {
-                        work.interrupt(Outcome::End(SessionEnd::ReadFailed), WT_SESSION_GONE);
-                        Poll::Ready(Err(ReadCapsuleValueError::Read { source }))
-                    }
-                }
+                work.reading = None;
+                Poll::Ready(Ok(Reading {
+                    owner: self.reader,
+                    input: Some(work.reader.take_for_poll()),
+                    unread: work.unread,
+                }))
             },
             |out| {
                 // A failure while the resident read the next DATA header is
@@ -151,7 +171,37 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                     Poll::Ready(Err(TerminatedSessionError { end: out.end() }.into()))
                 }
             },
-        )
+        ))?;
+        // Run the buffer and bound methods outside the shared borrow.
+        // Neither the reader nor a reference into the tree escapes this poll.
+        let result = {
+            let input = loan.input.as_mut().expect("the poll owns the reader");
+            let mut value = ReadLimit::borrowing(input.data_frames(), &mut loan.unread);
+            poll(&mut value, cx)
+        };
+        let ended = self.reader.0.visit(|work| {
+            work.reader
+                .returned(loan.input.take().expect("the poll returns the reader once"));
+            work.unread = loan.unread;
+            if let Life::Done(out) = &work.life {
+                wake(&mut work.resident);
+                return Some(out.end());
+            }
+            match &result {
+                Poll::Pending => work.reading = Some(cx.waker().clone()),
+                Poll::Ready(Err(_)) if matches!(work.life, Life::Live) => {
+                    work.interrupt(Outcome::End(SessionEnd::ReadFailed), WT_SESSION_GONE);
+                }
+                Poll::Ready(_) => {}
+            }
+            None
+        })?;
+        if result.is_pending()
+            && let Some(end) = ended
+        {
+            return Poll::Ready(Err(TerminatedSessionError { end }.into()));
+        }
+        result.map_err(|source| ReadCapsuleValueError::Read { source })
     }
 }
 
@@ -252,7 +302,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
         view.get_mut().with_payload(cx, |value, cx| {
-            Source::<S>::poll_skip(pin!(Pin::new(value).view()), cx, maximum)
+            if **value.quota() == 0 {
+                return Poll::Ready(Ok(None));
+            }
+            // Evaluate a caller-defined bound before borrowing the transport.
+            let bound = Min::min(maximum, usize::MAX);
+            Source::<S>::poll_skip(pin!(Pin::new(value).view()), cx, bound)
         })
     }
 }

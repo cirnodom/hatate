@@ -284,6 +284,54 @@ fn a_declared_session_is_aborted_with_a_code() {
 }
 
 #[test]
+fn a_reset_during_the_handshake_ends_early_access_without_dropping_the_session() {
+    use hatate_connection_web_transport::{OpenError, StreamAccessError, StreamsEndedError};
+    use hatate_wire_web_transport::WT_SESSION_GONE;
+    use std::{sync::Arc, task::Poll};
+
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let streams = request_streams(&client, &server, connect("/reset"));
+    let mut session = Session::declare(streams.client).unwrap();
+    let copy = session.share();
+    let _opened = complete(&[&client], copy.open_bidirectional()).unwrap();
+    let peer = server.layer.accept_bidirectional().unwrap();
+    let signal = Arc::new(common::Signal::default());
+    let mut waiting = pin!(copy.accept_bidirectional());
+    assert!(signal.poll(waiting.as_mut()).is_pending());
+    assert!(!signal.take());
+
+    streams.server.send.reset(ErrorCode::H3_REQUEST_REJECTED);
+    let Err(ReadResponseError::Read { source }) =
+        complete(&ends, session.read_response::<ResponseHeaders>())
+    else {
+        panic!("the reset should fail the handshake");
+    };
+    assert_eq!(
+        common::reset_code::<()>(Err(source)),
+        ErrorCode::H3_REQUEST_REJECTED
+    );
+    sends_no_datagrams(copy.datagram_sender());
+    assert!(signal.take());
+    assert!(matches!(
+        signal.poll(waiting.as_mut()),
+        Poll::Ready(Err(StreamsEndedError))
+    ));
+    assert_eq!(peer.receive.reset_code(), Some(WT_SESSION_GONE));
+    assert_eq!(peer.send.stopped(), Some(WT_SESSION_GONE));
+    assert!(matches!(
+        poll(pin!(copy.open_unidirectional())),
+        Poll::Ready(Err(OpenError::Access {
+            source: StreamAccessError::Ended { .. }
+        }))
+    ));
+    // The old owner and its copy still exist while a new handshake starts.
+    let next = request_streams(&client, &server, connect("/again"));
+    let _next = Session::declare(next.client).unwrap();
+    ended_before_start(pin!(session), SessionEnd::ReadFailed);
+}
+
+#[test]
 fn final_responses_204_205_and_206_reject_the_session() {
     for status in [204, 205, 206] {
         let (client, server) = default_pair();

@@ -9,7 +9,9 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use hatate_connection::{ReadRequestStreamError, RequestStreamReader, RequestStreamRole};
+use hatate_connection::{
+    DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole, quic::StreamId,
+};
 use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
@@ -104,7 +106,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             unreachable!("only a rejected session can have lent its body")
         };
         let work = Work {
-            reader,
+            reader: BodyReader::Ready(reader),
             writer: self.writer,
             delivery: self.datagram_receiver,
             _sender: self.datagram_sender,
@@ -128,7 +130,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
 // The stream ends stay together. The resident call, not this component,
 // holds the pinned operation that may be part way through a DATA header.
 pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
-    pub(super) reader: RequestStreamReader<S, R>,
+    pub(super) reader: BodyReader<S, R>,
     pub(super) writer: ConnectWriter<S, R>,
     delivery: DeferredDatagrams<S>,
     _sender: DatagramSender<S>,
@@ -138,6 +140,65 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
     pub(super) resident: Option<Waker>,
     pub(super) reading: Option<Waker>,
     pub(super) writing: Option<Waker>,
+}
+
+// A poll of the capsule payload may call application code. While the
+// poll holds the reader, the driver can still accept a termination and
+// record which STOP_SENDING to issue on return.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each session keeps its reader inline except during a synchronous payload poll"
+)]
+pub(super) enum BodyReader<S: WebTransportConnection, R: RequestStreamRole> {
+    Ready(RequestStreamReader<S, R>),
+    Polling {
+        id: StreamId,
+        stop: Option<ErrorCode>,
+    },
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
+    fn id(&self) -> StreamId {
+        match self {
+            Self::Ready(reader) => reader.id(),
+            Self::Polling { id, .. } => *id,
+        }
+    }
+
+    pub(super) fn data_frames(&mut self) -> DataFrames<'_, S> {
+        let Self::Ready(reader) = self else {
+            unreachable!("only the owner of the read turn can lend DATA")
+        };
+        reader.data_frames()
+    }
+
+    pub(super) fn take_for_poll(&mut self) -> RequestStreamReader<S, R> {
+        let loan = Self::Polling {
+            id: self.id(),
+            stop: None,
+        };
+        let Self::Ready(reader) = core::mem::replace(self, loan) else {
+            unreachable!("there is a single application reader")
+        };
+        reader
+    }
+
+    pub(super) fn returned(&mut self, mut reader: RequestStreamReader<S, R>) {
+        let Self::Polling { stop, .. } = self else {
+            unreachable!("only the current poll can return the reader")
+        };
+        if let Some(code) = *stop {
+            reader.stop_sending(code);
+        }
+        *self = Self::Ready(reader);
+    }
+
+    pub(super) fn stop_sending(&mut self, code: ErrorCode) {
+        match self {
+            Self::Ready(reader) => reader.stop_sending(code),
+            Self::Polling { stop, .. } => *stop = Some(code),
+        }
+    }
 }
 
 pub(super) enum ReadTurn<M> {
@@ -190,6 +251,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
             Life::Done(out) => Some(out.end()),
         }
     }
+    pub(super) fn polling(&self) -> bool {
+        matches!(self.reader, BodyReader::Polling { .. }) || self.writer.polling()
+    }
+
     pub(super) fn close_directions(&mut self) {
         if matches!(self.life, Life::Live) {
             forget(&self.delivery, self.reader.id());
@@ -254,9 +319,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
         if let Self::Running(driver) = self {
             let result = driver.lend(|work| {
                 let value = action(work);
-                let finished = match &mut work.life {
-                    Life::Done(out) if !work.writer.polling() => Some(out.take()),
-                    _ => None,
+                let finished = if !work.polling()
+                    && let Life::Done(out) = &mut work.life
+                {
+                    Some(out.take())
+                } else {
+                    None
                 };
                 (value, finished)
             });
@@ -286,9 +354,9 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             if let State::Running(driver) = state {
                 driver.advance(cx);
                 let _ = state.visit(|work| {
-                    if matches!(work.life, Life::Done(_)) && work.writer.polling() {
-                        // The internal read call has completed. Its waker no
-                        // longer drives the task still awaiting this writer.
+                    if matches!(work.life, Life::Done(_)) && work.polling() {
+                        // The last poll to return must wake the task that
+                        // is now driving the session.
                         work.resident = Some(cx.waker().clone());
                     }
                 });
@@ -305,8 +373,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 {
     fn drop(&mut self) {
         let _ = self.0.visit(|work| {
-            // A completed read may still be waiting for the writer to return
-            // from an application poll. Preserve its result and FIN or reset.
+            // A completed operation may still be waiting for an application
+            // poll to return. Preserve its result and termination code.
             let cause = match work.life {
                 Life::Done(_) => return,
                 // Stop waiting for FIN without revoking the peer close

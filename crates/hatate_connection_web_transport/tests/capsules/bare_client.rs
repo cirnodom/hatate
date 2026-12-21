@@ -538,6 +538,142 @@ fn malformed_capsules_reset_the_stream() {
     }
 }
 
+#[derive(Clone)]
+struct Bound<F>(F);
+impl<F: Fn()> nitori_io::Min<usize> for Bound<F> {
+    type Output = usize;
+
+    fn min(self, n: usize) -> usize {
+        (self.0)();
+        core::cmp::min(n, 1)
+    }
+}
+
+#[test]
+fn a_capsule_skip_bound_can_abort_the_same_session() {
+    use std::{
+        cell::Cell,
+        pin::{Pin, pin},
+        sync::Arc,
+        task::Poll,
+    };
+
+    let mut bare = BareClient::new();
+    bare.send(&capsule(0x1234, b"ab"));
+    let ends = [&bare.server];
+    let live = &mut bare.session;
+    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) =
+        complete(&ends, drive(&mut live.driver, live.reader.next_event()))
+    else {
+        panic!("expected an application capsule")
+    };
+    let code = ErrorCode::H3_REQUEST_CANCELLED;
+    let expected = SessionEnd::Aborted { code };
+    let latest = Arc::new(common::Signal::default());
+    // The session must remain available to the other directions until
+    // the reader returns from its poll. The bound can be evaluated twice.
+    let other = Cell::new(Some((&mut live.writer, &mut live.driver)));
+    let abort = || {
+        if let Some((writer, driver)) = other.take() {
+            writer.abort(code).unwrap();
+            assert!(latest.poll(Pin::new(driver)).is_pending());
+            latest.take();
+        }
+    };
+    let result = common::poll(pin!(value.payload.skip_unpin(Bound(abort))));
+    assert!(other.take().is_none(), "the bound must run");
+    assert!(matches!(result, Poll::Ready(Ok(Some(1)))));
+    value.finish();
+    assert!(latest.take());
+    assert_eq!(
+        latest.poll(Pin::new(&mut live.driver)),
+        Poll::Ready(expected)
+    );
+    assert_eq!(bare.stream.receive.reset_code(), Some(code));
+    assert_eq!(bare.stream.send.stopped(), Some(code));
+    terminated(&ends, live, expected);
+}
+
+#[test]
+fn unwinding_an_application_bound_does_not_strand_the_capsule_reader() {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        pin::pin,
+    };
+
+    let mut bare = BareClient::new();
+    bare.send(&capsule(0x1234, b"ab"));
+    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut value)) = bare.next_event() else {
+        panic!("expected an application capsule")
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bound = Bound(|| panic!("abandon a capsule read"));
+        common::poll(pin!(value.payload.skip_unpin(bound)))
+    }));
+    assert!(result.is_err());
+    // Returning the capsule afterwards cannot undo the cancellation.
+    value.finish();
+    let ends = [&bare.server];
+    assert_eq!(
+        complete(&ends, &mut bare.session.driver),
+        SessionEnd::ReadCancelled
+    );
+    assert_eq!(bare.stream.receive.reset_code(), Some(WT_SESSION_GONE));
+    assert_eq!(bare.stream.send.stopped(), Some(WT_SESSION_GONE));
+    terminated(&ends, &mut bare.session, SessionEnd::ReadCancelled);
+}
+
+#[test]
+fn a_short_application_value_fails_as_soon_as_the_driver_observes_fin() {
+    use hatate_connection_web_transport::{FinishSessionError, ReadCapsuleValueError};
+
+    let mut bare = BareClient::new();
+    bare.send(&[5, 2, b'a']);
+    bare.stream.send.end();
+    let ends = [&bare.server];
+    let live = &mut bare.session;
+    let Ok(SessionEvent::UninterpretedCapsuleReceived(mut capsule)) =
+        complete(&ends, drive(&mut live.driver, live.reader.next_event()))
+    else {
+        panic!("expected a capsule");
+    };
+    let byte = complete(
+        &ends,
+        drive(
+            &mut live.driver,
+            capsule.payload.read_chunk_unpin(NonZeroUsize::MIN),
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bytes(byte.chunk), b"a");
+    let result = complete(
+        &ends,
+        drive(
+            &mut live.driver,
+            capsule.payload.read_chunk_unpin(NonZeroUsize::MIN),
+        ),
+    );
+    let reason = TerminatedSessionError {
+        end: SessionEnd::ReadFailed,
+    };
+    assert!(matches!(
+        result,
+        Err(ReadCapsuleValueError::Terminated { source }) if source == reason
+    ));
+    capsule.finish();
+    // No intervening driver poll may be needed to bar a successful finish.
+    assert!(matches!(
+        live.writer.finish(),
+        Err(FinishSessionError::Terminated { source }) if source == reason
+    ));
+    assert!(matches!(
+        complete(&ends, live.reader.next_event()),
+        Err(NextEventError::Truncated)
+    ));
+    bare.assert_reset_after_end();
+}
+
 #[test]
 fn a_dropped_read_goes_on_where_it_stopped() {
     let mut bare = BareClient::new();

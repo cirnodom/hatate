@@ -6,7 +6,7 @@ use core::{
     ops::ControlFlow,
     pin::{Pin, pin},
     str::Utf8Error,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 #[cfg(doc)]
@@ -30,7 +30,7 @@ use nitori_call::{
 #[cfg(doc)]
 use nitori_io::prelude::*;
 use nitori_io::{
-    AtEndExt as _,
+    AtEnd as _, AtEndExt as _,
     adapters::{Joined, SegmentJoin},
 };
 use snafu::Snafu;
@@ -362,7 +362,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
         cx: &mut Context<'_>,
     ) -> Poll<()> {
         if matches!(self.life, Life::Done(_)) {
-            if self.writer.polling() {
+            if self.polling() {
                 self.resident = Some(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -377,22 +377,35 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
             ReadTurn::Offered(_) | ReadTurn::Drain(_) => return Poll::Pending,
             ReadTurn::Taken { next } => {
                 if next.is_some() {
+                    debug_assert_ne!(self.unread, 0);
                     let mut frames = self.reader.data_frames();
-                    let result = DataFramesSource::<S>::poll_ready(
+                    let mut view = pin!(Pin::new(&mut frames).view());
+                    // poll_ready skips empty DATA and can also finish at FIN.
+                    // The application still needs bytes from this capsule.
+                    let end = match ready!(DataFramesSource::<S>::poll_ready(
                         progress.next,
-                        pin!(Pin::new(&mut frames).view()),
+                        view.as_mut(),
                         cx,
-                    );
-                    match result {
-                        Poll::Ready(Ok(())) => wake(next),
-                        Poll::Ready(Err(source)) => {
+                    )) {
+                        Ok(()) => ready!(DataFramesSource::<S>::poll_at_end(view, cx)),
+                        Err(source) => Err(source),
+                    };
+                    match end {
+                        Ok(false) => wake(next),
+                        Ok(true) => {
+                            self.interrupt(
+                                Outcome::Failure(NextEventError::Truncated),
+                                ErrorCode::H3_MESSAGE_ERROR,
+                            );
+                            return Poll::Ready(());
+                        }
+                        Err(source) => {
                             self.interrupt(
                                 Outcome::Failure(NextEventError::Read { source }),
                                 WT_SESSION_GONE,
                             );
                             return Poll::Ready(());
                         }
-                        Poll::Pending => {}
                     }
                 }
                 return Poll::Pending;
