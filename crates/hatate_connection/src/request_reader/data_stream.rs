@@ -39,13 +39,12 @@ use super::{
 use crate::{
     Client, ConnectionDriver, ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError,
     RequestStreamRole, SharedConnection,
-    codeless::Codeless,
     error::StreamReadError,
     protocol::{
         ConnectionComposition, ReadRequest, RequestAbort, Selected, TrackRequestStreams,
         streams::Wires,
     },
-    quic::{Metadata, QuicLayer, ReceiveError, StreamId},
+    quic::{Metadata, ReceiveError, StreamId},
     state::RequestFrames,
 };
 
@@ -663,12 +662,7 @@ impl<S: SharedConnection> MessageReader<S> {
 }
 
 /// The family of the payload of a DATA frame of a reader of `S`.
-type PayloadFamily<S> = PayloadSource<
-    Codeless<
-        <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream as Receiver>::Family,
-        crate::state::PositionOf<<S as SharedConnection>::Composition>,
-    >,
->;
+type PayloadFamily<S> = PayloadSource<super::data_input::Source<S>>;
 
 /// The reader of a view.
 fn reader_of<'a, S: SharedConnection>(

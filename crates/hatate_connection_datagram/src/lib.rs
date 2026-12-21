@@ -169,6 +169,10 @@
 //! operation or on release. A read or write reports
 //! [`ReadRequestStreamError::DatagramWithoutSemantics`](hatate_connection::ReadRequestStreamError::DatagramWithoutSemantics)
 //! or [`WriteRequestStreamError::DatagramWithoutSemantics`](hatate_connection::WriteRequestStreamError::DatagramWithoutSemantics).
+//! A DATA payload already lent to the application checks for the abort
+//! before it reads or skips stream bytes. Its frame payload error carries
+//! the request read error. Inspecting the header or the remaining length
+//! does not touch the stream.
 //! Acquiring a new sender or receiver fails with [`NoDatagramSemanticsError`].
 //!
 //! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html

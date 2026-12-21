@@ -324,8 +324,10 @@ fn a_stream_the_peer_reset_inside_a_payload_gives_the_code_of_the_peer_through_t
             matches!(
                 failure,
                 PayloadError::Host {
-                    source: StreamReadError {
-                        source: MemoryReadError::Reset { code }
+                    source: ReadError::Stream {
+                        source: StreamReadError {
+                            source: MemoryReadError::Reset { code }
+                        }
                     }
                 } if code == ErrorCode::H3_REQUEST_CANCELLED
             ),
@@ -356,7 +358,7 @@ fn the_failures_of_the_streams_are_errors_that_have_the_failure_of_the_layer_as_
     }
 
     is_error::<ReadError>();
-    is_error::<PayloadError<StreamReadError<MemoryReadError>>>();
+    is_error::<PayloadError<ReadError>>();
     is_error::<WriteRequestStreamError<MemoryWriteError>>();
     is_error::<FinishRequestStreamError<MemoryWriteError>>();
 
@@ -366,7 +368,7 @@ fn the_failures_of_the_streams_are_errors_that_have_the_failure_of_the_layer_as_
     let error = ReadError::from(StreamReadError { source: reset });
     assert!(chain(&error).any(|error| error.downcast_ref::<MemoryReadError>() == Some(&reset)));
     let failure = PayloadError::Host {
-        source: StreamReadError { source: reset },
+        source: ReadError::from(StreamReadError { source: reset }),
     };
     assert!(chain(&failure).any(|error| error.downcast_ref::<MemoryReadError>() == Some(&reset)));
     let stopped = MemoryWriteError::Stopped {

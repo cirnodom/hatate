@@ -14,6 +14,7 @@
 //! - `fault`: what a read of the stream found wrong, before the reader decides.
 //! - [`frame`]: the frames, and the payload of a DATA frame.
 //! - `content`: what the content of a message is, as its head says.
+//! - `data_input`: reading a borrowed DATA frame on behalf of the request.
 //! - `data_stream`: the DATA frames of a reader read as one stream
 //!   ([`DataStreamReader`]).
 //! - `input`: what a reader has of its stream, and the heads of its frames.
@@ -28,6 +29,7 @@
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 //! [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
 mod content;
+mod data_input;
 mod data_stream;
 mod error;
 mod fault;
@@ -411,7 +413,12 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
                     // invariant: a DATA frame was just given, which only a
                     // reader that has its frames does.
                     .expect("a reader that read a DATA frame has its frames");
-                Ok(Some(F::data(Data(DataPayload::new(frames.frame_ref())))))
+                Ok(Some(F::data(Data(DataPayload::new(
+                    frames.frame_ref(),
+                    &mut self.stream.stage,
+                    &self.stream.request,
+                    &mut self.stream.cancellation,
+                )))))
             }
             Step::End => Ok(None),
         }
@@ -471,6 +478,10 @@ impl<S: SharedConnection> MessageReader<S> {
     /// [`RequestStreamReader::into_stream`] does, and keeps the reader, which
     /// has no stream after it.
     fn take_stream(&mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
+        // An abort during a DATA loan stops the stream in place.
+        if self.stage == Stage::Failed {
+            return None;
+        }
         if self.payload_truncated() {
             // The frame was cut short: the connection fails, and the stream
             // is not given.
@@ -570,9 +581,7 @@ impl<S: SharedConnection> MessageReader<S> {
 
     /// Stop this direction once and let the requesting read report why.
     fn aborted(&mut self) -> Option<crate::protocol::RequestAbort> {
-        let reason = self
-            .request
-            .pending_abort(self.connection.shared(), StreamSide::Receive)?;
+        let reason = self.cancellation.pending_abort(&self.request)?;
         self.stop(reason.code());
         Some(reason)
     }

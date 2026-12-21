@@ -11,7 +11,10 @@ use crate::error::{
     StreamReadError,
 };
 
-/// Why [`RequestStreamReader::next_frame`] gave no frame.
+/// Why [`RequestStreamReader::next_frame`] gave no frame, or why reading
+/// data from the request failed. A [`DataPayload`](crate::DataPayload)
+/// keeps this error inside its frame payload error when a request abort
+/// or a transport failure prevents it from reading the stream.
 ///
 /// What is wrong with the message or with the connection is that of the peer;
 /// the read that found it has told the peer: the connection failed with a

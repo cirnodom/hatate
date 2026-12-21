@@ -401,6 +401,14 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         }
     }
 
+    /// An abort due on the next operation of this reader or its DATA payload.
+    pub(crate) fn pending_abort(
+        &self,
+        request: &crate::request_record::RequestRecord,
+    ) -> Option<crate::protocol::RequestAbort> {
+        request.pending_abort(&self.shared, StreamSide::Receive)
+    }
+
     /// The connection fails: dropping this tells the encoder nothing, nor
     /// that the receiving side closed.
     pub(crate) const fn disarm(&mut self) {

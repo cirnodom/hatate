@@ -335,6 +335,75 @@ fn a_datagram_abort_stops_the_next_body_operation_even_inside_a_frame() {
 }
 
 #[test]
+fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
+    use common::poll;
+    use hatate_connection::{Data, ReadRequestStreamError};
+    use hatate_wire::{error_code::ErrorCodeOf as _, frame::payload::PayloadError};
+    use hatate_wire_datagram::H3_DATAGRAM_ERROR;
+    use nitori_io::prelude::*;
+    use std::{num::NonZeroUsize, pin::pin, task::Poll};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Operation {
+        Read,
+        Chunk,
+        Skip,
+    }
+
+    for op in [Operation::Read, Operation::Chunk, Operation::Skip] {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        let mut streams = request_streams(&client, &server, get());
+        let rx = streams.server.receive.datagram_receiver().unwrap();
+        let tx = streams.client.send.datagram_sender().unwrap();
+        tx.declare(DatagramDeclaration::Use).unwrap();
+        complete(&ends, streams.client.send.write_data(b"ab".as_slice())).unwrap();
+        let mut reader = streams.server.receive;
+        let Some(RequestStreamFrame::Data(Data(mut payload))) =
+            complete(&ends, reader.next_frame::<RequestStreamFrame<_>>()).unwrap()
+        else {
+            panic!("expected a DATA payload");
+        };
+        let first = complete(&ends, payload.read_chunk_unpin(NonZeroUsize::MIN))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes(first.chunk), b"a");
+
+        rx.declare(DatagramDeclaration::WithoutSemantics).unwrap();
+        tx.send(Bytes::from_static(b"no semantics")).unwrap();
+        settle(&client, &server);
+        let peer = streams.client.send.into_send_stream();
+        let result = match op {
+            Operation::Read => {
+                let mut out = [0; 1];
+                poll(pin!(payload.read_unpin(&mut out.as_mut_slice()))).map_ok(drop)
+            }
+            Operation::Chunk => {
+                poll(pin!(payload.read_chunk_unpin(NonZeroUsize::MIN))).map_ok(drop)
+            }
+            Operation::Skip => poll(pin!(payload.skip_unpin(1usize))).map_ok(drop),
+        };
+        assert!(
+            matches!(&result, Poll::Ready(Err(error)) if error.error_code() == Some(H3_DATAGRAM_ERROR)),
+            "{op:?}: {result:?}"
+        );
+        assert!(matches!(
+            result,
+            Poll::Ready(Err(PayloadError::Host {
+                source: ReadRequestStreamError::DatagramWithoutSemantics,
+            }))
+        ));
+        assert_eq!(payload.remaining(), 1);
+        assert!(matches!(
+            poll(pin!(payload.read_chunk_unpin(NonZeroUsize::MIN))),
+            Poll::Ready(Err(PayloadError::Failed))
+        ));
+        assert_eq!(peer.stopped(), Some(H3_DATAGRAM_ERROR));
+        assert!(reader.into_stream().is_none());
+    }
+}
+
+#[test]
 fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
     use common::poll;
     use hatate_connection::{ReadRequestStreamError, quic::DatagramLayer as _};

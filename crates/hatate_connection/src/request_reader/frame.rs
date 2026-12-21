@@ -6,16 +6,20 @@ use hatate_wire::frame::{
     payload::{FramePayload, PayloadLimit, PayloadSource},
 };
 use nitori_call::{Receiver, ReceiverFamily};
+use nitori_codec::staged::MapIo;
 use nitori_io::Value;
 use sakuya_var_int::{VarInt, VarIntField};
 
 use iku_semantics::field::{FieldLine, FieldSection, WithIndexing};
 use iku_uri::Authority;
 
+use super::{
+    Stage,
+    data_input::{DataInput, DataSource},
+};
 use crate::{
-    Headers, LayerOf, PseudoHeaders, SharedConnection,
-    codeless::Codeless,
-    quic::{Metadata, QuicLayer},
+    Headers, LayerOf, PseudoHeaders, SharedConnection, message::CancelOnDrop, quic::Metadata,
+    request_record::RequestRecord,
 };
 
 /// Builds one received head or trailer section from its typed pseudo-headers
@@ -204,13 +208,14 @@ impl<T, M: Clone> FrameHeader<T, &M> {
 /// skips what is left of the payload.
 ///
 /// A read fails with a [`PayloadError`](hatate_wire::frame::payload::PayloadError)
-/// whose failure of the stream is a
-/// [`StreamReadError`](crate::error::StreamReadError), the one failure of the
-/// receiving end of a request stream that
-/// [`ReadRequestStreamError::Stream`](crate::ReadRequestStreamError::Stream)
-/// has as well: its source is the failure of the layer
-/// ([`ReceiveError`](crate::quic::ReceiveError)), with the code of the peer's
-/// RESET_STREAM in it.
+/// whose [`Host`](hatate_wire::frame::payload::PayloadError::Host) holds
+/// the request's read error. [`Stream`](crate::ReadRequestStreamError::Stream)
+/// carries the original [`StreamReadError`](crate::error::StreamReadError)
+/// and the failure of the layer, including the peer's RESET_STREAM code.
+/// When a datagram aborts this request, the next read or skip that would
+/// reach the stream stops the peer and reports
+/// [`DatagramWithoutSemantics`](crate::ReadRequestStreamError::DatagramWithoutSemantics).
+/// The end and length queries only examine the frame's local limit.
 ///
 /// A stream that ends inside the payload is a frame cut short
 /// ([RFC 9114 §7.1]): the error of the payload says so, and has the code of
@@ -223,7 +228,7 @@ impl<T, M: Clone> FrameHeader<T, &M> {
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 pub struct DataPayload<'a, S: SharedConnection> {
-    payload: Payload<'a, S>,
+    payload: FramePayload<DataInput<'a, S>, &'a mut PayloadLimit>,
     header: FrameHeader<DataFrameType, Metadata<LayerOf<S::Choices>>>,
 }
 
@@ -231,6 +236,9 @@ impl<'a, S: SharedConnection> DataPayload<'a, S> {
     /// The reader has classified the current frame as DATA.
     pub(super) fn new<T: Copy>(
         frame: Frame<T, Payload<'a, S>, &Metadata<LayerOf<S::Choices>>>,
+        stage: &'a mut Stage,
+        request: &'a RequestRecord,
+        cancellation: &'a mut CancelOnDrop<S>,
     ) -> Self {
         let header = FrameHeader {
             r#type: Value {
@@ -245,7 +253,12 @@ impl<'a, S: SharedConnection> DataPayload<'a, S> {
             },
         };
         Self {
-            payload: frame.into_payload(),
+            payload: frame.into_payload().map_io(|stream| DataInput {
+                stream,
+                stage,
+                request,
+                cancellation,
+            }),
             header: header.cloned(),
         }
     }
@@ -278,12 +291,7 @@ impl<S: SharedConnection> core::fmt::Debug for DataPayload<'_, S> {
 
 /// A payload is read as its limited source of the receiving end.
 impl<S: SharedConnection> Receiver for DataPayload<'_, S> {
-    type Family = PayloadSource<
-        Codeless<
-            <<LayerOf<<S as SharedConnection>::Choices> as QuicLayer>::ReceiveStream as Receiver>::Family,
-        crate::state::PositionOf<<S as SharedConnection>::Composition>,
-        >,
-    >;
+    type Family = PayloadSource<DataSource<S>>;
 
     fn view<'v>(self: Pin<&'v mut Self>) -> <Self::Family as ReceiverFamily>::ReceiverView<'v>
     where

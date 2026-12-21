@@ -189,7 +189,17 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
 
     /// Stops the peer from sending with `code` now, and not when dropped.
     pub(crate) fn stop(mut self, code: ErrorCode) {
-        self.on_drop = Some(code);
+        self.stop_borrowed(code);
+    }
+
+    /// Stop while the frame payload still holds the stream. Neither a
+    /// later stop nor dropping the request may issue a second STOP_SENDING.
+    pub(crate) fn stop_borrowed(&mut self, code: ErrorCode) {
+        if self.on_drop.take().is_some()
+            && let Some(stream) = self.stream.as_mut()
+        {
+            stream.stop_sending(code);
+        }
     }
 
     /// Gives the stream up without stopping the peer: it sent all it had, or
