@@ -1,9 +1,21 @@
 //! Collect a single response field, including its original representation.
-use crate::common::{complete, connect, default_pair, request_streams, response};
-use hatate_connection::{BuildHeaders, PseudoHeaders, ReceivedFieldLine};
-use hatate_connection_extended_connect::RequestPseudoHeaders;
-use hatate_connection_web_transport::{ReadResponseError, Session, SessionState};
+use crate::common::{
+    Request, Wt, complete, connect, default_pair, get, poll, request_streams, response,
+};
+use bytes::Bytes;
+use hatate_connection::{
+    BuildHeaders, PseudoHeaders, ReceivedFieldLine, ReleasedReceiveStream, RequestStreamRole,
+};
+use hatate_connection_datagram::{
+    DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
+};
+use hatate_connection_extended_connect::{RequestPseudoHeaders, RequestStreamFrame};
+use hatate_connection_web_transport::{
+    DeclareSessionError, ReadResponseError, Session, SessionState, WriteResponseError,
+};
 use hatate_qpack::field_line::FieldLine as WireFieldLine;
+use hatate_wire::error_code::ErrorCode;
+use iku_capsule::CapsuleMessageFieldError;
 use iku_semantics::{
     field::{FieldLine, FieldName, FieldValue, WithIndexing},
     head::ResponseControl,
@@ -103,6 +115,7 @@ fn running_out_of_room_during_push_preserves_the_rejection_body() {
     head.fields.append(line("x-first", "one"));
     head.fields.append(line("x-second", "two"));
     head.fields.append(line("content-length", "7"));
+    head.fields.append(line("content-type", "text/plain"));
     complete(&ends, remote.write_response(head)).unwrap();
     let mut remote = pin!(remote);
     {
@@ -124,4 +137,165 @@ fn running_out_of_room_during_push_preserves_the_rejection_body() {
     let mut body = Vec::new();
     complete(&ends, Pin::new(&mut data).read_to_end(&mut body)).unwrap();
     assert_eq!(body, b"missing");
+}
+
+fn forbidden() -> [(FieldLine, CapsuleMessageFieldError); 2] {
+    [
+        (
+            line("content-length", "0"),
+            CapsuleMessageFieldError::ContentLength,
+        ),
+        (
+            line("content-type", "text/plain"),
+            CapsuleMessageFieldError::ContentType,
+        ),
+    ]
+}
+
+fn returned<R: RequestStreamRole>(
+    request: Request<Wt, R>,
+    expected: CapsuleMessageFieldError,
+) -> Request<Wt, R> {
+    let id = request.send.id();
+    let Err(DeclareSessionError::ForbiddenField { request, source }) = Session::declare(request)
+    else {
+        panic!("expected the request back with a capsule field error")
+    };
+    assert_eq!(source, expected);
+    assert_eq!(request.send.id(), id);
+    assert!(request.send.is_paired_with(&request.receive));
+    request
+}
+
+#[test]
+fn a_forbidden_field_returns_both_requests_and_takes_neither_session_slot() {
+    for (field, expected) in forbidden() {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        let mut ordinary = get();
+        ordinary.fields.append(field.clone());
+        let http = request_streams(&client, &server, ordinary);
+        assert!(matches!(
+            Session::declare(http.client),
+            Err(DeclareSessionError::NotExtendedConnect { .. })
+        ));
+
+        let mut offer = connect("/invalid");
+        offer.fields.append(field);
+        let request = request_streams(&client, &server, offer);
+        let mut local = returned(request.client, expected);
+        let mut remote = returned(request.server, expected);
+        let next = request_streams(&client, &server, connect("/valid"));
+        let _client_session = Session::declare(next.client).unwrap();
+        let _server_session = Session::declare(next.server).unwrap();
+
+        // The original pair can still carry an ordinary HTTP rejection.
+        complete(&ends, remote.send.write_headers(response(404))).unwrap();
+        assert!(matches!(
+            complete(&ends, local.receive.next_frame::<RequestStreamFrame<_>>()),
+            Ok(Some(RequestStreamFrame::Headers(head)))
+                if matches!(&head.pseudo, PseudoHeaders::Response(status) if status.value.get() == 404)
+        ));
+    }
+}
+
+#[test]
+fn the_server_can_correct_a_success_response_before_any_bytes_are_written() {
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let request = request_streams(&client, &server, connect("/correct"));
+    let mut local = Session::declare(request.client).unwrap();
+    let mut remote = Session::declare(request.server).unwrap();
+    for (field, expected) in forbidden() {
+        let mut head = response(200);
+        head.fields.append(field);
+        assert!(matches!(
+            complete(&ends, remote.write_response(head)),
+            Err(WriteResponseError::ForbiddenField { source }) if source == expected
+        ));
+        assert_eq!(remote.state(), SessionState::Declared);
+    }
+    let mut corrected = response(200);
+    corrected.fields.append(line("x-corrected", "yes"));
+    complete(&ends, remote.write_response(corrected)).unwrap();
+    let received = complete(&ends, local.read_response::<OneLine<false>>()).unwrap();
+    assert_eq!(received.status().get(), 200);
+    assert_eq!(received.field.unwrap().line.name.as_bytes(), b"x-corrected");
+    assert_eq!(local.state(), SessionState::Established);
+    assert_eq!(remote.state(), SessionState::Established);
+}
+
+fn invalid_success<const PROTOCOL_ONLY: bool>(
+    field: FieldLine,
+    expected: CapsuleMessageFieldError,
+) {
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let mut request = request_streams(&client, &server, connect("/invalid-response"));
+    let mut local = Session::declare(request.client).unwrap();
+    let receiver = local.datagram_receiver().clone();
+    let sender = request.server.send.datagram_sender().unwrap();
+    sender.declare(DatagramDeclaration::Use).unwrap();
+    let marker = request_streams(&client, &server, get());
+    let marker_tx = marker.server.send.datagram_sender().unwrap();
+    let marker_rx = marker.client.receive.datagram_receiver().unwrap();
+    marker_tx.declare(DatagramDeclaration::Use).unwrap();
+    marker_rx.declare(DatagramDeclaration::Use).unwrap();
+
+    assert_eq!(local.id().get().get(), 0);
+    let early = server.layer.open_unidirectional();
+    early.write(&[0x40, 0x54, 0, b'x']);
+    sender.send(Bytes::from_static(b"early")).unwrap();
+    marker_tx.send(Bytes::from_static(b"marker")).unwrap();
+    // The second HTTP datagram puts the first one before the response.
+    assert_eq!(
+        complete(&ends, marker_rx.receive()).unwrap(),
+        Some(Bytes::from_static(b"marker"))
+    );
+    let copy = local.share();
+    let mut waiting = pin!(copy.accept_unidirectional());
+    assert!(poll(waiting.as_mut()).is_pending());
+    assert!(poll(pin!(receiver.receive())).is_pending());
+    assert_eq!(early.stopped(), None);
+
+    // The generic HTTP writer has no knowledge of the capsule handshake.
+    let mut head = response(200);
+    head.fields.append(line("x-first", "one"));
+    head.fields.append(line("x-second", "two"));
+    head.fields.append(field);
+    complete(&ends, request.server.send.write_headers(head)).unwrap();
+    assert!(matches!(
+        complete(&ends, local.read_response::<OneLine<PROTOCOL_ONLY>>()),
+        Err(ReadResponseError::ForbiddenField { source }) if source == expected
+    ));
+    assert_eq!(local.state(), SessionState::Declared);
+    assert!(complete(&ends, receiver.receive()).unwrap().is_none());
+    assert!(matches!(
+        poll(waiting.as_mut()),
+        std::task::Poll::Ready(Err(hatate_connection_web_transport::StreamsEndedError))
+    ));
+    assert_eq!(
+        early.stopped(),
+        Some(hatate_wire_web_transport::WT_SESSION_GONE)
+    );
+    let ReleasedReceiveStream::Frames(frames) = request.server.receive.into_stream().unwrap()
+    else {
+        panic!("the server already read the CONNECT request")
+    };
+    assert_eq!(
+        frames.into_io().reset_code(),
+        Some(ErrorCode::H3_MESSAGE_ERROR)
+    );
+    assert_eq!(
+        request.server.send.into_send_stream().stopped(),
+        Some(ErrorCode::H3_MESSAGE_ERROR)
+    );
+}
+
+#[test]
+fn a_forbidden_field_takes_priority_over_filtering_and_local_collection_failure() {
+    for (field, expected) in forbidden() {
+        invalid_success::<true>(field.clone(), expected);
+        invalid_success::<false>(field, expected);
+    }
 }

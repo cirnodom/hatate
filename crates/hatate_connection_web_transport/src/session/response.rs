@@ -18,9 +18,12 @@ use hatate_connection::{
 };
 use hatate_connection_datagram::DeferredDatagrams;
 use hatate_connection_extended_connect::{RequestPseudoHeaders, ResponseHead};
+use hatate_wire::error_code::ErrorCode;
+use hatate_wire_web_transport::WT_SESSION_GONE;
+use iku_capsule::CapsuleMessageFieldError;
 use iku_semantics::{
     field::{FieldLine, FieldSection, WithIndexing},
-    status::StatusCode,
+    status::{StatusClass, StatusCode},
 };
 use iku_uri::Authority;
 use snafu::{ResultExt as _, Snafu};
@@ -74,6 +77,16 @@ pub enum HandshakeError {
     FinalResponseReached,
 }
 
+pub(super) fn prohibited(
+    field: hatate_connection::protocol::ContentField,
+) -> CapsuleMessageFieldError {
+    use hatate_connection::protocol::ContentField;
+    match field {
+        ContentField::Length => CapsuleMessageFieldError::ContentLength,
+        ContentField::Type => CapsuleMessageFieldError::ContentType,
+    }
+}
+
 /// Why the session could not accept another response head from the server.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
@@ -90,12 +103,34 @@ pub enum ReadResponseError<E, B> {
         /// Why.
         source: ReadRequestStreamError<E>,
     },
+    /// A successful response contained a field the Capsule Protocol
+    /// forbids (RFC 9297 §3.2). The client aborted with H3_MESSAGE_ERROR.
+    #[snafu(display("a WebTransport response carries a prohibited field"))]
+    ForbiddenField {
+        /// The offending field.
+        source: CapsuleMessageFieldError,
+    },
     /// A valid response was consumed but the collector could not represent it.
     #[snafu(display("could not collect the CONNECT response"))]
     Build {
         /// Why.
         source: B,
     },
+}
+
+/// A server tried to accept WebTransport with a status the Capsule
+/// Protocol forbids (RFC 9297 §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("status {status} cannot accept WebTransport"))]
+pub struct ForbiddenSessionStatusError {
+    status: StatusCode,
+}
+
+impl ForbiddenSessionStatusError {
+    /// The supplied status, one of 204, 205 and 206.
+    pub const fn status(&self) -> StatusCode {
+        self.status
+    }
 }
 
 /// Why the server did not write the response.
@@ -108,8 +143,21 @@ pub enum WriteResponseError<W> {
         /// Why.
         source: HandshakeError,
     },
+    /// The server cannot use this successful status (RFC 9297 §3.2).
+    #[snafu(transparent)]
+    ForbiddenStatus {
+        /// The forbidden status.
+        source: ForbiddenSessionStatusError,
+    },
+    /// A successful response would enable the Capsule Protocol with
+    /// an incompatible field (RFC 9297 §3.2).
+    #[snafu(display("a WebTransport response would carry a prohibited field"))]
+    ForbiddenField {
+        /// The offending field.
+        source: CapsuleMessageFieldError,
+    },
     /// The writer failed.
-    #[snafu(display("could not write the CONNECT response"))]
+    #[snafu(context(false), display("could not write the CONNECT response"))]
     Write {
         /// Why.
         source: WriteRequestStreamError<W>,
@@ -182,6 +230,12 @@ impl<S: WebTransportConnection> Session<S, Client> {
     /// [`Self::connect_stream`]. A stream failure ends the session and
     /// revokes all early streams and datagrams before returning the
     /// original error. Later calls report an inactive handshake.
+    ///
+    /// [`ReadResponseError::ForbiddenField`] takes priority over local
+    /// collection failure. A response that would enable the Capsule Protocol
+    /// with Content-Length or Content-Type ends the session before it can
+    /// release any early data. A rejecting HTTP response can describe its
+    /// own content with these fields.
     pub async fn read_response<B: BuildHeaders>(
         &mut self,
     ) -> Result<B::Output, ReadResponseError<ReceiveErrorOf<S>, B::Error>>
@@ -200,6 +254,7 @@ impl<S: WebTransportConnection> Session<S, Client> {
         };
         let stream = reader.id();
         let phase = &mut self.phase;
+        let mut forbidden = None;
         let head = hatate_connection_datagram::read_response_with::<
             S,
             B,
@@ -207,8 +262,19 @@ impl<S: WebTransportConnection> Session<S, Client> {
         >(
             reader,
             WebTransportAuthority::grant(),
-            |delivery, status| {
-                *phase = state_for_final_response(status);
+            |delivery, status, field| {
+                let next = state_for_final_response(status);
+                if next == SessionState::Established
+                    && let Some(field) = field
+                {
+                    // Act during the decode loan, before a receiver can
+                    // obtain an early datagram or a pending stream.
+                    forbidden = Some(prohibited(field));
+                    delivery.owner.terminated(stream);
+                    delivery.end();
+                    return;
+                }
+                *phase = next;
                 if delivery.owner.final_response(stream, status) {
                     delivery.end();
                 } else {
@@ -223,14 +289,18 @@ impl<S: WebTransportConnection> Session<S, Client> {
             super::forget(&self.datagram_receiver, stream);
             self.end = Some(super::SessionEnd::ReadFailed);
             let code = match error {
-                ReadRequestStreamError::Malformed { .. } => {
-                    hatate_wire::error_code::ErrorCode::H3_MESSAGE_ERROR
-                }
-                _ => hatate_wire_web_transport::WT_SESSION_GONE,
+                ReadRequestStreamError::Malformed { .. } => ErrorCode::H3_MESSAGE_ERROR,
+                _ => WT_SESSION_GONE,
             };
             self.writer.reset(code);
         })
         .context(read_response_error::ReadSnafu)?;
+        if let Some(source) = forbidden {
+            self.end = Some(super::SessionEnd::ReadFailed);
+            reader.stop_sending(ErrorCode::H3_MESSAGE_ERROR);
+            self.writer.reset(ErrorCode::H3_MESSAGE_ERROR);
+            return Err(ReadResponseError::ForbiddenField { source });
+        }
         head.context(read_response_error::BuildSnafu)
     }
 }
@@ -241,7 +311,10 @@ impl<S: WebTransportConnection> Session<S, Server> {
     ///
     /// # Errors
     ///
-    /// Reports an inactive handshake or the original response writer error.
+    /// A successful status of 204, 205 or 206 or a success head with
+    /// Content-Length or Content-Type is refused before accepting its status
+    /// or writing any bytes. The application can correct the head and retry.
+    /// Also reports an inactive handshake or the original response writer error.
     /// An interruption partway through the successful HEADERS frame leaves
     /// [`Self::state`] at [`SessionState::Declared`]. Use [`Self::abort`] to
     /// end that exchange. The request writer cannot restart a partial frame.
@@ -252,20 +325,25 @@ impl<S: WebTransportConnection> Session<S, Server> {
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {
-        use write_response_error::WriteSnafu;
+        use write_response_error::ForbiddenFieldSnafu;
         self.check_handshake()?;
         let ConnectWriter::Open(writer) = &mut self.writer else {
             unreachable!("a declared session holds the writer")
         };
         let stream = writer.id();
-        let checked = writer.prepare_response(headers).context(WriteSnafu)?;
+        let checked = writer.prepare_response(headers, |status, fields| {
+            if status.class() == StatusClass::Successful {
+                if state_for_final_response(status) == SessionState::Rejected {
+                    return Err(WriteResponseError::from(ForbiddenSessionStatusError {
+                        status,
+                    }));
+                }
+                iku_capsule::check_capsule_message_fields(fields).context(ForbiddenFieldSnafu)?;
+            }
+            Ok(())
+        })?;
         let Some(status) = checked.final_status() else {
-            return checked
-                .encode()
-                .context(WriteSnafu)?
-                .await
-                .into_result()
-                .context(WriteSnafu);
+            return checked.encode()?.await.into_result().map_err(Into::into);
         };
         if state_for_final_response(status) == SessionState::Rejected {
             commit(
@@ -276,14 +354,9 @@ impl<S: WebTransportConnection> Session<S, Server> {
                 || (),
                 |_| true,
             );
-            return checked
-                .encode()
-                .context(WriteSnafu)?
-                .await
-                .into_result()
-                .context(WriteSnafu);
+            return checked.encode()?.await.into_result().map_err(Into::into);
         }
-        let write = checked.encode().context(WriteSnafu)?;
+        let write = checked.encode()?;
         let mut send = pin!(write);
         let sent = poll_fn(|cx| {
             commit(
@@ -296,6 +369,6 @@ impl<S: WebTransportConnection> Session<S, Server> {
             )
         })
         .await;
-        sent.into_result().context(WriteSnafu)
+        sent.into_result().map_err(Into::into)
     }
 }

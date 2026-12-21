@@ -112,7 +112,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {
-        let checked = self.prepare_headers(headers)?;
+        let checked = self.prepare_headers(headers)?.accept()?;
         checked.encode()?.await.into_result()
     }
 
@@ -159,29 +159,6 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
             &message,
             &self.stream.send.request,
         )?;
-        if let (Head::Response(state), Stage::Head, PseudoHeaders::Response(response)) =
-            (message, self.stream.stage, &headers.pseudo)
-            && next != Stage::Head
-        {
-            // Notify tracking parts before encoding. A final status
-            // prevents a later declaration of an extended session, even
-            // if this section is never submitted to the transport.
-            let id = self.stream.id;
-            state.final_response.get_or_insert(response.value);
-            if ConnectionDriver::<S::Composition>::TRACKS
-                && let Some(reason) = self.stream.connection.shared().with(|driver| {
-                    driver.final_response(
-                        id,
-                        StreamSide::Send,
-                        response.value,
-                        &self.stream.send.request,
-                    )
-                })
-            {
-                self.stream.send.abort(reason);
-                return Err(WriteRequestStreamError::aborted(reason));
-            }
-        }
         Ok(CheckedHeaders {
             writer: self,
             headers,
@@ -201,18 +178,27 @@ type CollectedHeaders<H> = Headers<
 
 impl<S: SharedConnection> RequestStreamWriter<S, Server> {
     /// Checks a response for a protocol that takes ownership of the whole
-    /// exchange. It can observe a final status before encoding and arrange
-    /// to release its queues during the last successful QUIC write.
+    /// exchange. The protocol checks the final status and fields before
+    /// the writer accepts that status. It can then release its queues
+    /// during the last successful QUIC write.
     /// Not stable. Use `write_headers` for ordinary HTTP.
     #[doc(hidden)]
-    pub fn prepare_response<H: frame::IntoHeaders>(
+    pub fn prepare_response<H: frame::IntoHeaders, E: From<ErrorOf<S>>>(
         &mut self,
         headers: H,
-    ) -> Result<CheckedHeaders<'_, S, Server, H>, ErrorOf<S>>
+        validate: impl FnOnce(
+            StatusCode,
+            &FieldSection<FieldLine<H::NameData, H::ValueData>>,
+        ) -> Result<(), E>,
+    ) -> Result<CheckedHeaders<'_, S, Server, H>, E>
     where
         Selected<S::Composition>: SendRequest<H::Request>,
     {
-        self.prepare_headers(headers)
+        let checked = self.prepare_headers(headers)?;
+        if let Some(status) = checked.final_status() {
+            validate(status, &checked.headers.fields)?;
+        }
+        Ok(checked.accept()?)
     }
 }
 
@@ -239,6 +225,36 @@ pub struct CheckedHeaders<'a, S: SharedConnection, R: RequestStreamRole, H: fram
 impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
     CheckedHeaders<'a, S, R, H>
 {
+    fn accept(self) -> Result<Self, ErrorOf<S>> {
+        let writer = &mut *self.writer;
+        if let (Head::Response(state), Stage::Head, PseudoHeaders::Response(response)) = (
+            writer.message.head(),
+            writer.stream.stage,
+            &self.headers.pseudo,
+        ) && self.next != Stage::Head
+        {
+            // Notify tracking parts before encoding. A final status
+            // prevents a later declaration of an extended session, even
+            // if this section is never submitted to the transport.
+            let id = writer.stream.id;
+            state.final_response.get_or_insert(response.value);
+            if ConnectionDriver::<S::Composition>::TRACKS
+                && let Some(reason) = writer.stream.connection.shared().with(|driver| {
+                    driver.final_response(
+                        id,
+                        StreamSide::Send,
+                        response.value,
+                        &writer.stream.send.request,
+                    )
+                })
+            {
+                writer.stream.send.abort(reason);
+                return Err(WriteRequestStreamError::aborted(reason));
+            }
+        }
+        Ok(self)
+    }
+
     /// Encode a checked field section using this connection's QPACK tables.
     /// The returned future borrows the writer until resolved or dropped.
     pub fn encode(self) -> Result<EncodedHeaders<'a, S>, ErrorOf<S>> {
@@ -249,7 +265,7 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
             ..
         } = self;
         let class = match &headers.pseudo {
-            PseudoHeaders::Request(pseudo) => Some(method_class(pseudo)),
+            PseudoHeaders::Request(pseudo) => Some(method_class(pseudo, &headers.fields)),
             _ => None,
         };
         let (frame, token) = endpoint

@@ -17,7 +17,7 @@ use crate::{
     qpack_table::DecoderTable,
     quic::StreamId,
     request_reader::{ReceivedLineOf, StartOf},
-    request_record::MethodClass,
+    request_record::{ContentField, MethodClass},
 };
 use iku_pseudo_headers::{PseudoHeaderCollector, PseudoHeaderKind, ReadPseudoHeaderError};
 use iku_semantics::{
@@ -56,7 +56,10 @@ use snafu::ResultExt;
 /// The stream reader must advance even when the local result is an error.
 pub(crate) enum Message {
     Request(MethodClass),
-    Response(StatusCode),
+    Response {
+        status: StatusCode,
+        content: Option<ContentField>,
+    },
     Trailers,
 }
 
@@ -129,7 +132,10 @@ where
                     return Err(MalformedMessageError::SwitchingProtocols);
                 }
                 (
-                    Message::Response(status.value),
+                    Message::Response {
+                        status: status.value,
+                        content: None,
+                    },
                     PseudoHeaders::Response(status),
                     None,
                     false,
@@ -255,6 +261,17 @@ where
             // Retain only length values for the combined list parser, including
             // empty members and error offsets across multiple lines.
             ordinary.lengths.push(value.clone());
+        }
+        // Check the wire names even if the builder ignores this line or
+        // already returned a local error. Keep only the field kind.
+        if let Message::Request(MethodClass::ExtendedConnect(content))
+        | Message::Response { content, .. } = &mut ordinary.message
+        {
+            if name == FieldName::CONTENT_LENGTH {
+                *content = Some(ContentField::Length);
+            } else if content.is_none() && name.as_bytes() == b"content-type" {
+                *content = Some(ContentField::Type);
+            }
         }
         if let Ok(builder) = &mut ordinary.builder
             && let Err(error) = builder.push(

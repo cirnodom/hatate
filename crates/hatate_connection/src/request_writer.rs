@@ -312,7 +312,20 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         // reader can handle an early response. An interrupted HEADERS write
         // leaves it published, but cannot start an extended CONNECT session.
         (R::ROLE == hatate_wire::Role::Server || self.past_head())
-            && self.stream.send.request.get() == Some(MethodClass::ExtendedConnect)
+            && matches!(
+                self.stream.send.request.get(),
+                Some(MethodClass::ExtendedConnect(_))
+            )
+    }
+
+    /// A content field of the extended CONNECT request, if present.
+    /// Only consult this after checking the request form and completion.
+    #[doc(hidden)]
+    pub fn request_content_field(&self) -> Option<crate::protocol::ContentField> {
+        match self.stream.send.request.get() {
+            Some(MethodClass::ExtendedConnect(field)) => field,
+            _ => None,
+        }
     }
 
     /// Writes one [`frame::Headers`] or [`frame::Data`] on this stream.

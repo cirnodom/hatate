@@ -16,7 +16,33 @@ use crate::{
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use iku_semantics::method::Method;
+use iku_semantics::{
+    field::{Field, FieldName, FieldSection},
+    method::Method,
+};
+
+/// A content field an extension can exclude from a CONNECT message.
+/// HTTP/3 already excludes Transfer-Encoding. Content-Length takes
+/// precedence over Content-Type when a head contains both (RFC 9297 §3.2).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentField {
+    /// A Content-Length field, including an explicit zero.
+    Length,
+    /// A Content-Type field.
+    Type,
+}
+
+impl ContentField {
+    pub(crate) fn in_section<L: Field>(fields: &FieldSection<L>) -> Option<Self> {
+        if fields.contains(&FieldName::CONTENT_LENGTH) {
+            return Some(Self::Length);
+        }
+        // A lowercase constant HTTP token.
+        let name = FieldName::from_static("content-type").expect("valid field name");
+        fields.contains(&name).then_some(Self::Type)
+    }
+}
 
 /// What a response depends on of the method of its request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +54,7 @@ pub(crate) enum MethodClass {
     /// CONNECT.
     ///
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    ExtendedConnect,
+    ExtendedConnect(Option<ContentField>),
     /// HEAD: the response has no content.
     Head,
     /// Any other method.
@@ -52,7 +78,7 @@ impl MethodClass {
     ///
     /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
     pub(crate) const fn starts_tunnel(self) -> bool {
-        matches!(self, Self::Connect | Self::ExtendedConnect)
+        matches!(self, Self::Connect | Self::ExtendedConnect(_))
     }
 
     const fn code(self) -> u8 {
@@ -60,7 +86,9 @@ impl MethodClass {
             Self::Connect => 1,
             Self::Head => 2,
             Self::Other => 3,
-            Self::ExtendedConnect => 4,
+            Self::ExtendedConnect(None) => 4,
+            Self::ExtendedConnect(Some(ContentField::Length)) => 5,
+            Self::ExtendedConnect(Some(ContentField::Type)) => 6,
         }
     }
 
@@ -69,7 +97,9 @@ impl MethodClass {
             1 => Some(Self::Connect),
             2 => Some(Self::Head),
             3 => Some(Self::Other),
-            4 => Some(Self::ExtendedConnect),
+            4 => Some(Self::ExtendedConnect(None)),
+            5 => Some(Self::ExtendedConnect(Some(ContentField::Length))),
+            6 => Some(Self::ExtendedConnect(Some(ContentField::Type))),
             _ => None,
         }
     }

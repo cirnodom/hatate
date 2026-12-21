@@ -17,7 +17,7 @@ use crate::{
     SharedConnection,
     error::FrameOrderError,
     head::{self, MalformedMessageError},
-    protocol::{ReadRequest, Selected, StreamSide},
+    protocol::{ContentField, ReadRequest, Selected, StreamSide},
     request_record::MethodClass,
     request_role::{Head as MessageHead, Message as _},
     state::RequestFrames,
@@ -26,7 +26,7 @@ use crate::{
 impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     pub(super) async fn step<B: BuildHeaders>(
         &mut self,
-        settled: impl FnMut(&mut ConnectionDriver<S::Composition>, StatusCode),
+        settled: impl FnMut(&mut ConnectionDriver<S::Composition>, StatusCode, Option<ContentField>),
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
     where
         B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
@@ -103,7 +103,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// trailers.
     async fn headers<B: BuildHeaders>(
         &mut self,
-        mut settled: impl FnMut(&mut ConnectionDriver<S::Composition>, StatusCode),
+        mut settled: impl FnMut(&mut ConnectionDriver<S::Composition>, StatusCode, Option<ContentField>),
     ) -> Result<Step<Result<B::Output, B::Error>>, ReaderError<S>>
     where
         B::Start: for<'m> From<StartOf<'m, B::Request, S::Choices>>,
@@ -131,14 +131,14 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
             frames,
             kind,
             |driver, section| {
-                if let head::Message::Response(status) = section.message
+                if let head::Message::Response { status, content } = section.message
                     && status.class() != StatusClass::Informational
                 {
                     if ConnectionDriver::<S::Composition>::TRACKS {
                         abort = driver.final_response(id, StreamSide::Receive, status, request);
                     }
                     if abort.is_none() {
-                        settled(driver, status);
+                        settled(driver, status, content);
                     }
                 }
             },
@@ -152,12 +152,12 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
                 self.stream.content = request_content(method, section.length);
                 self.stream.stage = Stage::Content;
             }
-            (MessageHead::Response(_), head::Message::Response(status))
+            (MessageHead::Response(_), head::Message::Response { status, .. })
                 if status.class() == StatusClass::Informational =>
             {
                 // An informational response leaves the reader waiting for a final one.
             }
-            (MessageHead::Response(response), head::Message::Response(status)) => {
+            (MessageHead::Response(response), head::Message::Response { status, .. }) => {
                 let method = self.stream.request.get().unwrap_or(MethodClass::Other);
                 self.stream.content = response_content(method, status, section.length);
                 self.stream.stage = Stage::Content;

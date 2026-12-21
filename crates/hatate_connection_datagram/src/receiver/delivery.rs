@@ -126,6 +126,7 @@ pub async fn read_response_with<S, B, C>(
     mut settled: impl for<'a> FnMut(
         Delivery<'a, LayerOf<S::Choices>, C>,
         iku_semantics::status::StatusCode,
+        Option<hatate_connection::protocol::ContentField>,
     ),
 ) -> Result<Result<B::Output, B::Error>, ReadRequestStreamError<ReceiveError<LayerOf<S::Choices>>>>
 where
@@ -144,7 +145,7 @@ where
     hatate_connection::protocol::read_response_with::<S, B, DeliveryNeeds<S::Composition, C>>(
         reader,
         list![proof, DatagramAuthority::grant()],
-        |list_pat![owner, queues], status| {
+        |list_pat![owner, queues], status, content| {
             settled(
                 Delivery {
                     owner,
@@ -152,6 +153,7 @@ where
                     stream,
                 },
                 status,
+                content,
             );
         },
     )

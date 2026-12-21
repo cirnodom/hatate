@@ -126,9 +126,14 @@ fn response<N: AsBuf, V: AsBuf, W, L, E>(
 
 /// The class of the method of the request that `pseudo` are the pseudo-header
 /// fields of.
-pub(crate) fn method_class(pseudo: &WireRequest) -> MethodClass {
+pub(crate) fn method_class<L: Field>(
+    pseudo: &WireRequest,
+    fields: &FieldSection<L>,
+) -> MethodClass {
     let WireRequest::Http(pseudo) = pseudo else {
-        return MethodClass::ExtendedConnect;
+        return MethodClass::ExtendedConnect(crate::request_record::ContentField::in_section(
+            fields,
+        ));
     };
     match pseudo {
         RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(&method.value),

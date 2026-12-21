@@ -27,7 +27,10 @@ mod declare;
 mod event;
 mod response;
 mod running;
-pub use response::{HandshakeError, ReadResponseError, ResponseHeaders, WriteResponseError};
+pub use response::{
+    ForbiddenSessionStatusError, HandshakeError, ReadResponseError, ResponseHeaders,
+    WriteResponseError,
+};
 pub use running::{RunningSession, SessionDriver, SessionReader, SessionWriter, StartSessionError};
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
@@ -55,7 +58,9 @@ pin_project_lite::pin_project! {
     /// implements [`iku_semantics::head::ResponseControl`]. The checked final
     /// status settles the handshake even if the builder fails.
     ///
-    /// A 2xx response other than 204, 205 or 206 establishes the session.
+    /// A valid 2xx response other than 204, 205 or 206 establishes the
+    /// session. The request and the accepting response must omit
+    /// Content-Length and Content-Type (RFC 9297 §3.2).
     /// The client reaches [`SessionState::Established`] on reading the
     /// successful head. The server reaches it when local QUIC accepts the
     /// last byte of the HEADERS frame, without waiting for acknowledgment.
@@ -65,7 +70,8 @@ pin_project_lite::pin_project! {
     /// Other final responses reject the session. A server rejects as soon
     /// as its writer accepts the final status, before encoding the frame.
     /// The Capsule Protocol forbids 204, 205 and 206 (RFC 9297 §3.2).
-    /// A client receiving one should abort with H3_MESSAGE_ERROR.
+    /// The session writer refuses to send these statuses. A client receiving
+    /// one must treat the response as malformed and abort with H3_MESSAGE_ERROR.
     /// Only after rejection can the application borrow [`Self::connect_stream`]
     /// to complete the HTTP exchange. Pin the session for this borrow or
     /// to call [`Self::finish`] or [`Self::abort`] before startup.
@@ -391,7 +397,7 @@ pub enum SessionState {
     /// time a server is writing a successful response, until the entire
     /// HEADERS frame has been handed to QUIC.
     Declared,
-    /// The server finished writing or the client read a 2xx response
+    /// The server finished writing or the client read a valid 2xx response
     /// other than 204, 205 or 206.
     Established,
     /// The final status rejected the session. This includes 204, 205 and

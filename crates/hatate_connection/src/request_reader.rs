@@ -401,7 +401,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         B::Line: From<ReceivedLineOf<S::Choices>>,
         Selected<S::Composition>: ReadRequest<B::Storage, Request = B::Request>,
     {
-        match self.step::<B>(|_, _| {}).await? {
+        match self.step::<B>(|_, _, _| {}).await? {
             Step::Headers(result) => Ok(Some(F::headers(result))),
             Step::Data => {
                 let frames = self
@@ -615,6 +615,7 @@ pub async fn read_response_with<S, B, N>(
             N,
         >,
         iku_semantics::status::StatusCode,
+        Option<crate::protocol::ContentField>,
     ),
 ) -> Result<Result<B::Output, B::Error>, ReaderError<S>>
 where
@@ -634,11 +635,11 @@ where
     }
     N::authorize(proof);
     let response = reader
-        .step::<B>(|driver, status| {
+        .step::<B>(|driver, status, content| {
             // A successful decode still holds this connection. No other
             // entry can remove the live tree between these component loans.
             driver
-                .lend::<N, _>(|needs| settled(needs, status))
+                .lend::<N, _>(|needs| settled(needs, status, content))
                 .expect("the response was just decoded on this live connection");
         })
         .await?;

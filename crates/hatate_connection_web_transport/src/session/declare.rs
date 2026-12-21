@@ -59,12 +59,19 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     ///
     /// Both ends are also returned unchanged if the connection ended,
     /// the request is not an extended CONNECT request, the final response
-    /// was reached, the application declined or rejected HTTP datagrams,
+    /// was reached, the request included a field the Capsule Protocol
+    /// forbids, the application declined or rejected HTTP datagrams,
     /// another holder can operate either direction or its datagrams, or
     /// the peer's SETTINGS have not arrived. A shared request retains
     /// its queue and takes no session slot. The application
     /// can try again once the other copies have been released, provided
     /// the final response has not been reached.
+    ///
+    /// Omit Content-Length (including zero) and Content-Type on requests
+    /// for WebTransport. A server receiving either must treat the request
+    /// as malformed (RFC 9297 §3.2). [`DeclareSessionError::ForbiddenField`]
+    /// gives it both ends to send an HTTP error response if desired and
+    /// close the stream with H3_MESSAGE_ERROR (RFC 9114 §4.1.2).
     ///
     /// If the peer lacks a required setting or transport parameter
     /// ([draft §3.1]), or the connection already has a session
@@ -90,6 +97,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         }
         let stream = request.send.id();
         let extended_connect = request.send.request_is_extended_connect();
+        let content = request.send.request_content_field();
         // We hold the complete pair. Once exclusive, neither end can be
         // shared again unless we issue another handle ourselves. Check
         // outside the session loan and apply the error priority inside.
@@ -110,6 +118,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 let final_response = R::response_reached(&request.receive, &request.send);
                 if final_response {
                     return Err(Refusal::FinalResponseReached);
+                }
+                if let Some(field) = content {
+                    return Err(Refusal::ForbiddenField(super::response::prohibited(field)));
                 }
                 // A negative decision cannot be undone by returning handles.
                 // Only inspect the queue here. An exclusive pair is needed
@@ -185,6 +196,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 Refusal::NotExtendedConnect => error::NotExtendedConnectSnafu { request }.build(),
                 Refusal::FinalResponseReached => {
                     error::FinalResponseReachedSnafu { request }.build()
+                }
+                Refusal::ForbiddenField(source) => {
+                    error::ForbiddenFieldSnafu { request }.into_error(source)
                 }
                 Refusal::DatagramsDeclined(source) => {
                     error::DatagramsDeclinedSnafu { request }.into_error(source)
@@ -275,6 +289,7 @@ enum Refusal {
     ConnectionEnded(ConnectionEndedError),
     NotExtendedConnect,
     FinalResponseReached,
+    ForbiddenField(iku_capsule::CapsuleMessageFieldError),
     DatagramsDeclined(TakeDatagramsError),
     SharedRequest,
     SettingsPending,
@@ -383,6 +398,15 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
+    /// The request would enable the Capsule Protocol with a prohibited
+    /// field (RFC 9297 §3.2). Handle it as a malformed message.
+    #[snafu(display("the CONNECT request carries a prohibited field"))]
+    ForbiddenField {
+        /// The two ends unchanged.
+        request: Request<S, R>,
+        /// The offending field.
+        source: iku_capsule::CapsuleMessageFieldError,
+    },
     /// A negative declaration or a rejected negotiation precludes
     /// WebTransport. No session was reserved.
     #[snafu(display("the CONNECT request cannot use WebTransport datagrams"))]
@@ -482,6 +506,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSess
             }
             Self::FinalResponseReached { .. } => f
                 .debug_struct("FinalResponseReached")
+                .finish_non_exhaustive(),
+            Self::ForbiddenField { source, .. } => f
+                .debug_struct("ForbiddenField")
+                .field("source", source)
                 .finish_non_exhaustive(),
             Self::DatagramsDeclined { source, .. } => f
                 .debug_struct("DatagramsDeclined")

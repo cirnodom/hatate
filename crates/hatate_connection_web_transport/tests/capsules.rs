@@ -332,19 +332,34 @@ fn a_reset_during_the_handshake_ends_early_access_without_dropping_the_session()
 }
 
 #[test]
-fn final_responses_204_205_and_206_reject_the_session() {
+fn the_session_writer_refuses_a_forbidden_status_before_accepting_the_head() {
+    use hatate_connection_web_transport::WriteResponseError;
+
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let streams = request_streams(&client, &server, connect("/session"));
+    let mut remote = Session::declare(streams.server).unwrap();
+    let mut local = Session::declare(streams.client).unwrap();
+    for status in [204, 205, 206] {
+        assert!(matches!(
+            complete(&ends, remote.write_response(response(status))),
+            Err(WriteResponseError::ForbiddenStatus { source }) if source.status().get() == status
+        ));
+        assert_eq!(remote.state(), SessionState::Declared);
+    }
+    write_response(&ends, &mut remote, response(200));
+    assert_eq!(read_response(&client, &server, &mut local), 200);
+    assert_eq!(local.state(), SessionState::Established);
+}
+
+#[test]
+fn a_client_rejects_a_forbidden_success_status_from_an_ordinary_http_peer() {
     for status in [204, 205, 206] {
         let (client, server) = default_pair();
         let ends = [&client, &server];
-        let streams = request_streams(&client, &server, connect("/session"));
-        let mut server_session = Session::declare(streams.server).unwrap();
+        let mut streams = request_streams(&client, &server, connect("/session"));
         let mut client_session = Session::declare(streams.client).unwrap();
-        // A server that writes one rejects the session.
-        write_response(&ends, &mut server_session, response(status));
-        assert_eq!(server_session.state(), SessionState::Rejected);
-        sends_no_datagrams(server_session.datagram_sender());
-        // A client that reads one finds the session rejected, and aborts
-        // it as malformed.
+        complete(&ends, streams.server.send.write_headers(response(status))).unwrap();
         assert_eq!(read_response(&client, &server, &mut client_session), status);
         assert_eq!(client_session.state(), SessionState::Rejected);
         sends_no_datagrams(client_session.datagram_sender());
@@ -352,7 +367,6 @@ fn final_responses_204_205_and_206_reject_the_session() {
             .as_mut()
             .abort(ErrorCode::H3_MESSAGE_ERROR)
             .unwrap();
-        // Another session may be declared.
         establish(&client, &server, "/again");
     }
 }

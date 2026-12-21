@@ -352,7 +352,7 @@ pub enum StreamSide {
 }
 
 #[doc(hidden)]
-pub use crate::request_record::RequestAbortHandle;
+pub use crate::request_record::{ContentField, RequestAbortHandle};
 
 /// A server took the final response for encoding, or a client decoded it.
 #[doc(hidden)]
