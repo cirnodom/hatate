@@ -48,6 +48,7 @@ use iku_semantics::{
 use iku_uri::{Authority, PathAndQuery, Scheme};
 use nitori_codec::host::EncodeHostExt as _;
 use nitori_driver::nitori_hetero::{list::list, sum::Sum2};
+use nitori_io::AtEnd;
 
 /// HTTP/3 with extended CONNECT, HTTP Datagrams and WebTransport.
 pub struct Wt;
@@ -174,6 +175,19 @@ pub fn settle<T: ConnectionComposition<Choices = LayerChoices<MemoryLayer>>>(
 
 pub fn poll<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+pub async fn at_end<R: nitori_call::Receiver + Unpin>(
+    host: &mut R,
+) -> Result<bool, <R::Family as AtEnd>::RemainderError>
+where
+    R::Family: AtEnd,
+{
+    std::future::poll_fn(|cx| {
+        let view = Pin::new(&mut *host).view();
+        <R::Family as AtEnd>::poll_at_end(pin!(view), cx)
+    })
+    .await
 }
 
 /// Polls `future` with the drivers of `ends` until it completes.

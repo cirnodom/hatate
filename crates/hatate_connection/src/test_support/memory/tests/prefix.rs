@@ -211,3 +211,68 @@ fn only_the_first_write_can_install_a_prefix() {
         Err(MemoryWriteError::Stopped { code: CODE })
     );
 }
+
+#[test]
+fn rejection_wakes_only_the_unconfirmed_end_of_the_rejected_sender() {
+    for (reply_direction, reset) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (client, server) = memory_layers();
+        let (mut local, mut peer) = if reply_direction {
+            let stream = client.open_bidirectional();
+            (stream, server.accept_bidirectional().unwrap())
+        } else {
+            let stream = server.open_bidirectional();
+            (client.accept_bidirectional().unwrap(), stream)
+        };
+        local.send.finish().unwrap();
+        write(&mut peer.send, PREFIX).unwrap();
+        if reset {
+            peer.send.reset_stream_at(CODE, SIZE).unwrap();
+        } else {
+            peer.send.finish().unwrap();
+        }
+
+        let (outbound, tx) = counting();
+        let (rejected, rx) = counting();
+        let mut local_cx = Context::from_waker(&tx);
+        let mut peer_cx = Context::from_waker(&rx);
+        assert!(local.send.poll_committed(&mut local_cx).is_pending());
+        assert!(peer.send.poll_committed(&mut peer_cx).is_pending());
+        server.reject_zero_rtt();
+        assert_eq!(rejected.0.load(Ordering::SeqCst), 1);
+        if reset {
+            assert!(!local.receive.acknowledge_reset(SIZE));
+        } else {
+            assert!(!local.receive.acknowledge_fin());
+        }
+        assert_eq!(
+            peer.send.poll_committed(&mut peer_cx),
+            Poll::Ready(Err(MemoryWriteError::LayerClosed))
+        );
+        assert_eq!(outbound.0.load(Ordering::SeqCst), 0);
+        assert!(peer.receive.acknowledge_fin());
+        assert_eq!(outbound.0.load(Ordering::SeqCst), 1);
+        client.reject_zero_rtt();
+        assert_eq!(
+            local.send.poll_committed(&mut local_cx),
+            Poll::Ready(Ok(CommittedEnd::Fin))
+        );
+    }
+}
+
+#[test]
+fn rejection_preserves_an_acknowledged_reliable_reset() {
+    let (client, server) = memory_layers();
+    let mut send = client.open_unidirectional();
+    let peer = server.accept_unidirectional().unwrap();
+    send.write_reliable_prefix(PREFIX, ()).unwrap();
+    send.reset_stream_at(CODE, SIZE).unwrap();
+    assert!(peer.acknowledge_reset(SIZE));
+    client.reject_zero_rtt();
+    assert_eq!(
+        send.poll_committed(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(CommittedEnd::Reset {
+            code: CODE,
+            reliable_size: SIZE,
+        }))
+    );
+}

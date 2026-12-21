@@ -2,8 +2,8 @@
 //! opened before the CONNECT received its final response.
 mod common;
 use common::{
-    complete, connect, default_pair, poll, read_response, request_streams, response, settle,
-    write_response,
+    at_end, complete, connect, default_pair, poll, read_response, request_streams, response,
+    settle, write_response,
 };
 use hatate_connection::quic::SendStream;
 use hatate_connection_web_transport::{Session, SessionState, StreamError};
@@ -20,19 +20,6 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
 };
-
-async fn at_end<R: nitori_call::Receiver + Unpin>(
-    host: &mut R,
-) -> Result<bool, <R::Family as AtEnd>::RemainderError>
-where
-    R::Family: AtEnd,
-{
-    std::future::poll_fn(|cx| {
-        let view = Pin::new(&mut *host).view();
-        <R::Family as AtEnd>::poll_at_end(pin!(view), cx)
-    })
-    .await
-}
 
 #[derive(Default)]
 struct Notified(AtomicBool);

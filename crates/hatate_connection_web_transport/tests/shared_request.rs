@@ -252,6 +252,131 @@ fn a_datagram_denial_is_not_a_final_response() {
 }
 
 #[test]
+fn a_datagram_abort_stops_the_next_body_operation_even_inside_a_frame() {
+    use common::{at_end, poll};
+    use hatate_connection::{ReadRequestStreamError, WriteRequestStreamError};
+    use hatate_wire_datagram::H3_DATAGRAM_ERROR;
+    use nitori_io::prelude::*;
+    use std::{num::NonZeroUsize, pin::pin, task::Poll};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Operation {
+        Read,
+        Chunk,
+        Skip,
+        End,
+    }
+
+    for wait_for_header in [false, true] {
+        for op in [
+            Operation::Read,
+            Operation::Chunk,
+            Operation::Skip,
+            Operation::End,
+        ] {
+            let (client, server) = default_pair();
+            let ends = [&client, &server];
+            let mut streams = request_streams(&client, &server, get());
+            let rx = streams.server.receive.datagram_receiver().unwrap();
+            let tx = streams.client.send.datagram_sender().unwrap();
+            tx.declare(DatagramDeclaration::Use).unwrap();
+            let payload = if wait_for_header {
+                b"a".as_slice()
+            } else {
+                b"ab".as_slice()
+            };
+            complete(&ends, streams.client.send.write_data(payload)).unwrap();
+            let mut reader = pin!(streams.server.receive.into_data_stream_reader());
+            let mut data = reader.as_mut().data_stream();
+            let first = complete(&ends, data.read_chunk_unpin(NonZeroUsize::MIN))
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes(first.chunk), b"a");
+            if wait_for_header {
+                // The next operation resumes the cancelled header read,
+                // with no further stream bytes available.
+                assert!(poll(pin!(data.read_chunk_unpin(NonZeroUsize::MIN))).is_pending());
+            }
+
+            rx.declare(DatagramDeclaration::WithoutSemantics).unwrap();
+            tx.send(Bytes::from_static(b"no semantics")).unwrap();
+            settle(&client, &server);
+            let result = match op {
+                Operation::Read => {
+                    let mut out = [0; 1];
+                    poll(pin!(data.read_unpin(&mut out.as_mut_slice()))).map_ok(drop)
+                }
+                Operation::Chunk => {
+                    poll(pin!(data.read_chunk_unpin(NonZeroUsize::MIN))).map_ok(drop)
+                }
+                Operation::Skip => poll(pin!(data.skip_unpin(1usize))).map_ok(drop),
+                Operation::End => poll(pin!(at_end(&mut data))).map_ok(drop),
+            };
+            assert!(
+                matches!(
+                    result,
+                    Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+                ),
+                "{op:?}, waiting for header {wait_for_header}: {result:?}"
+            );
+            let Err(WriteRequestStreamError::Stream { source }) =
+                complete(&ends, streams.client.send.write_data(b"more".as_slice()))
+            else {
+                panic!("the body reader did not stop the peer");
+            };
+            assert_eq!(
+                source.source,
+                hatate_connection::test_support::MemoryWriteError::Stopped {
+                    code: H3_DATAGRAM_ERROR,
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
+    use common::poll;
+    use hatate_connection::{ReadRequestStreamError, quic::DatagramLayer as _};
+    use hatate_wire_datagram::H3_DATAGRAM_ERROR;
+    use nitori_io::prelude::*;
+    use std::{num::NonZeroUsize, pin::pin, task::Poll};
+
+    for resume_as_frames in [false, true] {
+        let (client, server) = default_pair();
+        let streams = request_streams(&client, &server, get());
+        assert_eq!(streams.client.send.id().get().get(), 0);
+        let rx = streams.server.receive.datagram_receiver().unwrap();
+        let mut reader = pin!(streams.server.receive.into_data_stream_reader());
+        let peer = streams.client.send.into_send_stream();
+        // DATA, followed by the first byte of a two-byte Length.
+        peer.write(&[0, 0x40]);
+        {
+            let mut data = reader.as_mut().data_stream();
+            assert!(poll(pin!(data.read_chunk_unpin(NonZeroUsize::MIN))).is_pending());
+        }
+        rx.declare(DatagramDeclaration::WithoutSemantics).unwrap();
+        client
+            .layer
+            .send_datagram(Bytes::from_static(b"\x00late"))
+            .unwrap();
+        settle(&client, &server);
+
+        let next = if resume_as_frames {
+            poll(pin!(reader.as_mut().next_frame::<RequestStreamFrame<_>>())).map_ok(drop)
+        } else {
+            let mut data = reader.as_mut().data_stream();
+            poll(pin!(data.read_chunk_unpin(NonZeroUsize::MIN))).map_ok(drop)
+        };
+        assert!(matches!(
+            next,
+            Poll::Ready(Err(ReadRequestStreamError::DatagramWithoutSemantics))
+        ));
+        assert_eq!(peer.stopped(), Some(H3_DATAGRAM_ERROR));
+    }
+}
+
+#[test]
 fn taking_over_after_an_explicit_stop_preserves_the_backlog_and_the_stop() {
     use common::poll;
     use std::{pin::pin, task::Poll};

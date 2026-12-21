@@ -61,9 +61,7 @@ pub enum MemoryResetError {
 }
 
 struct WriteBudget {
-    sender: usize,
     left: usize,
-    rejected: bool,
     waiting: Option<Waker>,
 }
 
@@ -79,6 +77,9 @@ pub(super) struct Pipe {
     prefix: Prefix,
     /// Chosen by the responder before HTTP/3 knows the stream kind.
     pub(super) reset_reply_on_stop: bool,
+    // Rejection applies to the sending side even without a write limit.
+    sender: usize,
+    rejected: bool,
     budget: Option<WriteBudget>,
     pub(super) reader: Option<Waker>,
     /// The code the reading end stopped the stream with.
@@ -152,26 +153,30 @@ impl Pipe {
         }
     }
 
-    pub(super) fn limit_write(&mut self, sender: usize, left: usize) {
-        self.budget = Some(WriteBudget {
+    pub(super) fn new(sender: usize) -> Self {
+        Self {
             sender,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn limit_write(&mut self, left: usize) {
+        self.budget = Some(WriteBudget {
             left,
-            rejected: false,
             waiting: None,
         });
     }
 
-    pub(super) fn reject_limited_writer(&mut self, sender: usize) {
-        if let Some(budget) = &mut self.budget
-            && budget.sender == sender
-        {
-            budget.rejected = true;
-            if self.prefix.pending() {
-                self.layer_closed = true;
-                self.wake_reader();
-            }
-            self.wake_writers();
+    pub(super) fn reject_writer(&mut self, sender: usize) {
+        if self.sender != sender || self.acknowledged {
+            return;
         }
+        self.rejected = true;
+        if self.prefix.pending() {
+            self.layer_closed = true;
+            self.wake_reader();
+        }
+        self.wake_writers();
     }
 
     pub(super) fn wake_writers(&mut self) {
@@ -186,7 +191,7 @@ impl Pipe {
     }
 
     fn write_layer_ended(&self) -> bool {
-        self.layer_closed || self.budget.as_ref().is_some_and(|budget| budget.rejected)
+        self.layer_closed || self.rejected
     }
 
     fn writable(&self) -> Result<(), MemoryWriteError> {
@@ -821,7 +826,7 @@ impl MemoryReceiveStream {
     /// Set the initial write budget for the server's response on this request.
     pub fn limit_new_response(&self, bytes: usize) {
         assert_eq!(self.id.get().get() % 4, 0);
-        lock(&self.pipe).limit_write(1, bytes);
+        lock(&self.pipe).limit_write(bytes);
     }
     /// Number of surviving handles on the opposite sending end of this
     /// direction. The transport's pending data does not count as a handle.
@@ -844,7 +849,7 @@ impl MemoryReceiveStream {
     /// The transport acknowledged the named reset plus its entire prefix.
     pub fn acknowledge_reset(&self, applies_to: VarInt) -> bool {
         let mut state = lock(&self.pipe);
-        if state.layer_closed
+        if state.write_layer_ended()
             || !matches!(state.visible_end(),End::Reliable{size,..} if size==applies_to)
         {
             return false;
@@ -860,7 +865,7 @@ impl MemoryReceiveStream {
     /// Acknowledge all bytes and FIN independently of reads.
     pub fn acknowledge_fin(&self) -> bool {
         let mut state = lock(&self.pipe);
-        if state.visible_end() != End::Finished || state.layer_closed {
+        if state.visible_end() != End::Finished || state.write_layer_ended() {
             return false;
         }
         state.acknowledged = true;

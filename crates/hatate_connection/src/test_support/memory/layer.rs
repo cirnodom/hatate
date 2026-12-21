@@ -170,16 +170,16 @@ impl World {
     }
 
     /// A pipe of a new stream, which fails with the layer when it is closed.
-    fn new_pipe(&mut self) -> SharedPipe {
-        let pipe = SharedPipe::default();
+    fn new_pipe(&mut self, sender: usize) -> SharedPipe {
+        let pipe = Arc::new(Mutex::new(Pipe::new(sender)));
         self.pipes.push(Arc::downgrade(&pipe));
         pipe
     }
 
     fn new_sending_pipe(&mut self, end: usize) -> SharedPipe {
-        let pipe = self.new_pipe();
+        let pipe = self.new_pipe(end);
         if let Some(bytes) = self.next_write_limit[end].take() {
-            lock(&pipe).limit_write(end, bytes);
+            lock(&pipe).limit_write(bytes);
         }
         pipe
     }
@@ -249,7 +249,7 @@ impl MemoryLayer {
         let mut world = lock(&self.world);
         world.rejected[self.end] = true;
         for pipe in world.pipes.iter().filter_map(alloc::sync::Weak::upgrade) {
-            lock(&pipe).reject_limited_writer(self.end);
+            lock(&pipe).reject_writer(self.end);
         }
         let waiting = world.take_credit_waiters(self.end, None);
         let mut waiting = world.take_all(waiting);
@@ -416,8 +416,8 @@ fn open_bidirectional(
     {
         lock(&to_peer).stop_on_prefix(code);
     }
-    let from_peer = world.new_pipe();
     let responder = 1 - end;
+    let from_peer = world.new_pipe(responder);
     lock(&from_peer).reset_reply_on_stop =
         world.reliable_replies[responder] && world.peer_reset_stream_at[responder];
     world.opened_bidirectional[end].push_back(BidirectionalStream {

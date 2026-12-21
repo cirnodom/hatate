@@ -387,6 +387,32 @@ fn a_request_that_is_not_extended_connect_is_not_a_session() {
 }
 
 #[test]
+fn cancelling_the_connect_head_does_not_allow_a_client_to_declare() {
+    for accepted in [0, 1] {
+        let (client, server) = default_pair();
+        complete(&[&client, &server], client.handle.peer_settings(|_| ())).unwrap();
+        client.layer.limit_next_write(accepted);
+        let mut request = complete(&[&client], client.handle.open_request()).unwrap();
+        let peer = server.layer.accept_bidirectional().unwrap();
+        {
+            let write = std::pin::pin!(request.send.write_headers(connect("/session")));
+            assert!(common::poll(write).is_pending());
+        }
+        assert_eq!(peer.receive.read_available().len(), accepted);
+
+        let id = request.send.id();
+        let Err(DeclareSessionError::NotExtendedConnect { request }) = Session::declare(request)
+        else {
+            panic!("an incomplete CONNECT cannot start a session");
+        };
+        assert_eq!(request.send.id(), id);
+        assert_eq!(request.receive.id(), id);
+        assert_eq!(peer.receive.reset_code(), None);
+        assert_eq!(peer.send.stopped(), None);
+    }
+}
+
+#[test]
 fn a_session_is_declared_before_the_final_response() {
     let (client, server) = default_pair();
     let mut streams = request_streams(&client, &server, connect("/session"));

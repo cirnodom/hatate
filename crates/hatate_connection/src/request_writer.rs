@@ -308,7 +308,11 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
     #[doc(hidden)]
     pub fn request_is_extended_connect(&self) -> bool {
-        self.stream.send.request.get() == Some(MethodClass::ExtendedConnect)
+        // A client publishes its method before the first write so that the
+        // reader can handle an early response. An interrupted HEADERS write
+        // leaves it published, but cannot start an extended CONNECT session.
+        (R::ROLE == hatate_wire::Role::Server || self.past_head())
+            && self.stream.send.request.get() == Some(MethodClass::ExtendedConnect)
     }
 
     /// Writes one [`frame::Headers`] or [`frame::Data`] on this stream.

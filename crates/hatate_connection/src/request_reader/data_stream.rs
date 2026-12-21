@@ -41,7 +41,10 @@ use crate::{
     RequestStreamRole, SharedConnection,
     codeless::Codeless,
     error::StreamReadError,
-    protocol::{ConnectionComposition, ReadRequest, Selected, TrackRequestStreams, streams::Wires},
+    protocol::{
+        ConnectionComposition, ReadRequest, RequestAbort, Selected, TrackRequestStreams,
+        streams::Wires,
+    },
     quic::{Metadata, QuicLayer, ReceiveError, StreamId},
     state::RequestFrames,
 };
@@ -372,12 +375,23 @@ where
     S: SharedConnection,
     A: ReceiverAccess<Family = DataFramesSource<S>>,
 {
-    if !with_view(io, |view| view.reader.before_data_frame()).await? {
+    if !with_view(io, |view| {
+        view.reader.content_frames().map(|frames| frames.is_some())
+    })
+    .await?
+    {
         return Ok(());
     }
+    let mut abort = None;
     let advanced = Advance::<S>(PhantomData)
-        .run_on(ReaderFramesAccess { io, state: () })
+        .run_on(ReaderFramesAccess {
+            io,
+            abort: &mut abort,
+        })
         .await;
+    if let Some(reason) = abort {
+        return Err(ReadRequestStreamError::aborted(reason));
+    }
     with_view(io, |view| {
         view.reader.after_data_frame(advanced, view.taken_over)
     })
@@ -407,7 +421,7 @@ where
 /// its stream ([`ReaderFrames`]).
 struct ReaderFramesAccess<'a, A> {
     io: &'a mut A,
-    state: (),
+    abort: &'a mut Option<RequestAbort>,
 }
 
 impl<S, A> ProvideAccess for ReaderFramesAccess<'_, A>
@@ -421,7 +435,7 @@ where
     fn access_plan<'b>(
         &'b mut self,
     ) -> impl AccessPlan<'b, Family = Self::AccessFamily, Lentness = Self::Lentness> {
-        project_access::<_, ToReaderFrames>(&mut *self.io, &mut self.state)
+        project_access::<_, ToReaderFrames>(&mut *self.io, self.abort)
     }
 }
 
@@ -484,18 +498,26 @@ pub(super) async fn advance<S: SharedConnection>(
 struct ToReaderFrames;
 
 impl<S: SharedConnection> ViewProjection<Lent<DataFramesSource<S>>> for ToReaderFrames {
-    type State = ();
+    type State = Option<RequestAbort>;
     type Family = ReaderFrames<S>;
 
     fn project<'v>(
         view: ViewLoan<'v, DataFramesSource<S>>,
-        _: &'v mut (),
+        abort: &'v mut Self::State,
     ) -> ReaderFramesView<'v, S>
     where
         Lent<DataFramesSource<S>>: 'v,
         Self::Family: 'v,
     {
-        let input = view.project(|access| Pin::new(&mut access.into_pin().get_mut().reader.input));
+        let input = view.project(|access| {
+            let reader = &mut *access.into_pin().get_mut().reader;
+            // A new operation can resume an earlier call in mid-header.
+            // Stop before lending it any more bytes and retain the cause.
+            if let Some(reason) = reader.aborted() {
+                *abort = Some(reason);
+            }
+            Pin::new(&mut reader.input)
+        });
         ReaderFramesView {
             input: input.get_mut(),
         }
@@ -528,14 +550,15 @@ impl<S: SharedConnection> MessageReader<S> {
             && matches!(&self.input, Input::Frames(frames) if frames.payload_remaining() == 0)
     }
 
-    /// The checks of [`RequestStreamReader::step`] before the data stream reads the
-    /// next frame: `false` when no frame is read, before the content or
-    /// after it, or with a frame that was not given yet.
-    fn before_data_frame(&mut self) -> Result<bool, ReaderError<S>> {
+    /// Check for a request abort both within a DATA payload and when
+    /// reading the next header. Only frames in the content are joined.
+    fn content_frames(
+        &mut self,
+    ) -> Result<Option<&mut RequestFrames<S::Composition>>, ReaderError<S>> {
         match self.stage {
             Stage::Content => {}
             Stage::Failed => return Err(ReadRequestStreamError::Failed),
-            Stage::Head | Stage::Trailers | Stage::Ended => return Ok(false),
+            Stage::Head | Stage::Trailers | Stage::Ended => return Ok(None),
         }
         if let Some(reason) = self.aborted() {
             return Err(ReadRequestStreamError::aborted(reason));
@@ -546,9 +569,9 @@ impl<S: SharedConnection> MessageReader<S> {
         if self.reading_section {
             return Err(self.interrupted());
         }
-        match self.input {
-            Input::Frames(_) => Ok(true),
-            Input::First(_) => Ok(false),
+        match &mut self.input {
+            Input::Frames(frames) => Ok(Some(frames)),
+            Input::First(_) => Ok(None),
             Input::Unread(_) | Input::Gone => Err(ReadRequestStreamError::Failed),
         }
     }
@@ -611,26 +634,11 @@ impl<S: SharedConnection> MessageReader<S> {
     /// it reads as an end: before the content, after it, or at a frame that
     /// is not DATA.
     fn data_payload(&mut self) -> Result<Option<Payload<'_, S>>, ReaderError<S>> {
-        match self.stage {
-            Stage::Content => {}
-            Stage::Failed => return Err(ReadRequestStreamError::Failed),
-            Stage::Head | Stage::Trailers | Stage::Ended => return Ok(None),
-        }
-        if self.reading_section {
-            return Err(self.interrupted());
-        }
-        if self.payload_truncated() {
-            return Err(self.fail_connection(super::Breach::Truncated));
-        }
-        match &mut self.input {
-            Input::Frames(frames) => {
-                let frame = frames.frame_ref();
-                Ok(matches!(known_head(&frame), Some(Head::Data { .. }))
-                    .then(|| frame.into_payload()))
-            }
-            Input::First(_) => Ok(None),
-            Input::Unread(_) | Input::Gone => Err(ReadRequestStreamError::Failed),
-        }
+        let Some(frames) = self.content_frames()? else {
+            return Ok(None);
+        };
+        let frame = frames.frame_ref();
+        Ok(matches!(known_head(&frame), Some(Head::Data { .. })).then(|| frame.into_payload()))
     }
 
     /// Runs `poll` on the payload of the DATA frame the data stream is in,
