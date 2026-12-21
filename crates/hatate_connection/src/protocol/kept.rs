@@ -91,7 +91,7 @@ macro_rules! part_list_keeps {
 }
 for_list_shapes!(part_list_keeps);
 
-mod sealed {
+pub(super) mod sealed {
     use core::marker::PhantomData;
     use nitori_driver::{
         id::{False, NumberEq, Numbered, True},
@@ -107,14 +107,14 @@ mod sealed {
     impl<R> Sealed for NextSegment<R> {}
     impl<H, I, Tail> Sealed for (H, I, Tail) {}
 
-    pub struct Slot0;
-    pub struct Slot1;
-    pub struct Slot2;
-    pub struct Slot3;
-    pub struct Slot4;
-    pub struct Slot5;
-    pub struct Slot6;
-    pub struct SlotNext<I>(PhantomData<I>);
+    use nitori_driver::nitori_hetero::position::{In, Next as SlotNext};
+    type Slot0 = In<0>;
+    type Slot1 = In<1>;
+    type Slot2 = In<2>;
+    type Slot3 = In<3>;
+    type Slot4 = In<4>;
+    type Slot5 = In<5>;
+    type Slot6 = In<6>;
 
     /// Sealed element projection inside `KeptList`, replacing `nitori_hetero::list::At`
     /// so external crates cannot forge list indices.

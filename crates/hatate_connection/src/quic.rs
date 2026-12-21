@@ -26,6 +26,13 @@ use snafu::Snafu;
 
 use crate::IsExclusive;
 
+mod shared;
+pub use shared::{
+    Committed, CommittedEnd, IntoSharedReceiveStream, IntoSharedSendStream, PeerResetCode,
+    PeerStopCode, ResetError, ResetStreamAt, SharedRead, SharedWrite, StreamCredit,
+    StreamDirection, WriteReliablePrefix, WtLayer,
+};
+
 /// The identifier of a QUIC stream ([RFC 9000 §2.1]).
 ///
 /// [RFC 9000 §2.1]: https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1
@@ -166,9 +173,11 @@ pub trait QuicLayer: Clone + 'static {
 
     /// Accepts a unidirectional stream the peer opened ([RFC 9114 §6.2]).
     ///
-    /// A stream is given once it is opened: no sooner than the first QUIC
-    /// STREAM frame of it arrives ([RFC 9000 §3.2]), which may carry no byte
-    /// yet, so the stream may have nothing to read, or only its end.
+    /// Give each peer-opened stream once, in opening order within its
+    /// class. This includes a lower stream opened implicitly by a higher
+    /// stream ID, and a stream that is reset without sending any data.
+    /// Reading can still be pending, at a FIN, or report the peer reset.
+    /// Do not wait for the stream type or any application byte.
     ///
     /// The future is cancel safe, see the [trait](QuicLayer#cancellation).
     ///
@@ -176,7 +185,6 @@ pub trait QuicLayer: Clone + 'static {
     ///
     /// `Self::Error` once the layer has ended.
     ///
-    /// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
     fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_>;
 
@@ -194,9 +202,10 @@ pub trait QuicLayer: Clone + 'static {
 
     /// Accepts a bidirectional stream the peer opened ([RFC 9114 §6.1]).
     ///
-    /// As for [`accept_unidirectional`](Self::accept_unidirectional), the
-    /// stream is given once it is opened, which is no sooner than the first
-    /// QUIC STREAM frame of it arrives, and may be before any byte of it.
+    /// As for [`accept_unidirectional`](Self::accept_unidirectional), give
+    /// each stream once in opening order, including implicitly opened
+    /// streams and those with no data. A STOP_SENDING on this stream
+    /// affects the local sending direction independently of reception.
     ///
     /// The future is cancel safe, see the [trait](QuicLayer#cancellation).
     ///
@@ -433,12 +442,12 @@ pub trait DatagramLayer: QuicLayer {
 /// that this endpoint advertised an empty `reset_stream_at` transport
 /// parameter, so the peer may send the frame.
 ///
-/// For now the trait only tells what the peer advertised. The sending of
-/// RESET_STREAM_AT frames is added to it when a part needs to send them.
+/// Every sending direction of this layer implements [`ResetStreamAt`].
+/// Check the peer's transport parameter before using the operation.
 ///
 /// [draft-ietf-quic-reliable-stream-reset]: https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/
 /// [draft-ietf-webtrans-http3-17 §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
-pub trait ResetStreamAtLayer: QuicLayer {
+pub trait ResetStreamAtLayer: QuicLayer<SendStream: ResetStreamAt> {
     /// Whether the peer advertised the `reset_stream_at` transport parameter,
     /// which has no value: it takes RESET_STREAM_AT frames.
     ///

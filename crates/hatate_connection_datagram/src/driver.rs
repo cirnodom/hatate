@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
-    driver_declarations::{Closing, Connection, ConnectionStart, Incoming, Quic},
+    driver_declarations::{Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic},
     error::ConnectionError,
     protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
@@ -25,12 +25,13 @@ use nitori_driver::{
     need::{Mut, Pos, Ref, View},
     nitori_hetero::{List, list_pat},
     part,
+    react::Reaction,
 };
 
 use crate::{
     QueueBounds,
     connection::DatagramNeeds,
-    streams::{StreamDatagrams, StreamDatagramsRemains},
+    streams::{Admission, StreamDatagrams, StreamDatagramsRemains},
 };
 
 #[cfg(test)]
@@ -67,6 +68,19 @@ part! {
         type Args = DatagramDriverArgs;
         components [Connection<T>: [StreamDatagrams<LayerOf<T::Choices>>]];
         calls [Connection<T>: [ReceiveDatagrams<T>]];
+        reactions [Connection<T>: [NotRequest => RemovePending<T>]];
+    }
+}
+
+pub struct RemovePending<T>(PhantomData<fn() -> T>);
+#[export_needs(export)]
+impl<T: ConnectionComposition> Reaction<NotRequest> for RemovePending<T>
+where
+    LayerOf<T::Choices>: DatagramLayer,
+{
+    type Needs = List![Mut<StreamDatagrams<LayerOf<T::Choices>>>];
+    fn run<P: Pos>(list_pat![datagrams]: View<'_, Self::Needs, P>, stream: StreamId) {
+        datagrams.release_unclaimed(stream);
     }
 }
 
@@ -135,8 +149,18 @@ pub async fn receive_datagrams<
     });
     while let Ok(datagram) = layer.receive_datagram().await {
         let failed = host.with(|mut view| {
-            let list_pat![datagrams, _, closing, incoming] = view.needs();
-            match datagrams.received(datagram, |stream| incoming.holds(stream)) {
+            let list_pat![datagrams, quic, closing, incoming] = view.needs();
+            match datagrams.received(datagram, |stream| {
+                if quic.role() == hatate_wire::Role::Client {
+                    Admission::Unseen
+                } else if incoming.pending(stream) {
+                    Admission::Pending
+                } else if incoming.may_arrive(stream) {
+                    Admission::Unseen
+                } else {
+                    Admission::Retired
+                }
+            }) {
                 Ok(()) => false,
                 Err(source) => {
                     closing.fail(ConnectionError::Datagram { source });
@@ -182,6 +206,14 @@ where
 
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
         with_datagrams(driver, |datagrams| datagrams.delivered(stream));
+    }
+
+    fn reader_converted(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+        if with_datagrams(driver, |datagrams| datagrams.reader_converted(stream)).is_none() {
+            driver.with_part_kept_mut::<crate::Part, _>(|remains| {
+                remains.reader_converted(stream);
+            });
+        }
     }
 
     fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {

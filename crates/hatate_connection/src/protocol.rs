@@ -6,6 +6,8 @@
 //! forms; each part also implements [`PartStart`], which gives the settings
 //! it puts in SETTINGS and takes the parameters the host gives it.
 
+#[doc(hidden)]
+pub mod streams;
 use crate::{ConnectionChoices, ConnectionDriver, Http, quic::StreamId};
 use alloc::vec::Vec;
 use hatate_wire::{
@@ -20,7 +22,7 @@ use nitori_driver::nitori_hetero::list::{FullList, List, NonEmpty, for_list_shap
 use nitori_io::Value;
 
 #[doc(hidden)]
-pub use crate::request_reader::read_response_with;
+pub use crate::{exclusive::take_bidirectional, request_reader::read_response_with};
 
 /// A choice of implementations and a list of protocol parts.
 ///
@@ -32,6 +34,7 @@ pub trait ConnectionComposition: Sized + 'static {
     type Choices: ConnectionChoices;
     /// The ordered protocol contributions.
     type Protocol: Fold<Self::Choices, (), Output: Selection>
+        + NonEmpty<Head = Http, Tail: streams::Routes<crate::LayerOf<Self::Choices>>>
         + PartListStart<
             Wires: SettingsOf<Settings: WireSettings<Setting: 'static, Slots: Unpin + 'static>>
                        + 'static,
@@ -108,7 +111,7 @@ pub type Selected<C> = <<C as ConnectionComposition>::Protocol as Fold<
 /// as its [`DivideLocal`] says. By default, for a part without a driver part,
 /// all of it is for the settings and the driver arguments are `()`.
 pub trait PartStart {
-    /// The part of `hatate_wire` that claims the setting types of this part,
+    /// The wire part for settings, stream starts, and frame numbers,
     /// such as `hatate_wire_extended_connect::Part`.
     type Wire: SettingsPart;
     /// The parameters the host gives this part when the connection starts.
@@ -423,6 +426,11 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// accepted it, or a client opened it.
     fn delivered(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
 
+    /// The reader now lends DATA segments and can no longer issue new
+    /// handles for an extension. Previously issued handles remain valid.
+    /// The HTTP receiving direction may still be open.
+    fn reader_converted(_driver: &mut ConnectionDriver<T>, _stream: StreamId) {}
+
     /// The `side` of the request stream `stream` closed, as far as the
     /// application is concerned: its reader read it to its end, stopped it,
     /// gave it up or was dropped, or the peer reset it; its writer finished
@@ -495,6 +503,11 @@ macro_rules! track_request_streams {
                 $head::delivered(driver, stream);
                 $($ty::delivered(driver, stream);)*
                 $r::delivered(driver, stream);
+            }
+            fn reader_converted(driver: &mut ConnectionDriver<T>, stream: StreamId) {
+                $head::reader_converted(driver, stream);
+                $($ty::reader_converted(driver, stream);)*
+                $r::reader_converted(driver, stream);
             }
             fn side_closed(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
                 $head::side_closed(driver, stream, side);

@@ -2,6 +2,8 @@
 //! Datagrams, on the in-memory layer: what the application sends and
 //! receives on its request streams, and the requests the connection aborts
 //! for datagrams without semantics (RFC 9297 §2).
+#[path = "datagrams/conversion.rs"]
+mod conversion;
 #[path = "datagrams/decisions.rs"]
 mod decisions;
 #[path = "datagrams/semantics.rs"]

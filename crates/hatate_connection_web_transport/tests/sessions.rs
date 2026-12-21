@@ -68,7 +68,10 @@ fn sessions_and_datagrams_can_be_borrowed_together_with_datagrams_last() {
     use hatate_connection_web_transport::driver_declarations::WebTransportSessions;
     use nitori_driver::{need::Mut, nitori_hetero::List};
 
-    type Both = List![Mut<WebTransportSessions>, Mut<StreamDatagrams<MemoryLayer>>];
+    type Both = List![
+        Mut<WebTransportSessions<MemoryLayer>>,
+        Mut<StreamDatagrams<MemoryLayer>>
+    ];
     let (_client, server) = memory_layers();
     let mut driver = ConnectionDriver::<DatagramsLast>::new(server, Role::Server);
     assert_eq!(driver.lend::<Both, _>(|_| ()), Some(()));

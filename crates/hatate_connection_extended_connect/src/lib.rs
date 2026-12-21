@@ -29,7 +29,7 @@
 #![warn(missing_docs)]
 
 use hatate_wire_extended_connect::EnableConnectProtocol;
-use nitori_driver::id::Numbered;
+use nitori_driver::{id::Numbered, nitori_hetero::sum::Sum0};
 
 /// The connection part that contributes the extended CONNECT request form
 /// and SETTINGS_ENABLE_CONNECT_PROTOCOL. It brings no driver part.
@@ -71,7 +71,11 @@ pub use control::*;
 
 use hatate_connection::{
     ConnectionComposition, ConnectionHandle, Http, SharedConnection,
-    protocol::{Fold, PartKeeps, PartStart, Selection},
+    protocol::{
+        Fold, PartKeeps, PartStart, Selection,
+        streams::{Class, Receive, StreamExtension},
+    },
+    quic::QuicLayer,
 };
 use hatate_wire::{
     Role,
@@ -92,6 +96,17 @@ impl<T: hatate_connection::ConnectionComposition>
 
 /// Extended CONNECT keeps no record outside the connection tree once ended.
 impl<T: ConnectionComposition> PartKeeps<T> for Part {}
+
+impl<Y: QuicLayer> StreamExtension<Y> for Part {
+    type Item = Sum0;
+    const BIDIRECTIONAL: bool = false;
+}
+
+impl<Y: QuicLayer, C: Class, L> Receive<Y, C, L> for Part {
+    fn receive(stream: Sum0, _: C::Other<Y>) -> Sum0 {
+        match stream {}
+    }
+}
 
 /// A server fills the slot of SETTINGS_ENABLE_CONNECT_PROTOCOL from
 /// [`Settings`]; a client leaves it empty, for a client's setting has no

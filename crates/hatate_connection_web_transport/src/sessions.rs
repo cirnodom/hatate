@@ -5,7 +5,11 @@ use hatate_connection::{RemainsOfPart, protocol::StreamSide, quic::StreamId};
 use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
-use crate::SessionState;
+use crate::{
+    SessionState,
+    arrivals::{Arrived, SessionStreams},
+};
+use hatate_connection::quic::WtLayer;
 
 /// Authority proof granting external mutable access to [`WebTransportSessions`]
 /// and [`WebTransportSessionsRemains`].
@@ -18,6 +22,12 @@ impl WebTransportAuthority {
     }
 }
 
+/// Component identifier shared by all transport layer choices.
+#[derive(Numbered)]
+pub struct SessionsTag;
+impl<Y: WtLayer> Numbered for WebTransportSessions<Y> {
+    type Number = <SessionsTag as Numbered>::Number;
+}
 /// The WebTransport session of a connection, as the driver part of
 /// WebTransport keeps it on the connection node: at most one, for flow
 /// control is off ([draft §5.1]). Not stable.
@@ -28,13 +38,14 @@ impl WebTransportAuthority {
 ///
 /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-#[derive(Debug, Default, Numbered)]
-pub struct WebTransportSessions {
+pub struct WebTransportSessions<Y: WtLayer> {
+    pub(crate) streams: SessionStreams<Y>,
+    pub(crate) layer: Y,
     /// The session of the connection, if there is one.
     session: Option<KeptSession>,
 }
 
-impl ExternalAuthority for WebTransportSessions {
+impl<Y: WtLayer> ExternalAuthority for WebTransportSessions<Y> {
     type Authority = WebTransportAuthority;
 }
 
@@ -132,10 +143,30 @@ fn apply_released(slot: &mut Option<KeptSession>, stream: StreamId, side: Stream
     }
 }
 
-impl WebTransportSessions {
+impl<Y: WtLayer> WebTransportSessions<Y> {
     /// No session.
-    pub(crate) const fn new() -> Self {
-        Self { session: None }
+    pub(crate) fn new(layer: Y, early: crate::EarlyStreams) -> Self {
+        Self {
+            session: None,
+            layer,
+            streams: SessionStreams::new(early),
+        }
+    }
+
+    pub(crate) fn incoming(&mut self, stream: Arrived<Y>, may_arrive: bool) {
+        let state = self.state(stream.session());
+        let pending = self
+            .session
+            .as_ref()
+            .is_some_and(|session| matches!(session.phase, Phase::Declared));
+        let eligible = may_arrive || self.streams.may_declare(stream.session());
+        self.streams.incoming(stream, state, eligible, pending);
+    }
+
+    pub(crate) fn unclaimed_response(&mut self, id: StreamId) {
+        if self.of(id).is_none() {
+            self.streams.inactive(id);
+        }
     }
 
     /// Keeps the session that the application declares on the request
@@ -148,6 +179,7 @@ impl WebTransportSessions {
         if self.session.is_some() {
             return Err(AnotherSession);
         }
+        self.streams.claim(stream);
         self.session = Some(KeptSession {
             stream,
             phase: Phase::Declared,
@@ -161,6 +193,7 @@ impl WebTransportSessions {
     /// kept, for a declaration that did not complete.
     pub(crate) fn withdraw(&mut self, stream: StreamId) {
         if self.of(stream).is_some() {
+            self.streams.end(stream, true);
             self.session = None;
         }
     }
@@ -172,6 +205,7 @@ impl WebTransportSessions {
     /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
     pub(crate) fn terminated(&mut self, stream: StreamId) {
         if self.of(stream).is_some() {
+            self.streams.end(stream, true);
             self.session = None;
         }
     }
@@ -192,14 +226,24 @@ impl WebTransportSessions {
     /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
     /// [RFC 9297 §3.2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-3.2
     pub(crate) fn final_response(&mut self, stream: StreamId, status: StatusCode) -> bool {
-        apply_final_response(&mut self.session, stream, status)
+        let rejected = apply_final_response(&mut self.session, stream, status);
+        if self.state(stream) == SessionState::Established {
+            self.streams.establish();
+        } else {
+            self.streams.end(stream, rejected);
+        }
+        rejected
     }
 
     /// The application no longer holds the reader or the writer of the
     /// request stream `stream`, as `side` names it: a session on the stream
     /// is forgotten once it holds neither.
     pub(crate) fn released(&mut self, stream: StreamId, side: StreamSide) {
+        let live = self.of(stream).is_some();
         apply_released(&mut self.session, stream, side);
+        if self.of(stream).is_none() {
+            self.streams.end(stream, live);
+        }
     }
 
     /// Extracts the active session record into [`WebTransportSessionsRemains`]

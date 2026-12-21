@@ -1,10 +1,10 @@
 //! The stream a reader reads: what it has of it, and reading the head of
 //! the next frame from it.
+use crate::protocol::streams::RequestType;
 use hatate_wire::{
     frame::{Frame, FrameType, RequestFrameType},
     poisonable::Poisonable,
 };
-use nitori_driver::nitori_hetero::sum::Sum1;
 
 use super::{MessageReader, ReaderError, data_stream::advance};
 use crate::{
@@ -97,17 +97,16 @@ pub(super) async fn next_head<S: SharedConnection>(
 
 /// The head of the frame the stream is at, if it is of a type this endpoint
 /// knows.
-pub(super) fn known_head<P, M>(
-    frame: &Frame<FrameType<Sum1<RequestFrameType>>, P, M>,
+pub(super) fn known_head<P, M, F: RequestType + Copy>(
+    frame: &Frame<FrameType<F>, P, M>,
 ) -> Option<Head> {
     let (frame_type, length) = match frame.frame_type() {
         FrameType::Known(frame_type) => (frame_type, frame.length().get().get()),
         FrameType::Reserved(_) | FrameType::Unknown(_) => return None,
     };
-    Some(match frame_type {
-        Sum1::V0(RequestFrameType::Data) => Head::Data { length },
-        Sum1::V0(RequestFrameType::Headers) => Head::Headers,
-        Sum1::V0(RequestFrameType::PushPromise) => Head::PushPromise,
-        Sum1::Next(none) => match none {},
+    Some(match frame_type.into_http() {
+        RequestFrameType::Data => Head::Data { length },
+        RequestFrameType::Headers => Head::Headers,
+        RequestFrameType::PushPromise => Head::PushPromise,
     })
 }

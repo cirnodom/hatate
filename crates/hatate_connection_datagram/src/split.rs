@@ -4,9 +4,8 @@ use core::fmt;
 use hatate_connection::{
     BuildHeaders, ConnectionHandle, ConnectionLoan, Data, DataFrameWriter, DataPayload,
     DataStreamReader, DecoderOrigins, DecoderOriginsOf, FinishRequestStreamError, LayerOf,
-    ReadRequestStreamError, ReceiveFrame, ReceivedFieldLine, ReceivedStart, ReleasedReceiveStream,
-    RequestStreamReader, RequestStreamRole, RequestStreamWriter, SharedConnection,
-    WriteRequestStreamError,
+    ReadRequestStreamError, ReceiveFrame, ReceivedFieldLine, ReceivedStart, RequestStreamReader,
+    RequestStreamRole, RequestStreamWriter, SharedConnection, WriteRequestStreamError,
     frame::{IntoHeaders, WriteFrame},
     protocol::{ReadRequest, Selected, SendRequest, StreamSide},
     quic::{Metadata, QuicLayer, ReceiveError, SendError, StreamId},
@@ -186,7 +185,7 @@ impl<S: DatagramConnection, R: RequestStreamRole> SplitStream<RequestStreamReade
     /// Releases the receiving end as [`RequestStreamReader::into_stream`] does.
     pub fn into_stream(
         self,
-    ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
+    ) -> Option<hatate_connection::protocol::streams::Released<S::Composition>> {
         self.end.into_stream()
     }
 }

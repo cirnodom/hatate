@@ -1,0 +1,280 @@
+//! The connection separates streams awaiting a declaration from streams
+//! already identified with its single active WebTransport session.
+use alloc::collections::{BTreeSet, VecDeque};
+use core::task::{Poll, Waker};
+
+use hatate_connection::{
+    protocol::streams::{Receive, StreamExtension},
+    quic::{
+        BidirectionalStream, Metadata, QuicLayer, ReceiveStream, ResetStreamAt, StreamId, WtLayer,
+    },
+};
+use hatate_wire::{
+    error_code::ErrorCode,
+    stream::class::{
+        ClientInitiatedBidirectional, ClientInitiatedUnidirectional, ServerInitiatedBidirectional,
+        ServerInitiatedUnidirectional,
+    },
+};
+use hatate_wire_web_transport::{
+    BiStream, StreamParts, UniStream, WT_BUFFERED_STREAM_REJECTED, WT_SESSION_GONE,
+};
+use sakuya_var_int::VarInt;
+
+use crate::{Part, SessionState};
+
+mod waiters;
+pub(crate) use waiters::{Registration, Ticket, Waiters};
+
+/// What the stream classifier hands to the WebTransport part.
+#[doc(hidden)]
+pub enum Arrived<Y: QuicLayer> {
+    Bi(Bi<Y>),
+    Uni(Uni<Y>),
+}
+
+impl<Y: WtLayer> StreamExtension<Y> for Part {
+    type Item = Arrived<Y>;
+    fn interrupted_bidirectional(mut send: Y::SendStream) {
+        // The reverse direction carries no WT header or application bytes.
+        let _ = send.reset_stream_at(ErrorCode::H3_STREAM_CREATION_ERROR, VarInt::ZERO);
+    }
+}
+
+macro_rules! bi {
+    ($c:ident) => {
+        impl<Y: WtLayer, L> Receive<Y, $c, L> for Part {
+            fn receive(
+                stream: BiStream<Y::ReceiveStream, Metadata<Y>>,
+                send: Y::SendStream,
+            ) -> Self::Item {
+                Arrived::Bi(BidirectionalStream {
+                    receive: stream.into_parts(),
+                    send,
+                })
+            }
+        }
+    };
+}
+
+macro_rules! uni {
+    ($c:ident) => {
+        impl<Y: WtLayer, L> Receive<Y, $c, L> for Part {
+            fn receive(stream: UniStream<Y::ReceiveStream, Metadata<Y>>, _: ()) -> Self::Item {
+                Arrived::Uni(stream.into_parts())
+            }
+        }
+    };
+}
+bi!(ClientInitiatedBidirectional);
+bi!(ServerInitiatedBidirectional);
+uni!(ClientInitiatedUnidirectional);
+uni!(ServerInitiatedUnidirectional);
+
+impl<Y: WtLayer> Arrived<Y> {
+    pub fn session(&self) -> StreamId {
+        StreamId::new(match self {
+            Self::Uni(s) => s.header.session.value.get().get(),
+            Self::Bi(s) => s.receive.header.session.value.get().get(),
+        })
+    }
+    pub fn id(&self) -> StreamId {
+        match self {
+            Self::Uni(s) => s.io.stream_id(),
+            Self::Bi(s) => s.receive.io.stream_id(),
+        }
+    }
+    pub fn is_client_initiated(&self) -> bool {
+        self.id().get().get() & 1 == 0
+    }
+    pub fn reject(self, code: ErrorCode) {
+        match self {
+            Self::Uni(mut s) => s.io.stop_sending(code),
+            Self::Bi(mut stream) => {
+                stream.receive.io.stop_sending(code);
+                // The responder's direction has no header.
+                let _ = stream.send.reset_stream_at(code, VarInt::ZERO);
+            }
+        }
+    }
+}
+
+/// Incoming streams of one direction, in classification order.
+pub(crate) struct IncomingQueue<Q> {
+    queue: VecDeque<Q>,
+    pub(crate) tasks: Waiters,
+}
+
+impl<Q> IncomingQueue<Q> {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            tasks: Waiters::default(),
+        }
+    }
+    pub(crate) fn accept(
+        &mut self,
+        deliver: bool,
+        key: &mut Registration<'_>,
+        w: &Waker,
+    ) -> Poll<Q> {
+        if deliver && let Some(item) = self.queue.pop_front() {
+            self.tasks.forget(key.take());
+            return Poll::Ready(item);
+        }
+        self.tasks.wait(key, w);
+        Poll::Pending
+    }
+    fn give(&mut self, item: Q) {
+        self.queue.push_back(item);
+        self.tasks.wake();
+    }
+}
+// Only the initiating direction has a header. A bidirectional arrival
+// also carries the untouched reply direction.
+pub(crate) type Uni<Y> = StreamParts<<Y as QuicLayer>::ReceiveStream, Metadata<Y>>;
+pub(crate) type Bi<Y> = BidirectionalStream<Uni<Y>, <Y as QuicLayer>::SendStream>;
+
+pub(crate) struct SessionStreams<Y: WtLayer> {
+    // Requests held by the application that have yet to reach a final response.
+    delivered: BTreeSet<StreamId>,
+    early: VecDeque<Arrived<Y>>,
+    pub(crate) live: crate::streams::ActiveStreams<Y>,
+    limit: usize,
+    prefer_declared: bool,
+    pub(crate) uni: IncomingQueue<Uni<Y>>,
+    pub(crate) bi: IncomingQueue<Bi<Y>>,
+}
+
+impl<Y: WtLayer> SessionStreams<Y> {
+    pub(crate) fn new(early: crate::EarlyStreams) -> Self {
+        Self {
+            delivered: Default::default(),
+            early: VecDeque::new(),
+            limit: early.limit,
+            prefer_declared: early.prefer_declared,
+            live: crate::streams::ActiveStreams::new(),
+            uni: IncomingQueue::new(),
+            bi: IncomingQueue::new(),
+        }
+    }
+    fn ready(&mut self, s: Arrived<Y>) {
+        match s {
+            Arrived::Uni(a) => self.uni.give(a),
+            Arrived::Bi(stream) => self.bi.give(stream),
+        }
+    }
+    fn hold(&mut self, s: Arrived<Y>) {
+        match s {
+            Arrived::Uni(r) => self.uni.queue.push_back(r),
+            Arrived::Bi(stream) => self.bi.queue.push_back(stream),
+        }
+    }
+    /// Unclaimed arrivals and those of a declared but unestablished
+    /// session share one limit. After establishment the accepting task
+    /// consumes the two ready queues independently of that limit.
+    pub(crate) fn incoming(
+        &mut self,
+        s: Arrived<Y>,
+        state: SessionState,
+        eligible: bool,
+        pending: bool,
+    ) {
+        match state {
+            SessionState::Established => return self.ready(s),
+            SessionState::Rejected if !eligible => return s.reject(WT_SESSION_GONE),
+            _ => {}
+        }
+        let associated = if pending {
+            self.uni.queue.len() + self.bi.queue.len()
+        } else {
+            0
+        };
+        if self.early.len() + associated >= self.limit {
+            if self.prefer_declared
+                && state == SessionState::Declared
+                && let Some(older) = self.early.pop_front()
+            {
+                older.reject(WT_BUFFERED_STREAM_REJECTED);
+            } else {
+                return s.reject(WT_BUFFERED_STREAM_REJECTED);
+            }
+        }
+        if state == SessionState::Declared {
+            self.hold(s)
+        } else {
+            self.early.push_back(s)
+        }
+    }
+    // Rotate the original entries exactly once. Keep all other sessions'
+    // arrivals in their original order so eviction still removes the oldest.
+    fn drain_early(&mut self, id: StreamId, claim: bool) {
+        for _ in 0..self.early.len() {
+            let Some(s) = self.early.pop_front() else {
+                break;
+            };
+            if s.session() != id {
+                self.early.push_back(s);
+            } else if claim {
+                self.hold(s);
+            } else {
+                s.reject(WT_SESSION_GONE);
+            }
+        }
+    }
+    pub(crate) fn claim(&mut self, id: StreamId) {
+        self.drain_early(id, true);
+    }
+    pub(crate) fn establish(&mut self) {
+        self.live.established();
+        if !self.uni.queue.is_empty() {
+            self.uni.tasks.wake();
+        }
+        if !self.bi.queue.is_empty() {
+            self.bi.tasks.wake();
+        }
+    }
+    /// A terminal event for a different request must not cancel the
+    /// current session or any of its pending operations.
+    pub(crate) fn end(&mut self, id: StreamId, live: bool) {
+        self.inactive(id);
+        if live {
+            self.end_active();
+        }
+    }
+    fn end_active(&mut self) {
+        for s in self.uni.queue.drain(..) {
+            Arrived::<Y>::Uni(s).reject(WT_SESSION_GONE);
+        }
+        for stream in self.bi.queue.drain(..) {
+            Arrived::<Y>::Bi(stream).reject(WT_SESSION_GONE);
+        }
+        self.live.end();
+        self.uni.tasks.wake();
+        self.bi.tasks.wake();
+    }
+}
+
+impl<Y: WtLayer> Drop for SessionStreams<Y> {
+    fn drop(&mut self) {
+        for s in self.early.drain(..) {
+            s.reject(WT_SESSION_GONE);
+        }
+        self.end_active();
+    }
+}
+
+impl<Y: WtLayer> SessionStreams<Y> {
+    pub(crate) fn delivered(&mut self, id: StreamId) {
+        self.delivered.insert(id);
+    }
+
+    pub(crate) fn inactive(&mut self, id: StreamId) {
+        self.delivered.remove(&id);
+        self.drain_early(id, false);
+    }
+
+    pub(crate) fn may_declare(&self, id: StreamId) -> bool {
+        self.delivered.contains(&id)
+    }
+}

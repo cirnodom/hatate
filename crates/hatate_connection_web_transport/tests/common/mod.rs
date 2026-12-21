@@ -140,7 +140,10 @@ impl Locals {
             (),
             hatate_connection_extended_connect::Settings::default(),
             self.datagram,
-            self.web_transport,
+            hatate_connection_web_transport::Config {
+                settings: self.web_transport,
+                ..Default::default()
+            },
         ]
     }
 }

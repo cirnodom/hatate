@@ -1,6 +1,8 @@
 //! The components of the connection node: what is shared among its calls
 //! and the nodes below it.
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+
+mod arrivals;
 use core::task::{Context, Poll, Waker};
 
 use hatate_wire::{
@@ -17,7 +19,7 @@ use crate::{
     codeless::StoppedOnDrop,
     error::{ConnectionEnd, ConnectionError, SendGoawayError},
     origins::CounterOf,
-    protocol::{SettingList, WireParts},
+    protocol::{SettingList, streams::Wires},
     quic::{Metadata, QuicLayer, SendStream as _, StreamId},
 };
 
@@ -164,9 +166,7 @@ pub struct PeerSide<T: crate::ConnectionComposition> {
     pub(crate) control: bool,
     pub(crate) qpack_encoder: bool,
     pub(crate) qpack_decoder: bool,
-    pub(crate) settings: Option<Settings<SettingList<T>>>,
-    pub(crate) goaway: Option<GoawayId>,
-    pub(crate) max_push_id: Option<PushId>,
+    pub(crate) received: PeerSummary<T>,
     /// The wakers of the tasks waiting for the peer's SETTINGS frame: one for
     /// each task, and so no more than there are tasks.
     settings_wakers: Vec<Waker>,
@@ -181,7 +181,7 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
     /// has arrived. For the driver parts of extensions; not stable.
     #[doc(hidden)]
     pub const fn settings(&self) -> Option<&Settings<SettingList<T>>> {
-        self.settings.as_ref()
+        self.received.settings()
     }
 
     pub(crate) fn new() -> Self {
@@ -189,20 +189,14 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
             control: false,
             qpack_encoder: false,
             qpack_decoder: false,
-            settings: None,
-            goaway: None,
-            max_push_id: None,
+            received: PeerSummary::empty(),
             settings_wakers: Vec::new(),
         }
     }
 
     /// Borrows the peer's recorded settings and identifiers as a [`PeerView`].
-    pub(crate) const fn view(&self) -> PeerView<'_, T> {
-        PeerView {
-            settings: self.settings.as_ref(),
-            goaway: self.goaway,
-            max_push_id: self.max_push_id,
-        }
+    pub(crate) fn view(&self) -> PeerView<'_, T> {
+        self.received.view()
     }
 
     /// Extracts the peer's settings and identifiers to keep outside the tree
@@ -210,11 +204,7 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
     /// woken once `Tree::Ended` is settled.
     pub(crate) fn take_summary_and_wakers(&mut self, out: &mut Vec<Waker>) -> PeerSummary<T> {
         out.append(&mut self.settings_wakers);
-        PeerSummary {
-            settings: self.settings.take(),
-            goaway: self.goaway,
-            max_push_id: self.max_push_id,
-        }
+        core::mem::replace(&mut self.received, PeerSummary::empty())
     }
 
     /// Notes that the task of `waker` waits for the peer's SETTINGS frame,
@@ -247,38 +237,86 @@ impl<T: crate::ConnectionComposition> Drop for PeerSide<T> {
     }
 }
 
-/// A borrowed read-only view of the peer's recorded settings and identifiers,
-/// whether from [`PeerSide`] while live or from [`PeerSummary`] once ended.
-pub(crate) struct PeerView<'a, T: crate::ConnectionComposition> {
+type Marks<T> = Metadata<Layer<T>>;
+
+/// The peer's latest validated control frames, borrowed together.
+pub struct PeerControl<'a, M> {
+    /// Original header and recognized setting parameters.
+    pub settings: Option<&'a ReceivedSettings<M>>,
+    /// Most recent valid GOAWAY.
+    pub goaway: Option<&'a ReceivedControlId<hatate_wire::frame::GoawayFrameType, GoawayId, M>>,
+    /// Most recent valid MAX_PUSH_ID.
+    pub max_push_id:
+        Option<&'a ReceivedControlId<hatate_wire::frame::MaxPushIdFrameType, PushId, M>>,
+}
+
+/// The accepted SETTINGS frame, excluding ignored parameters.
+pub struct ReceivedSettings<M> {
+    /// The original frame header.
+    pub header: crate::FrameHeader<hatate_wire::frame::SettingsFrameType, M>,
+    /// Only recognized settings, in arrival order.
+    pub parameters: Vec<hatate_wire::settings::codec::SettingParameter<M>>,
+}
+
+/// One identifier carried in a control frame.
+pub struct ReceivedControlId<T, I, M> {
+    /// The original frame header.
+    pub header: crate::FrameHeader<T, M>,
+    /// The identifier with its original encoding width and metadata.
+    pub id: nitori_io::Value<sakuya_var_int::VarIntField<I>, M>,
+}
+
+pub(crate) struct AcceptedSettings<T: ConnectionComposition> {
+    pub(crate) values: Settings<SettingList<T>>,
+    pub(crate) original: ReceivedSettings<Marks<T>>,
+    pub(crate) goaway:
+        Option<ReceivedControlId<hatate_wire::frame::GoawayFrameType, GoawayId, Marks<T>>>,
+    pub(crate) max_push_id:
+        Option<ReceivedControlId<hatate_wire::frame::MaxPushIdFrameType, PushId, Marks<T>>>,
+}
+
+pub(crate) struct PeerView<'a, T: ConnectionComposition> {
     pub(crate) settings: Option<&'a Settings<SettingList<T>>>,
     pub(crate) goaway: Option<GoawayId>,
     pub(crate) max_push_id: Option<PushId>,
+    pub(crate) control: PeerControl<'a, Marks<T>>,
 }
 
-/// The peer's settings and control-stream identifiers kept outside the
-/// connection tree once the connection has ended.
-pub(crate) struct PeerSummary<T: crate::ConnectionComposition> {
-    settings: Option<Settings<SettingList<T>>>,
-    goaway: Option<GoawayId>,
-    max_push_id: Option<PushId>,
+pub(crate) struct PeerSummary<T: ConnectionComposition> {
+    pub(crate) settings: Option<Box<AcceptedSettings<T>>>,
 }
 
-impl<T: crate::ConnectionComposition> PeerSummary<T> {
-    /// An empty summary for a connection whose tree was lost to a panic.
+impl<T: ConnectionComposition> PeerSummary<T> {
     pub(crate) const fn empty() -> Self {
-        Self {
-            settings: None,
-            goaway: None,
-            max_push_id: None,
+        Self { settings: None }
+    }
+
+    pub(crate) const fn settings(&self) -> Option<&Settings<SettingList<T>>> {
+        match self.settings.as_ref() {
+            Some(s) => Some(&s.values),
+            None => None,
         }
     }
 
-    /// Borrows the retained settings and identifiers as a [`PeerView`].
-    pub(crate) const fn view(&self) -> PeerView<'_, T> {
+    pub(crate) fn after_settings(&mut self) -> &mut AcceptedSettings<T> {
+        self.settings
+            .as_deref_mut()
+            .expect("a control stream starts with SETTINGS")
+    }
+
+    pub(crate) fn view(&self) -> PeerView<'_, T> {
+        let accepted = self.settings.as_deref();
+        let goaway = accepted.and_then(|v| v.goaway.as_ref());
+        let max_push_id = accepted.and_then(|v| v.max_push_id.as_ref());
         PeerView {
-            settings: self.settings.as_ref(),
-            goaway: self.goaway,
-            max_push_id: self.max_push_id,
+            settings: self.settings(),
+            goaway: goaway.map(|v| v.id.value.get()),
+            max_push_id: max_push_id.map(|v| v.id.value.get()),
+            control: PeerControl {
+                settings: accepted.map(|v| &v.original),
+                goaway,
+                max_push_id,
+            },
         }
     }
 }
@@ -481,7 +519,7 @@ pub(crate) type RequestIo<T> = StoppedOnDrop<<Layer<T> as QuicLayer>::ReceiveStr
 /// stream read: its type and its Length, not its payload. The receiving end
 /// stops the peer when it is dropped.
 pub(crate) type RequestFrames<T> =
-    FrameStream<WireParts, RequestStreamKind, RequestIo<T>, Metadata<Layer<T>>>;
+    FrameStream<Wires<T>, RequestStreamKind, RequestIo<T>, Metadata<Layer<T>>>;
 
 /// A request stream the connection dispatched: what the application takes
 /// over, or what is turned away.
@@ -520,6 +558,9 @@ pub struct IncomingTag;
 /// dispatched, so the number queued is limited by the streams the peer may
 /// open. The composition `T` selects the receive state kept with each stream.
 pub struct Incoming<T: ConnectionComposition> {
+    // Only a composition buffering early arrivals needs to distinguish a
+    // gap from a stream it will never hand over. Allocate on the first open.
+    arrivals: Option<Box<arrivals::Arrivals>>,
     queue: VecDeque<DispatchedRequest<T>>,
     /// The wakers of the tasks waiting for a request: one for each task, and
     /// so no more than there are tasks.
@@ -539,7 +580,34 @@ impl<T: ConnectionComposition> Incoming<T> {
             queue: VecDeque::new(),
             wakers: Vec::new(),
             dispatched: None,
+            arrivals: None,
         }
+    }
+
+    pub(crate) fn opened(&mut self, stream: StreamId) {
+        if crate::ConnectionDriver::<T>::TRACKS {
+            self.arrivals.get_or_insert_default().opened(stream);
+        }
+    }
+
+    pub(crate) fn retire(&mut self, stream: StreamId) {
+        if crate::ConnectionDriver::<T>::TRACKS {
+            self.arrivals.get_or_insert_default().retire(stream);
+        }
+    }
+
+    /// Whether this client-initiated bidirectional stream can still be
+    /// handed to the server application. Only used by tracking parts.
+    #[doc(hidden)]
+    pub fn may_arrive(&self, stream: StreamId) -> bool {
+        self.arrivals.as_ref().is_none_or(|p| p.may_arrive(stream))
+    }
+
+    /// A stream already open at QUIC that has not yet been ruled out
+    /// or taken over by the application.
+    #[doc(hidden)]
+    pub fn pending(&self, stream: StreamId) -> bool {
+        self.arrivals.as_ref().is_some_and(|p| p.pending(stream))
     }
 
     /// The highest stream of a request that was dispatched, if one was: it
@@ -584,7 +652,10 @@ impl<T: ConnectionComposition> Incoming<T> {
     /// tasks may wait: each is woken when a request is queued.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<DispatchedRequest<T>> {
         match self.queue.pop_front() {
-            Some(request) => Poll::Ready(request),
+            Some(request) => {
+                self.retire(request.id);
+                Poll::Ready(request)
+            }
             None => {
                 if !self.wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
                     self.wakers.push(cx.waker().clone());

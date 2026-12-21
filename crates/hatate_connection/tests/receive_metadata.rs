@@ -1,6 +1,8 @@
 //! Mark each read with its bytes. By default every byte is a separate segment.
 #![feature(impl_trait_in_assoc_type)]
 mod common;
+#[path = "receive_metadata/control.rs"]
+mod control;
 #[path = "receive_metadata/origins.rs"]
 mod origins;
 

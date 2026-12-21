@@ -4,6 +4,8 @@
 mod common;
 mod response {
     mod application_write;
+    pub(super) mod prefixed;
+    mod release;
     mod send_and_stop;
     mod teardown;
 }
@@ -37,12 +39,14 @@ use nitori_sync::RefCellSynchronization;
 
 #[derive(Default)]
 struct Credit {
+    opened: response::prefixed::Held,
     remaining: usize,
     waiting: Option<Waker>,
 }
 
 type Window = Rc<RefCell<Credit>>;
 
+#[derive(Clone)]
 struct LimitedSend {
     inner: MemorySendStream,
     window: Option<Window>,
@@ -133,7 +137,12 @@ impl QuicLayer for LimitedLayer {
     }
 
     fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
-        async { Ok(self.wrap(QuicLayer::open_unidirectional(&self.inner).await?)) }
+        async {
+            let stream = QuicLayer::open_unidirectional(&self.inner).await?;
+            let held = &mut self.window.borrow_mut().opened;
+            held.send = held.write.then(|| stream.clone());
+            Ok(self.wrap(stream))
+        }
     }
 
     fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
@@ -149,6 +158,9 @@ impl QuicLayer for LimitedLayer {
     fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
         async {
             let stream = QuicLayer::open_bidirectional(&self.inner).await?;
+            let held = &mut self.window.borrow_mut().opened;
+            held.receive = held.read.then(|| stream.receive.clone());
+            held.send = held.write.then(|| stream.send.clone());
             Ok(Bidi {
                 receive: stream.receive,
                 send: self.wrap(stream.send),
@@ -234,7 +246,7 @@ impl Rig {
                 (),
                 hatate_connection_extended_connect::Settings::default(),
                 hatate_connection_datagram::Config::default(),
-                hatate_connection_web_transport::Settings::default()
+                hatate_connection_web_transport::Config::default()
             ],
         )));
         let handle = ConnectionHandle::new(driver.clone());
@@ -388,4 +400,43 @@ fn grant(window: &Window, bytes: usize) {
             .expect("a write is waiting for credit")
     };
     waker.wake();
+}
+
+impl hatate_connection::quic::PeerResetCode for LimitedLayer {
+    fn reset_code(error: &hatate_connection::test_support::MemoryReadError) -> Option<ErrorCode> {
+        <MemoryLayer as hatate_connection::quic::PeerResetCode>::reset_code(error)
+    }
+}
+impl hatate_connection::quic::PeerStopCode<hatate_connection::test_support::MemoryWriteError>
+    for LimitedLayer
+{
+    fn stop_code(error: &hatate_connection::test_support::MemoryWriteError) -> Option<ErrorCode> {
+        <MemoryLayer as hatate_connection::quic::PeerStopCode<_>>::stop_code(error)
+    }
+}
+
+impl hatate_connection::quic::IntoSharedSendStream for LimitedSend {
+    type Shared = Self;
+    fn into_shared(self) -> Self {
+        self
+    }
+}
+impl hatate_connection::quic::ResetStreamAt for LimitedSend {
+    type ResetError = <MemorySendStream as hatate_connection::quic::ResetStreamAt>::ResetError;
+    fn reset_stream_at(
+        &mut self,
+        code: ErrorCode,
+        size: sakuya_var_int::VarInt,
+    ) -> Result<(), Self::ResetError> {
+        self.inner.reset_stream_at(code, size)
+    }
+}
+impl hatate_connection::quic::Committed for LimitedSend {
+    type Error = MemoryWriteError;
+    fn poll_committed(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<hatate_connection::quic::CommittedEnd, Self::Error>> {
+        self.inner.poll_committed(cx)
+    }
 }

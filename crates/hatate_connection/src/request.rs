@@ -1,166 +1,65 @@
-//! The node of a request stream a client opened: reading the start of the
-//! stream, and then handing the stream over or refusing it.
+//! The node of a peer-initiated bidirectional stream. Classify it, then
+//! queue an HTTP request, hand off an extension stream, or refuse it.
+mod start;
+
+use crate::protocol::streams::{Dispatch, Extensions, NotRequest, Wires};
 use hatate_wire::{
     Role,
-    error_code::{ErrorCode, ErrorCodeOf},
-    frame::{FrameType, RequestFrameType},
-    stream::{
-        ReceivedStream,
-        class::ClientInitiatedBidirectional,
-        codec::{ReadBidirectionalStreamError, ReceivedBidirectionalStream},
-    },
+    error_code::ErrorCode,
+    stream::class::{ClientInitiatedBidirectional, ServerInitiatedBidirectional},
 };
-use nitori_call::{LentAccess, OnReceiver, call};
-use nitori_codec::{DecodeFrom, staged::MapIo};
-use nitori_driver::nitori_hetero::sum::Sum1;
+use nitori_call::{LentAccess, call};
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanNeeds},
     export_needs,
-    need::{Mut, OwnAddress, Ref, Requests},
+    need::{Fire, Mut, OwnAddress, Ref, Requests, SequentialNeeds},
     nitori_hetero::{List, list_pat},
     request::NodeRequest,
     structure::KeyAddress,
 };
+use start::{Refusal, Start, read_server_start, read_stream_start};
 
 use crate::{
     ConnectionComposition, LayerOf,
-    codeless::{CodelessReceiveStream, StoppedOnDrop},
-    error::{ConnectionError, FrameOrderError},
-    protocol::WireParts,
     qpack_table::QpackTablesOf,
-    quic::{Metadata, QuicLayer, ReceiveStream, SendStream},
-    request_reader::stop_on_drop,
-    state::{Closing, DispatchedRequest, Incoming, Layer, LocalSide, PositionOf, RequestFrames},
-    structure::{Connection, RequestAsk, RequestStart, RequestStream, WakePriority},
+    quic::{QuicLayer, ReceiveStream, SendStream},
+    state::{Closing, DispatchedRequest, Incoming, Layer, LocalSide},
+    structure::{Connection, FinishStart, RequestStart, RequestStream, WakePriority},
 };
-
-/// How reading the start of a request stream ended without a stream to hand
-/// over.
-#[derive(Debug, PartialEq, Eq)]
-enum Refusal {
-    /// A failure of the stream: the stream is abandoned with the code, and
-    /// the connection goes on.
-    Stream(ErrorCode),
-    /// A failure of the connection.
-    Connection(ConnectionError),
-}
-
-impl Refusal {
-    /// What a failure of reading the stream calls for: the failure of the
-    /// connection with its code if it has one; otherwise the stream itself
-    /// failed or the peer abandoned it, which cancels the request
-    /// ([RFC 9114 §4.1.1]).
-    ///
-    /// [RFC 9114 §4.1.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
-    fn of_read_failure(code: Option<ErrorCode>) -> Self {
-        match code {
-            Some(code) => Self::Connection(ConnectionError::RequestStream { code }),
-            None => Self::Stream(ErrorCode::H3_REQUEST_CANCELLED),
-        }
-    }
-}
-
-/// Reads the start of the request stream `receive`: the type and the Length
-/// of its first frame whose type is not reserved ([RFC 9114 §4.1],
-/// [RFC 9114 §7.2.8]).
-///
-/// The stream ends up at that frame, whose payload is not read, with its
-/// receiving end stopping the peer with the code of the server's reader
-/// ([`stop_on_drop`]) when it is dropped. A DATA frame is no frame to start
-/// a request with: the connection fails with H3_FRAME_UNEXPECTED, as for
-/// any invalid sequence of frames ([RFC 9114 §4.1]), and a HEADERS frame
-/// is left to the reader of the stream, which is the first to look at it.
-///
-/// [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-/// [RFC 9114 §7.2.8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8
-async fn read_stream_start<T: ConnectionComposition>(
-    receive: <Layer<T> as QuicLayer>::ReceiveStream,
-) -> Result<RequestFrames<T>, Refusal> {
-    type Stream<T> = CodelessReceiveStream<<Layer<T> as QuicLayer>::ReceiveStream, PositionOf<T>>;
-    let start = <ReceivedBidirectionalStream<
-        WireParts,
-        ClientInitiatedBidirectional,
-        Stream<T>,
-        Metadata<Layer<T>>,
-    > as DecodeFrom<Stream<T>, OnReceiver>>::decode_from(
-        CodelessReceiveStream::new(receive)
-    )
-    .await;
-    let start = match start {
-        Ok(start) => start,
-        // The request is incomplete: nothing of it arrived.
-        Err(ReadBidirectionalStreamError::EndedBeforeType) => {
-            return Err(Refusal::Stream(ErrorCode::H3_REQUEST_INCOMPLETE));
-        }
-        Err(error) => return Err(Refusal::of_read_failure(error.error_code())),
-    };
-    match start {
-        // The first frame is one that no part has, which wire.md gives up as
-        // a request stream: the stream is refused with
-        // H3_STREAM_CREATION_ERROR. This is not what RFC 9114 asks: a frame of
-        // an unknown type MAY come on a request stream before, after or
-        // between the frames of the message, and an endpoint MUST ignore
-        // it ([RFC 9114 §4.1], [RFC 9114 §9]). A client that sends one
-        // before HEADERS is refused for it, and a retry brings the same
-        // frame; reading on to the first known frame needs what wire.md
-        // gives up ("this stream is no request stream") undone.
-        //
-        // [RFC 9114 §4.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1
-        // [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-        ReceivedStream::Unknown(unknown) => {
-            drop(unknown.map_io(|mut stream| {
-                stream.stop_sending(ErrorCode::H3_STREAM_CREATION_ERROR);
-            }));
-            Err(Refusal::Stream(ErrorCode::H3_STREAM_CREATION_ERROR))
-        }
-        ReceivedStream::Known(known) => match known.into_stream() {
-            Sum1::V0(frames) => {
-                let mut frames =
-                    frames.map_io(|stream| StoppedOnDrop::new(stream, stop_on_drop(Role::Server)));
-                if frames.frame_ref().frame_type()
-                    == FrameType::Known(Sum1::V0(RequestFrameType::Data))
-                {
-                    // The connection closes, and with it the stream.
-                    frames.into_io().done();
-                    return Err(Refusal::Connection(ConnectionError::FrameOrder {
-                        source: FrameOrderError::RequestWithoutHeaders,
-                    }));
-                }
-                Ok(frames)
-            }
-            Sum1::Next(none) => match none {},
-        },
-    }
-}
 
 #[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, RequestStream<T>>
     for ReadRequestStart<T>
 {
-    type Needs = List![
-        Mut<Closing>,
-        Ref<LocalSide>,
-        Mut<Incoming<T>>,
-        Mut<QpackTablesOf<T::Choices>>,
-        OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
-        Requests<NodeRequest<Connection<T>, RequestStream<T>>>
-    ];
+    type Needs = SequentialNeeds<
+        List![
+            List![
+                Mut<Closing>,
+                Ref<LocalSide>,
+                Mut<Incoming<T>>,
+                Mut<QpackTablesOf<T::Choices>>,
+                OwnAddress<KeyAddress<Connection<T>, RequestStream<T>>>,
+                Requests<NodeRequest<Connection<T>, RequestStream<T>>>
+            ],
+            Fire<NotRequest>
+        ],
+    >;
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(start: &mut RequestStart<LayerOf<T::Choices>>) -> Self {
         // invariant: the node is started once, with its stream.
         let receive = start.receive.take().expect("the stream is taken once");
         let send = start.send.take().expect("the stream is taken once");
-        ReadRequestStart::new(receive, send)
+        ReadRequestStart::new(receive, send, start.role)
     }
 }
 
-/// Reads the start of a bidirectional stream a client opened, and then
-/// queues the stream for the application to take over, or refuses it, and
-/// asks its node to end ([RFC 9114 §4.1]).
+/// Reads the start of one bidirectional stream. Hand a recognized extension
+/// stream to its owner as this node ends. For a request, queue the stream
+/// for the application or refuse it ([RFC 9114 §4.1]).
 ///
-/// Only the start is read here: the type and Length of the first frame that
-/// is not reserved. The frames themselves, from that frame on, are read by
+/// An HTTP request is read only through the type and Length of the first
+/// frame that is not reserved. The frames themselves, from that frame on, are read by
 /// the reader the application takes over, so that a client that is slow to
 /// send its first frame holds up no other request, and what is read of the
 /// stream here is a few octets. What the reasons to refuse a stream are, and
@@ -202,36 +101,86 @@ pub async fn read_request_start<
     host: &mut impl LentAccess<Family = W>,
     receive: <LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
     mut send: <LayerOf<T::Choices> as QuicLayer>::SendStream,
+    role: Role,
 ) {
     let id = receive.stream_id();
-    let outcome = read_stream_start::<T>(receive).await;
+    let outcome = match role {
+        Role::Server => read_stream_start::<T>(receive).await,
+        Role::Client => read_server_start::<T>(receive).await,
+    };
     host.with(|mut view| {
-        let list_pat![closing, local, incoming, tables, own, requests] = view.needs();
-        match outcome {
-            Ok(frames) => {
-                let request = DispatchedRequest::<T> { id, frames, send };
-                // A GOAWAY frame may have been asked for since the stream
-                // was accepted: the request it names are not processed
-                // (RFC 9114 §5.2).
-                if local.rejects(id) {
-                    request.reject();
-                    tables.cancel_stream(closing, id);
-                } else {
-                    incoming.push(request);
+        let (retired, rest) = view.needs().reborrow().next(
+            |list_pat![closing, local, incoming, tables, own, requests]| {
+                let mut retired = role == Role::Server;
+                let mut end = FinishStart::End;
+                match outcome {
+                    Ok(Start::Server(stream)) => {
+                        end = FinishStart::Deliver(<Extensions<T> as Dispatch<
+                            Layer<T>,
+                            ServerInitiatedBidirectional,
+                            Wires<T>,
+                        >>::deliver(
+                            stream, send
+                        ));
+                    }
+                    Ok(Start::Client(stream)) => {
+                        end = FinishStart::Deliver(<Extensions<T> as Dispatch<
+                            Layer<T>,
+                            ClientInitiatedBidirectional,
+                            Wires<T>,
+                        >>::deliver(
+                            stream, send
+                        ));
+                    }
+                    Err(Refusal::NoServerSignal) => send.reset(ErrorCode::H3_REQUEST_CANCELLED),
+                    Err(Refusal::InterruptedClient(error)) => {
+                        <Extensions<T> as Dispatch<
+                            Layer<T>,
+                            ClientInitiatedBidirectional,
+                            Wires<T>,
+                        >>::interrupted(error, send)
+                    }
+                    Err(Refusal::InterruptedServer(error)) => {
+                        <Extensions<T> as Dispatch<
+                            Layer<T>,
+                            ServerInitiatedBidirectional,
+                            Wires<T>,
+                        >>::interrupted(error, send)
+                    }
+                    Ok(Start::Request(frames)) => {
+                        let request = DispatchedRequest::<T> { id, frames, send };
+                        // A GOAWAY frame may have been asked for since the stream
+                        // was accepted: the request it names are not processed
+                        // (RFC 9114 §5.2).
+                        if local.rejects(id) {
+                            request.reject();
+                            tables.cancel_stream(closing, id);
+                        } else {
+                            retired = false;
+                            incoming.push(request);
+                        }
+                    }
+                    Err(Refusal::Stream(code)) => {
+                        send.reset(code);
+                        // A stream that ended in the middle of nothing has no section
+                        // outstanding; any other this endpoint stops reading, or the
+                        // peer reset.
+                        if code != ErrorCode::H3_REQUEST_INCOMPLETE {
+                            tables.cancel_stream(closing, id);
+                        }
+                    }
+                    Err(Refusal::Connection(error)) => closing.fail(error),
                 }
-            }
-            Err(Refusal::Stream(code)) => {
-                send.reset(code);
-                // A stream that ended in the middle of nothing has no section
-                // outstanding; any other this endpoint stops reading, or the
-                // peer reset.
-                if code != ErrorCode::H3_REQUEST_INCOMPLETE {
-                    tables.cancel_stream(closing, id);
+                requests.push(NodeRequest::new(own.clone(), end));
+                if retired {
+                    incoming.retire(id);
                 }
-            }
-            Err(Refusal::Connection(error)) => closing.fail(error),
+                retired
+            },
+        );
+        if retired {
+            rest.next(|mut fire| fire.fire(id));
         }
-        requests.push(NodeRequest::new(own.clone(), RequestAsk::End));
     });
 }
 

@@ -60,7 +60,7 @@ pub struct SharedBidirectionalStreamError {
 pub enum ConnectionError {
     /// The local QUIC layer handed over a unidirectional stream with
     /// another holder. The connection cannot read its type or write the
-    /// start of a critical stream exclusively.
+    /// start of a locally opened stream exclusively.
     #[snafu(display("the QUIC layer shared the {side:?} end of unidirectional stream {stream:?}"))]
     SharedStream {
         /// The stream the layer opened or accepted.

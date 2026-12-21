@@ -7,4 +7,7 @@ mod tests;
 pub use layer::{
     MemoryBidirectionalStream, MemoryLayer, MemoryLayerError, MemoryLayerFuture, memory_layers,
 };
-pub use pipe::{MemoryReadError, MemoryReceiveStream, MemorySendStream, MemoryWriteError};
+pub use pipe::{
+    MemoryPrefixError, MemoryReadError, MemoryReceiveStream, MemoryResetError, MemorySendStream,
+    MemoryWriteError,
+};

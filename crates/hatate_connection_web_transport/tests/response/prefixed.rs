@@ -1,0 +1,110 @@
+//! Ownership is checked before a WT data stream gets its first write.
+use super::super::*;
+use hatate_connection::{protocol::StreamSide, quic::WriteReliablePrefix};
+use hatate_connection_web_transport::OpenError;
+
+#[derive(Default)]
+pub(crate) struct Held {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+    pub(crate) receive: Option<MemoryReceiveStream>,
+    pub(crate) send: Option<MemorySendStream>,
+}
+
+impl WriteReliablePrefix for LimitedSend {
+    type Options = ();
+    type PrefixError = <MemorySendStream as WriteReliablePrefix>::PrefixError;
+    fn write_reliable_prefix(
+        &mut self,
+        bytes: &[u8],
+        options: (),
+    ) -> Result<(), Self::PrefixError> {
+        self.inner.write_reliable_prefix(bytes, options)
+    }
+}
+
+#[test]
+fn a_shared_direction_prevents_handoff_before_the_first_write() {
+    for (read, write, side) in [
+        (true, true, StreamSide::Receive),
+        (true, false, StreamSide::Receive),
+        (false, true, StreamSide::Send),
+    ] {
+        let mut rig = Rig::declared();
+        rig.window.borrow_mut().remaining = SUCCESS.len();
+        complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
+        let streams = rig.session.share();
+        rig.window.borrow_mut().opened = Held {
+            read,
+            write,
+            ..Default::default()
+        };
+        let Err(OpenError::Shared { source }) = complete(&rig.driver, streams.open_bidirectional())
+        else {
+            panic!("the WT open must report the shared direction")
+        };
+        let peer = rig.peer.accept_bidirectional().unwrap();
+        assert_eq!(source.stream, peer.send.stream_id());
+        assert_eq!(source.side, side);
+        assert_eq!(peer.send.stopped(), Some(ErrorCode::H3_INTERNAL_ERROR));
+        assert_eq!(
+            peer.receive.reset_code(),
+            Some(ErrorCode::H3_INTERNAL_ERROR)
+        );
+        assert!(peer.receive.read_available().is_empty());
+        assert_eq!(peer.receive.sending_handles(), usize::from(write));
+        assert_eq!(rig.session.state(), SessionState::Established);
+        rig.window.borrow_mut().opened = Held::default();
+        assert_eq!(peer.receive.sending_handles(), 0);
+        let next = complete(&rig.driver, streams.open_bidirectional()).unwrap();
+        assert_ne!(next.send.id(), source.stream);
+        assert_eq!(rig.peer.closed(), None);
+    }
+}
+
+#[test]
+fn a_shared_sending_direction_cannot_begin_a_unidirectional_header() {
+    let mut rig = Rig::declared();
+    rig.window.borrow_mut().remaining = SUCCESS.len();
+    complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
+    let streams = rig.session.share();
+    while rig.peer.accept_unidirectional().is_some() {}
+    rig.window.borrow_mut().opened.write = true;
+    let Err(OpenError::Shared { source }) = complete(&rig.driver, streams.open_unidirectional())
+    else {
+        panic!("the WT open must report the shared direction")
+    };
+    let peer = rig.peer.accept_unidirectional().unwrap();
+    let stream = source.stream;
+    assert_eq!(peer.stream_id(), stream);
+    assert_eq!(peer.reset_code(), None);
+    assert!(peer.read_available().is_empty());
+    assert_eq!(peer.sending_handles(), 1);
+    rig.window.borrow_mut().opened = Held::default();
+    assert_eq!(peer.sending_handles(), 0);
+    let end = complete_poll_end(&rig.driver);
+    assert_eq!(
+        end,
+        hatate_connection::error::ConnectionEnd::Failed {
+            error: hatate_connection::error::ConnectionError::SharedStream {
+                stream,
+                side: StreamSide::Send
+            },
+        }
+    );
+    assert_eq!(
+        rig.peer.closed(),
+        Some((false, ErrorCode::H3_INTERNAL_ERROR))
+    );
+    assert!(peer.read_available().is_empty());
+    assert_eq!(peer.reset_code(), None);
+}
+
+fn complete_poll_end(driver: &Shared) -> hatate_connection::error::ConnectionEnd {
+    for _ in 0..16 {
+        if let Poll::Ready(end) = poll(Pin::new(&mut *driver.borrow_mut())) {
+            return end;
+        }
+    }
+    panic!("the connection must report a shared unidirectional writer");
+}

@@ -449,3 +449,36 @@ fn the_peer_advertises_reset_stream_at_unless_a_test_says_it_does_not() {
     client.set_peer_advertises_reset_stream_at(true);
     assert!(client.peer_advertises_reset_stream_at());
 }
+
+mod prefix;
+mod reliable;
+mod short_write;
+
+#[test]
+fn exclusivity_counts_only_copies_of_the_same_end() {
+    use crate::quic::{IntoSharedReceiveStream, IntoSharedSendStream};
+
+    let (client, server) = memory_layers();
+    let local = client.open_bidirectional();
+    let peer = server.accept_bidirectional().unwrap();
+    let reader = local.receive.into_shared();
+    let writer = local.send.into_shared();
+    assert!(reader.is_exclusive());
+    assert!(writer.is_exclusive());
+
+    let another_reader = reader.clone();
+    assert!(!reader.is_exclusive());
+    assert!(!another_reader.is_exclusive());
+    assert!(writer.is_exclusive());
+    assert!(peer.send.is_exclusive());
+
+    let another_writer = writer.clone();
+    assert!(!writer.is_exclusive());
+    assert!(!another_writer.is_exclusive());
+    assert!(peer.receive.is_exclusive());
+    drop(reader);
+    assert!(another_reader.is_exclusive());
+    assert!(!writer.is_exclusive());
+    drop(another_writer);
+    assert!(writer.is_exclusive());
+}

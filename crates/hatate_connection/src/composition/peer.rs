@@ -13,7 +13,7 @@ use crate::{
 impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// Reads the peer summary, whether from the live `PeerSide` component or
     /// from the `PeerSummary` retained outside the tree after ending.
-    fn read_peer<R>(&mut self, read: impl FnOnce(PeerView<'_, T>) -> R) -> R {
+    pub(crate) fn read_peer<R>(&mut self, read: impl FnOnce(PeerView<'_, T>) -> R) -> R {
         let mut read = Some(read);
         if let Some(res) = self.try_enter(|core| read.take().map(|f| f(core.peer.view()))) {
             return res.expect("read runs once");
@@ -58,7 +58,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         read: &mut Option<impl FnOnce(&hatate_wire::settings::set::Settings<SettingList<T>>) -> R>,
     ) -> Poll<Result<R, ConnectionEnd>> {
         if let Some(res) = self.try_enter(|core| {
-            if let Some(settings) = core.peer.settings.as_ref() {
+            if let Some(settings) = core.peer.settings() {
                 // invariant: a task that got `Ready` is not polled again.
                 let read = read
                     .take()

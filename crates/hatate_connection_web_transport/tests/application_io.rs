@@ -1,0 +1,531 @@
+//! The HTTP/3 endpoints need not implement the operations used only after sharing.
+#![feature(impl_trait_in_assoc_type)]
+mod common;
+
+use hatate_wire_web_transport::StreamErrorCode;
+use std::{
+    cell::RefCell,
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    rc::Rc,
+    task::{Context, Poll},
+};
+
+use bytes::{BufMut, Bytes};
+use common::{CLIENT_CONTROL, poll, response, wire_connect};
+use hatate_connection::{
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    quic::{
+        BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream,
+        ResetStreamAtLayer, SendDatagramError, StreamId,
+    },
+    test_support::{
+        MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
+    },
+};
+use hatate_connection::{IsExclusive, Server};
+use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_web_transport::{RunningSession, Session, SharedSession};
+use hatate_wire::{Role, error_code::ErrorCode};
+use nitori_call::{Receiver, family_receiver};
+use nitori_driver::nitori_hetero::list::list;
+use nitori_io::{
+    ChunkResult, ChunkSegment, Combine, Min, PollReadExt as _, Read, ReadChunk, ReadResult,
+    ReadSegment, Skip, calls::ReadExactHostExt as _,
+};
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct Marks(Vec<u8>);
+
+impl Combine for Marks {
+    fn combine(mut self, next: Self) -> Self {
+        self.0.extend(next.0);
+        self
+    }
+}
+
+// The original is deliberately not Clone. The shared type is different.
+struct Original;
+#[derive(Clone)]
+struct SharedEnd;
+#[derive(Clone)]
+struct Marked<K = Original>(MemoryReceiveStream, core::marker::PhantomData<fn() -> K>);
+
+impl Marked {
+    fn new(stream: MemoryReceiveStream) -> Self {
+        Self(stream, core::marker::PhantomData)
+    }
+}
+impl hatate_connection::quic::IntoSharedReceiveStream for Marked {
+    type Shared = Marked<SharedEnd>;
+    fn into_shared(self) -> Self::Shared {
+        Marked(self.0, core::marker::PhantomData)
+    }
+}
+family_receiver!(impl [K] for Marked<K>);
+
+// Only the shared reader knows whether a byte or EOF is available.
+impl nitori_io::AtEnd for Marked<SharedEnd> {
+    type RemainderError = MemoryReadError;
+
+    fn poll_at_end<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<bool, Self::RemainderError>>
+    where
+        Self: 'v,
+    {
+        let view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        <MemoryReceiveStream as nitori_io::AtEnd>::poll_at_end(pin!(view), cx)
+    }
+}
+
+impl<K> Read for Marked<K> {
+    type Error = MemoryReadError;
+    type Metadata = Marks;
+    fn poll_read<'v, B: BufMut + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        out: &mut B,
+    ) -> Poll<ReadResult<Self>>
+    where
+        Self: 'v,
+    {
+        if !out.has_remaining_mut() {
+            return Poll::Ready(Ok(None));
+        }
+        let mut byte = [0u8; 1];
+        Pin::new(&mut host.get_pin_mut().get_mut().0)
+            .poll_read(cx, &mut &mut byte[..])
+            .map_ok(|segment| {
+                segment.map(|read| {
+                    out.put_slice(&byte);
+                    ReadSegment {
+                        count: read.count,
+                        metadata: Marks(byte.to_vec()),
+                    }
+                })
+            })
+    }
+}
+
+impl<K> ReadChunk for Marked<K> {
+    type Chunk = Bytes;
+    fn poll_read_chunk<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        _: NonZeroUsize,
+    ) -> Poll<ChunkResult<Self>>
+    where
+        Self: 'v,
+    {
+        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        <MemoryReceiveStream as ReadChunk>::poll_read_chunk(
+            Pin::new(&mut view),
+            cx,
+            NonZeroUsize::MIN,
+        )
+        .map_ok(|part| {
+            part.map(|segment| ChunkSegment {
+                metadata: Marks(segment.chunk.to_vec()),
+                chunk: segment.chunk,
+            })
+        })
+    }
+}
+
+impl IsExclusive for Marked {
+    fn is_exclusive(&self) -> bool {
+        self.0.is_exclusive()
+    }
+}
+impl IsExclusive for Tracked {
+    fn is_exclusive(&self) -> bool {
+        self.0.is_exclusive()
+    }
+}
+
+impl<K> Skip for Marked<K> {
+    type Count = usize;
+    fn poll_skip<'v, M: Min<usize, Output = usize> + Clone>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        maximum: M,
+    ) -> Poll<Result<Option<usize>, MemoryReadError>>
+    where
+        Self: 'v,
+    {
+        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        MemoryReceiveStream::poll_skip(Pin::new(&mut view), cx, maximum)
+    }
+}
+
+impl<K> ReceiveStream for Marked<K> {
+    fn stream_id(&self) -> StreamId {
+        self.0.stream_id()
+    }
+    fn stop_sending(&mut self, code: ErrorCode) {
+        self.0.stop_sending(code)
+    }
+}
+
+#[derive(Clone)]
+struct MarkedLayer(MemoryLayer);
+
+use hatate_connection::quic::{Committed, CommittedEnd, IntoSharedSendStream, ResetStreamAt};
+use hatate_connection::test_support::{MemoryResetError, MemoryWriteError};
+use nitori_io::{Write, WriteResult, WriteSegment};
+use sakuya_var_int::VarInt;
+
+#[derive(Default, Debug, Eq, PartialEq)]
+struct Written {
+    bytes: usize,
+    calls: usize,
+}
+
+impl Combine for Written {
+    fn combine(self, extra: Self) -> Self {
+        Self {
+            bytes: self.bytes + extra.bytes,
+            calls: self.calls + extra.calls,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Tracked<K = Original>(MemorySendStream, core::marker::PhantomData<fn() -> K>);
+impl Tracked {
+    fn new(stream: MemorySendStream) -> Self {
+        Self(stream, core::marker::PhantomData)
+    }
+}
+family_receiver!(impl [K] for Tracked<K>);
+
+impl<K> Write<()> for Tracked<K> {
+    type Error = MemoryWriteError;
+    type Report = Written;
+    fn poll_write<'v, B: bytes::Buf + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        input: &mut B,
+        opt: &(),
+    ) -> Poll<WriteResult<Self, ()>>
+    where
+        Self: 'v,
+    {
+        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        MemorySendStream::poll_write(Pin::new(&mut view), cx, input, opt).map_ok(|part| {
+            part.map(|s| WriteSegment {
+                count: s.count,
+                report: Written {
+                    bytes: s.count.get(),
+                    calls: 1,
+                },
+            })
+        })
+    }
+}
+impl<K> hatate_connection::quic::SendStream for Tracked<K> {
+    fn stream_id(&self) -> StreamId {
+        self.0.stream_id()
+    }
+    fn finish(&mut self) -> Result<(), MemoryWriteError> {
+        self.0.finish()
+    }
+    fn reset(&mut self, code: ErrorCode) {
+        self.0.reset(code)
+    }
+}
+impl IntoSharedSendStream for Tracked {
+    type Shared = Tracked<SharedEnd>;
+    fn into_shared(self) -> Self::Shared {
+        Tracked(self.0, core::marker::PhantomData)
+    }
+}
+impl<K> ResetStreamAt for Tracked<K> {
+    type ResetError = MemoryResetError;
+    fn reset_stream_at(&mut self, code: ErrorCode, offset: VarInt) -> Result<(), MemoryResetError> {
+        self.0.reset_stream_at(code, offset)
+    }
+}
+impl Committed for Tracked<SharedEnd> {
+    type Error = MemoryWriteError;
+    fn poll_committed(&mut self, cx: &mut Context<'_>) -> Poll<Result<CommittedEnd, Self::Error>> {
+        self.0.poll_committed(cx)
+    }
+}
+type Bidi = BidirectionalStream<Marked, Tracked>;
+
+impl QuicLayer for MarkedLayer {
+    type Error = <MemoryLayer as QuicLayer>::Error;
+    type SendStream = Tracked;
+    type ReceiveStream = Marked;
+    type AcceptUnidirectional<'a> = impl Future<Output = Result<Marked, Self::Error>> + 'a;
+    type OpenUnidirectional<'a> = impl Future<Output = Result<Tracked, Self::Error>> + 'a;
+    type AcceptBidirectional<'a> = impl Future<Output = Result<Bidi, Self::Error>> + 'a;
+    type OpenBidirectional<'a> = impl Future<Output = Result<Bidi, Self::Error>> + 'a;
+    type Ended<'a> = <MemoryLayer as QuicLayer>::Ended<'a>;
+
+    fn accept_unidirectional(&self) -> Self::AcceptUnidirectional<'_> {
+        async {
+            QuicLayer::accept_unidirectional(&self.0)
+                .await
+                .map(Marked::new)
+        }
+    }
+
+    fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
+        async {
+            QuicLayer::open_unidirectional(&self.0)
+                .await
+                .map(Tracked::new)
+        }
+    }
+
+    fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
+        async {
+            let stream = QuicLayer::accept_bidirectional(&self.0).await?;
+            Ok(Bidi {
+                receive: Marked::new(stream.receive),
+                send: Tracked::new(stream.send),
+            })
+        }
+    }
+
+    fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
+        async {
+            let stream = QuicLayer::open_bidirectional(&self.0).await?;
+            Ok(Bidi {
+                receive: Marked::new(stream.receive),
+                send: Tracked::new(stream.send),
+            })
+        }
+    }
+
+    fn close(&self, code: ErrorCode) {
+        self.0.close(code)
+    }
+    fn ended(&self) -> Self::Ended<'_> {
+        self.0.ended()
+    }
+}
+
+use hatate_connection::quic::{StreamCredit, StreamDirection};
+impl StreamCredit for MarkedLayer {
+    type WaitForCredit<'a> = <MemoryLayer as StreamCredit>::WaitForCredit<'a>;
+    fn can_open(&self, direction: StreamDirection) -> Result<bool, Self::Error> {
+        self.0.can_open(direction)
+    }
+    fn wait_for_credit(&self, direction: StreamDirection) -> Self::WaitForCredit<'_> {
+        self.0.wait_for_credit(direction)
+    }
+}
+use hatate_connection::quic::WriteReliablePrefix;
+
+// The first write need not use the options or report type of the payload.
+// This option deliberately does not implement Clone.
+#[derive(Default)]
+struct HeaderOptions {
+    accepted: Option<Rc<RefCell<Vec<Vec<u8>>>>>,
+}
+
+impl WriteReliablePrefix for Tracked {
+    type Options = HeaderOptions;
+    type PrefixError = <MemorySendStream as WriteReliablePrefix>::PrefixError;
+
+    fn write_reliable_prefix(
+        &mut self,
+        bytes: &[u8],
+        options: Self::Options,
+    ) -> Result<(), Self::PrefixError> {
+        self.0.write_reliable_prefix(bytes, ())?;
+        if let Some(accepted) = options.accepted {
+            accepted.borrow_mut().push(bytes.to_vec());
+        }
+        Ok(())
+    }
+}
+impl DatagramLayer for MarkedLayer {
+    type ReceivedDatagram = Bytes;
+    type ReceiveDatagram<'a> = <MemoryLayer as DatagramLayer>::ReceiveDatagram<'a>;
+    fn datagram_frame_limits(&self) -> DatagramFrameLimits {
+        self.0.datagram_frame_limits()
+    }
+    fn send_datagram(&self, payload: Bytes) -> Result<(), SendDatagramError<Self::Error>> {
+        self.0.send_datagram(payload)
+    }
+    fn receive_datagram(&self) -> Self::ReceiveDatagram<'_> {
+        self.0.receive_datagram()
+    }
+}
+impl hatate_connection::quic::PeerResetCode for MarkedLayer {
+    fn reset_code(error: &MemoryReadError) -> Option<ErrorCode> {
+        <MemoryLayer as hatate_connection::quic::PeerResetCode>::reset_code(error)
+    }
+}
+impl hatate_connection::quic::PeerStopCode<MemoryWriteError> for MarkedLayer {
+    fn stop_code(error: &hatate_connection::test_support::MemoryWriteError) -> Option<ErrorCode> {
+        <MemoryLayer as hatate_connection::quic::PeerStopCode<MemoryWriteError>>::stop_code(error)
+    }
+}
+impl ResetStreamAtLayer for MarkedLayer {
+    fn peer_advertises_reset_stream_at(&self) -> bool {
+        self.0.peer_advertises_reset_stream_at()
+    }
+}
+
+struct MarkedWt;
+hatate_connection::composition!(
+    impl for MarkedWt: LayerChoices<MarkedLayer>,
+    [
+        Http,
+        hatate_connection_extended_connect::Part,
+        hatate_connection_datagram::Part,
+        hatate_connection_web_transport::Part,
+    ]
+);
+
+type Shared = Rc<RefCell<ConnectionDriver<MarkedWt>>>;
+
+/// A bare client and the established session of the marked server.
+struct Rig {
+    local: MemoryLayer,
+    peer: MemoryLayer,
+    streams: SharedSession<Shared>,
+    running: RunningSession<Shared, Server, common::Sync>,
+    driver: Shared,
+}
+
+fn complete<F: Future>(driver: &Shared, future: F) -> F::Output {
+    let mut f = pin!(future);
+    for _ in 0..100 {
+        if let Poll::Ready(result) = poll(f.as_mut()) {
+            return result;
+        }
+        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+    }
+    panic!("the operation did not complete")
+}
+
+impl Rig {
+    fn new() -> Self {
+        let (peer, layer) = memory_layers();
+        let driver = Rc::new(RefCell::new(ConnectionDriver::<MarkedWt>::with_settings(
+            MarkedLayer(layer.clone()),
+            Role::Server,
+            ConnectionConfig::default(),
+            list![
+                (),
+                hatate_connection_extended_connect::Settings::default(),
+                hatate_connection_datagram::Config::default(),
+                hatate_connection_web_transport::Config::default()
+            ],
+        )));
+        let handle = ConnectionHandle::new(driver.clone());
+        assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
+        let control = peer.open_unidirectional();
+        control.write(&CLIENT_CONTROL);
+        let stream = peer.open_bidirectional();
+        stream.send.write(&wire_connect());
+        let mut request = complete(&driver, handle.accept_request()).unwrap();
+        let head = complete(
+            &driver,
+            request.receive.next_frame::<RequestStreamFrame<_>>(),
+        )
+        .unwrap();
+        assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
+        complete(&driver, handle.peer_settings(|_| ())).unwrap();
+        let mut session = Session::declare(request).unwrap();
+        complete(&driver, session.write_response(response(200))).unwrap();
+        let streams = session.share();
+        let running = session.start::<common::Sync>().unwrap();
+        Self {
+            local: layer,
+            peer,
+            streams,
+            running,
+            driver,
+        }
+    }
+}
+
+#[test]
+fn opening_takes_one_option_per_header_and_uses_defaults_otherwise() {
+    let rig = Rig::new();
+    let h = &rig.streams;
+    let accepted = Rc::new(RefCell::new(Vec::new()));
+    let options = || HeaderOptions {
+        accepted: Some(accepted.clone()),
+    };
+    while rig.peer.accept_unidirectional().is_some() {}
+    rig.local.limit_next_write(0);
+    let _send = complete(&rig.driver, h.open_unidirectional_with(options())).unwrap();
+    let uni = rig.peer.accept_unidirectional().unwrap();
+    assert!(uni.read_available().is_empty());
+    let _both = complete(&rig.driver, h.open_bidirectional_with(options())).unwrap();
+    let bi = rig.peer.accept_bidirectional().unwrap();
+    assert_eq!(bi.receive.read_available(), [0x40, 0x41, 0]);
+    uni.grant_write(3);
+    assert_eq!(uni.read_available(), [0x40, 0x54, 0]);
+    let _default_send = complete(&rig.driver, h.open_unidirectional()).unwrap();
+    let _default_pair = complete(&rig.driver, h.open_bidirectional()).unwrap();
+    assert_eq!(
+        rig.peer.accept_unidirectional().unwrap().read_available(),
+        [0x40, 0x54, 0]
+    );
+    assert_eq!(
+        rig.peer
+            .accept_bidirectional()
+            .unwrap()
+            .receive
+            .read_available(),
+        [0x40, 0x41, 0]
+    );
+    assert_eq!(
+        accepted.borrow().as_slice(),
+        &[vec![0x40, 0x54, 0], vec![0x40, 0x41, 0]]
+    );
+}
+
+#[test]
+fn the_original_writer_need_not_clone_and_the_shared_report_counts_only_payload() {
+    use hatate_connection_web_transport::Commitment;
+    use nitori_io::calls::WriteAllHostExt as _;
+    let rig = Rig::new();
+    let h = rig.streams.clone();
+    rig.local.limit_next_write(5);
+    let mut local = complete(&rig.driver, h.open_bidirectional()).unwrap();
+    let peer = rig.peer.accept_bidirectional().unwrap();
+    assert_eq!(local.send.id(), peer.receive.stream_id());
+    {
+        let mut write = pin!(Pin::new(&mut local.send).write_all(b"abcdef".as_slice(), ()));
+        assert!(poll(write.as_mut()).is_pending());
+        assert_eq!(peer.receive.read_available(), [0x40, 0x41, 0, b'a', b'b']);
+        peer.receive.grant_write(4);
+        assert_eq!(
+            complete(&rig.driver, write).unwrap(),
+            Written { bytes: 6, calls: 2 }
+        );
+    }
+    local
+        .send
+        .reset_at(StreamErrorCode::new(61), VarInt::from_u32(3))
+        .unwrap();
+    assert_eq!(peer.receive.read_available(), b"c");
+    assert_eq!(peer.receive.final_size(), Some(VarInt::from_u32(9)));
+    assert_eq!(peer.receive.reliable_size(), Some(VarInt::from_u32(6)));
+    assert!(peer.receive.acknowledge_reset(VarInt::from_u32(6)));
+    assert!(
+        matches!(complete(&rig.driver,local.send.all_data_committed()),Ok(Commitment::Reset{offset,code}) if code.get()==61 && offset.get()==3)
+    );
+    assert_eq!(peer.receive.sending_handles(), 1);
+}
+
+#[path = "application_io/caller.rs"]
+mod caller;
+#[path = "application_io/lending.rs"]
+mod lending;
+#[path = "application_io/options.rs"]
+mod options;
+#[path = "application_io/transfer.rs"]
+mod transfer;

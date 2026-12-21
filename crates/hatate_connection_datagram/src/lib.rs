@@ -87,9 +87,10 @@
 //!
 //! A datagram that arrives before the request has declared its semantics
 //! shares the connection's [`Config::unclaimed`] buffer with other pending
-//! requests. This includes streams waiting to be accepted and those above
-//! the highest request stream taken by the application. Older streams
-//! with no pending request or retained record are ignored. To make room,
+//! requests. On the server, a stream still being classified or waiting
+//! for acceptance remains eligible even when the application has accepted
+//! a request with a higher ID. Ruling out a request releases any buffered
+//! datagrams for that stream and its record of evictions. To make room,
 //! the oldest datagrams are evicted. An oversized payload is dropped
 //! without evicting anything.
 //!
@@ -201,8 +202,11 @@ use core::num::NonZeroUsize;
 
 use hatate_connection::{
     ConnectionChoices, LayerOf,
-    protocol::{DivideLocal, DividedLocal, PartStart},
-    quic::DatagramLayer,
+    protocol::{
+        DivideLocal, DividedLocal, PartStart,
+        streams::{Class, Receive, StreamExtension},
+    },
+    quic::{DatagramLayer, QuicLayer},
 };
 use hatate_wire::{
     Role,
@@ -212,7 +216,7 @@ use hatate_wire::{
     },
 };
 use hatate_wire_datagram::H3Datagram;
-use nitori_driver::id::Numbered;
+use nitori_driver::{id::Numbered, nitori_hetero::sum::Sum0};
 
 #[doc(hidden)]
 pub use connection::{DatagramConnection, DatagramNeeds};
@@ -300,6 +304,8 @@ pub mod driver_declarations {
     pub use crate::driver::DatagramDriverPart;
     #[nitori_driver::reexport_declarations(CallKind)]
     pub use crate::driver::ReceiveDatagrams;
+    #[nitori_driver::reexport_declarations(Reaction)]
+    pub use crate::driver::RemovePending;
     #[nitori_driver::reexport_declarations(Build, Component, from = crate::driver)]
     pub use crate::streams::StreamDatagrams;
 }
@@ -376,6 +382,17 @@ impl DivideLocal<Option<H3Datagram>, DatagramDriverArgs> for Config {
                 sent_h3_datagram: self.h3_datagram.is_some_and(|setting| setting.enabled()),
             },
         }
+    }
+}
+
+impl<Y: QuicLayer> StreamExtension<Y> for Part {
+    type Item = Sum0;
+    const BIDIRECTIONAL: bool = false;
+}
+
+impl<Y: QuicLayer, C: Class, L> Receive<Y, C, L> for Part {
+    fn receive(stream: Sum0, _: C::Other<Y>) -> Sum0 {
+        match stream {}
     }
 }
 

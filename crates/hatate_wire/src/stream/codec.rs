@@ -67,13 +67,13 @@ impl<L: StreamSet<C, L, Stream<I, M>: fmt::Debug>, C: StreamClass, I, M> fmt::De
     }
 }
 
-impl<L, C, I, M> UnidirectionalStream<KnownStream<L, C, I, M>, M>
+impl<L, C, I, M, Outer> UnidirectionalStream<KnownStream<L, C, I, M>, Outer>
 where
-    L: StreamSet<C, L, Stream<I, M>: StreamAlternatives<M>>,
+    L: StreamSet<C, L, Stream<I, M>: StreamAlternatives<Outer>>,
     C: UnidirectionalClass,
 {
     /// Gives the part's stream with its Stream Type width and metadata.
-    pub fn transpose(self) -> <L::Stream<I, M> as StreamAlternatives<M>>::Streams {
+    pub fn transpose(self) -> <L::Stream<I, M> as StreamAlternatives<Outer>>::Streams {
         let width = self.width();
         let (stream, metadata) = self.into_parts();
         UnidirectionalStream::read(stream.into_stream(), width, metadata).transpose()
@@ -108,6 +108,104 @@ type BidirectionalError<L, C, E> = ReadBidirectionalStreamError<
 pub type ReceivedUnidirectionalStream<L, C, I, M = ()> =
     UnidirectionalStream<ReceivedStream<KnownStream<L, C, I, M>, UnknownStream<I>>, M>;
 
+/// A peer's unidirectional stream with its original Stream Type width.
+/// The claiming part takes the complete field and its metadata. For an
+/// unknown type, the outer stream keeps the metadata instead.
+///
+/// Use [`ReceivedUnidirectionalStream`] to keep the type metadata on the
+/// outer stream in both cases. Both decoders report
+/// [`ReadUnidirectionalStreamError`] on failure.
+pub type DispatchedUnidirectionalStream<L, C, I, M = ()> = ReceivedStream<
+    UnidirectionalStream<KnownStream<L, C, I, M>>,
+    UnidirectionalStream<UnknownStream<I>, M>,
+>;
+
+type Classified<L, C, I, M, N> = ReceivedStream<
+    UnidirectionalStream<KnownStream<L, C, I, M>, N>,
+    UnidirectionalStream<UnknownStream<I>, M>,
+>;
+
+/// Read the Type once. A known part takes the whole field, so save only
+/// what the caller needs in addition. An unknown stream has no such part.
+async fn read_start<'a, L, C, A, M, Outer, R>(
+    io: &'a mut A,
+    retain: impl FnOnce(&M) -> Outer,
+    finish: impl FnOnce(Classified<L, C, &'a mut A, M, Outer>) -> R,
+) -> Result<R, UnidirectionalError<L, C, <A::Family as Read>::Error>>
+where
+    C: UnidirectionalClass,
+    L: StreamSet<C, L> + StreamTypeSet,
+    A: ReceiverAccess<Family: Read<Metadata = M>>,
+    M: Combine + Unpin + Clone,
+{
+    const {
+        assert!(
+            L::CLAIMS_VALID,
+            "the parts claim overlapping or reserved stream types"
+        );
+    }
+    let (read, width, extra) = {
+        let field = match Value::<VarIntField<VarInt>, M>::decode_from(&mut *io).await {
+            Ok(field) => field,
+            Err(error) if error.is_incomplete() && error.completed() == 0 => {
+                return Err(ReadUnidirectionalStreamError::EndedBeforeType);
+            }
+            Err(source) => return Err(ReadUnidirectionalStreamError::Type { source }),
+        };
+        let value = field.value.get();
+        let width = field.value.width();
+        let claimed = match L::judge(value, false) {
+            StreamVerdict::Claimed(claimed) => claimed,
+            StreamVerdict::NotClaimed => {
+                return Ok(finish(ReceivedStream::Unknown(UnidirectionalStream::read(
+                    UnknownStream::new(value, io),
+                    width,
+                    field.metadata,
+                ))));
+            }
+            StreamVerdict::Error(rejection) | StreamVerdict::ErrorUnlessClaimed(rejection) => {
+                return Err(ReadUnidirectionalStreamError::Rejected {
+                    stream_type: value,
+                    source: PartsError::new(rejection),
+                });
+            }
+        };
+        let extra = retain(&field.metadata);
+        (L::read(claimed, field, io), width, extra)
+    };
+    let stream = read
+        .await
+        .map_err(PartsError::new)
+        .context(read_unidirectional_stream_error::PartSnafu)?;
+    Ok(finish(ReceivedStream::Known(UnidirectionalStream::read(
+        KnownStream {
+            stream,
+            parts: PhantomData,
+        },
+        width,
+        extra,
+    ))))
+}
+
+impl<'x, L, C, A, M> DecodeOn<&'x mut A> for DispatchedUnidirectionalStream<L, C, A, M>
+where
+    C: UnidirectionalClass,
+    L: StreamSet<C, L> + StreamTypeSet,
+    A: ReceiverAccess<Family: Read<Metadata = M>>,
+    M: Combine + Unpin + Clone,
+{
+    type Error = UnidirectionalError<L, C, <A::Family as Read>::Error>;
+    type Decoded = KeepsIo<Self>;
+    type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
+    fn decode_on(io: &'x mut A) -> Self::DecodingOn {
+        read_start::<L, C, _, _, _, _>(
+            io,
+            |_| (),
+            |stream| KeepsIo::new(|vacant| stream.map_io(|_| vacant)),
+        )
+    }
+}
+
 impl<'x, L, C, A, M> DecodeOn<&'x mut A> for ReceivedUnidirectionalStream<L, C, A, M>
 where
     C: UnidirectionalClass,
@@ -117,57 +215,28 @@ where
 {
     type Error = UnidirectionalError<L, C, <A::Family as Read>::Error>;
     type Decoded = KeepsIo<Self>;
-
     type DecodingOn = impl Future<Output = Result<Self::Decoded, Self::Error>>;
     fn decode_on(io: &'x mut A) -> Self::DecodingOn {
-        async move {
-            const {
-                assert!(
-                    L::CLAIMS_VALID,
-                    "the parts claim overlapping or reserved stream types"
-                );
-            }
-            let field = match Value::<VarIntField<VarInt>, M>::decode_from(&mut *io).await {
-                Ok(field) => field,
-                Err(error) if error.is_incomplete() && error.completed() == 0 => {
-                    return Err(ReadUnidirectionalStreamError::EndedBeforeType);
+        read_start::<L, C, _, _, _, _>(io, Clone::clone, |stream| {
+            KeepsIo::new(|vacant| match stream.map_io(|_| vacant) {
+                ReceivedStream::Known(part) => {
+                    let width = part.width();
+                    let (stream, metadata) = part.into_parts();
+                    UnidirectionalStream::read(ReceivedStream::Known(stream), width, metadata)
                 }
-                Err(source) => return Err(ReadUnidirectionalStreamError::Type { source }),
-            };
-            let value = field.value.get();
-            let stream: ReceivedStream<KnownStream<L, C, &mut A, M>, _> =
-                match L::judge(value, false) {
-                    StreamVerdict::Claimed(claimed) => ReceivedStream::Known(KnownStream {
-                        stream: L::read(claimed, field.clone(), io)
-                            .await
-                            .map_err(PartsError::new)
-                            .context(read_unidirectional_stream_error::PartSnafu)?,
-                        parts: PhantomData,
-                    }),
-                    StreamVerdict::NotClaimed => {
-                        ReceivedStream::Unknown(UnknownStream::new(value, io))
-                    }
-                    StreamVerdict::Error(rejection)
-                    | StreamVerdict::ErrorUnlessClaimed(rejection) => {
-                        return Err(ReadUnidirectionalStreamError::Rejected {
-                            stream_type: value,
-                            source: PartsError::new(rejection),
-                        });
-                    }
-                };
-            Ok(KeepsIo::new(|vacant| {
-                UnidirectionalStream::read(
-                    stream.map_io(|_| vacant),
-                    field.value.width(),
-                    field.metadata,
-                )
-            }))
-        }
+                ReceivedStream::Unknown(unknown) => {
+                    let width = unknown.width();
+                    let (stream, metadata) = unknown.into_parts();
+                    UnidirectionalStream::read(ReceivedStream::Unknown(stream), width, metadata)
+                }
+            })
+        })
     }
 }
 
-/// Failures decoding a [`ReceivedUnidirectionalStream`]. `P` is the sum of the
-/// failures of the parts, `R` the sum of their rejections.
+/// Failures decoding a [`ReceivedUnidirectionalStream`] or a
+/// [`DispatchedUnidirectionalStream`]. `P` is the sum of the failures
+/// of the parts and `R` the sum of their rejections.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum ReadUnidirectionalStreamError<E, P, R> {

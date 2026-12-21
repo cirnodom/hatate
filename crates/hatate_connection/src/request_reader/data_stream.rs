@@ -33,15 +33,15 @@ use nitori_io::{
 
 use super::{
     BuildHeaders, DataPayload, Head, Input, MessageReader, ReaderError, ReceiveFrame,
-    ReceivedLineOf, ReleasedReceiveStream, RequestStreamReader, Stage, StartOf, fault::Fault,
-    frame::Payload, input::known_head,
+    ReceivedLineOf, RequestStreamReader, Stage, StartOf, fault::Fault, frame::Payload,
+    input::known_head,
 };
 use crate::{
-    Client, ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError, RequestStreamRole,
-    SharedConnection,
+    Client, ConnectionDriver, ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError,
+    RequestStreamRole, SharedConnection,
     codeless::Codeless,
     error::StreamReadError,
-    protocol::{ReadRequest, Selected, WireParts},
+    protocol::{ConnectionComposition, ReadRequest, Selected, TrackRequestStreams, streams::Wires},
     quic::{Metadata, QuicLayer, ReceiveError, StreamId},
     state::RequestFrames,
 };
@@ -135,7 +135,18 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
 
     /// The reader that reads the DATA frames as one stream as well, which
     /// this reader becomes for good ([`DataStreamReader`]).
+    ///
+    /// Take any HTTP datagram receiver before this conversion. Already
+    /// issued receivers keep working. This reader cannot issue new ones.
     pub fn into_data_stream_reader(self) -> DataStreamReader<S, R> {
+        if ConnectionDriver::<S::Composition>::TRACKS {
+            self.stream.connection.shared().with(|driver| {
+                <S::Composition as ConnectionComposition>::Protocol::reader_converted(
+                    driver,
+                    self.stream.id,
+                );
+            });
+        }
         DataStreamReader {
             reader: self,
             slot: CallSlot::new(),
@@ -247,7 +258,7 @@ impl<S: SharedConnection, R: RequestStreamRole> DataStreamReader<S, R> {
     /// it, and its reads fail with [`ReadRequestStreamError::Failed`].
     pub fn take_stream(
         self: Pin<&mut Self>,
-    ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
+    ) -> Option<crate::protocol::streams::Released<S::Composition>> {
         let mut this = self.project();
         this.slot.set(CallSlot::new());
         this.reader.stream.take_stream()
@@ -493,7 +504,7 @@ impl<S: SharedConnection> ViewProjection<Lent<DataFramesSource<S>>> for ToReader
 
 /// The reader lends its frames to the read of the next one.
 impl<S: SharedConnection> LendFrameStream for ReaderFrames<S> {
-    type Parts = WireParts;
+    type Parts = Wires<S::Composition>;
     type Kind = RequestStreamKind;
     type Io = crate::state::RequestIo<S::Composition>;
     type Metadata = Metadata<LayerOf<S::Choices>>;

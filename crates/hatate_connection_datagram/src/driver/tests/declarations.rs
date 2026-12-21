@@ -1,3 +1,4 @@
+//! Decisions on a request, including a decision by a detached handle.
 use super::*;
 
 #[test]
@@ -290,6 +291,125 @@ fn undecided_send_and_receive_report_the_missing_declaration_without_moving_anyt
             tx.declare(DatagramDeclaration::WithoutSemantics),
             Err(crate::DatagramDecisionError::Accepted)
         );
+    }
+}
+
+#[test]
+fn a_lower_get_still_reading_its_type_counts_a_datagram_even_after_an_eviction() {
+    use crate::{DatagramReceiveExt as _, DatagramSendExt as _};
+    for discard in [false, true] {
+        let local = Config {
+            unclaimed: crate::QueueBounds {
+                datagrams: core::num::NonZeroUsize::MIN,
+                bytes: 8,
+            },
+            ..Config::default()
+        };
+        let (client, shared) = server(local);
+        let handle = ConnectionHandle::new(shared.clone());
+        let lower = client.open_bidirectional();
+        lower.send.write(&[0x40]);
+        let _higher = open_request(&client);
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        let Poll::Ready(Ok(higher)) = poll(pin!(handle.accept_request())) else {
+            panic!("the higher request is complete")
+        };
+        assert_eq!(higher.receive.id(), stream(1));
+        assert!(poll(pin!(handle.accept_request())).is_pending());
+        client.send_datagram(datagram(0, b"a")).unwrap();
+        if discard {
+            client.send_datagram(datagram(2, b"b")).unwrap();
+        }
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        let left = if discard {
+            vec![stream(2)]
+        } else {
+            vec![stream(0)]
+        };
+        assert_eq!(kept(&shared, stream(0)), (None, left));
+        // The first field is now 40 01 instead of 01.
+        lower.send.write(GET);
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        let Poll::Ready(Ok(mut request)) = poll(pin!(handle.accept_request())) else {
+            panic!("the lower GET is complete")
+        };
+        assert_eq!(request.receive.id(), stream(0));
+        assert!(matches!(
+            poll(pin!(request.receive.next_frame::<RequestStreamFrame<_>>())),
+            Poll::Ready(Ok(Some(_)))
+        ));
+        let rx = request.receive.datagram_receiver().unwrap();
+        assert!(matches!(
+            poll(pin!(rx.receive())),
+            Poll::Ready(Err(crate::DatagramUseError::Undeclared))
+        ));
+        request
+            .send
+            .datagram_sender()
+            .unwrap()
+            .declare(DatagramDeclaration::WithoutSemantics)
+            .unwrap();
+        assert!(matches!(
+            poll(pin!(request.send.write_headers(final_response()))),
+            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+        ));
+        assert_eq!(lower.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+        drop(request);
+        assert_eq!(lower.send.stopped(), Some(H3_DATAGRAM_ERROR));
+        assert_eq!(
+            kept(&shared, stream(0)).1,
+            if discard { vec![stream(2)] } else { vec![] }
+        );
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+    }
+}
+
+#[test]
+fn a_non_request_gives_back_an_eviction_mark_and_unclaimed_capacity() {
+    use hatate_wire::frame::GoawayId;
+    for refused_before_read in [true, false] {
+        let (client, shared) = server(Config {
+            unclaimed: crate::QueueBounds {
+                datagrams: core::num::NonZeroUsize::MIN,
+                bytes: 3,
+            },
+            ..Config::default()
+        });
+        let handle = ConnectionHandle::new(shared.clone());
+        if refused_before_read {
+            handle.send_goaway(GoawayId::new(VarInt::ZERO)).unwrap();
+        }
+        let lower = client.open_bidirectional();
+        if !refused_before_read {
+            lower.send.write(&[0x40]);
+        }
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        client.send_datagram(datagram(0, b"wide")).unwrap();
+        client.send_datagram(datagram(0, b"abc")).unwrap();
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        let lost = || {
+            shared
+                .borrow_mut()
+                .lend::<Ref<StreamDatagrams<MemoryLayer>>, _>(|dg| dg.lost_count())
+                .unwrap()
+        };
+        assert_eq!(lost(), usize::from(!refused_before_read));
+        if !refused_before_read {
+            assert_eq!(kept(&shared, stream(0)), (None, vec![stream(0)]));
+            // The complete, unrecognized type is a stream refusal. A
+            // truncated type followed by FIN would end the connection.
+            lower.send.write(&[0x10]);
+            assert_eq!(settle(&mut shared.borrow_mut()), None);
+            assert_eq!(
+                lower.receive.reset_code(),
+                Some(hatate_wire::error_code::ErrorCode::H3_STREAM_CREATION_ERROR)
+            );
+        }
+        assert_eq!(lost(), 0);
+        assert_eq!(kept(&shared, stream(0)), (None, vec![]));
+        client.send_datagram(datagram(0, b"z")).unwrap();
+        assert_eq!(settle(&mut shared.borrow_mut()), None);
+        assert_eq!(kept(&shared, stream(0)), (None, vec![]));
     }
 }
 

@@ -1,4 +1,4 @@
-//! The three entry points of an established session.
+//! The shared session and the three owners of CONNECT.
 use super::{
     ConnectReader, ConnectWriter, InactiveSessionError, MetadataOf, NextEventError, ReceiveErrorOf,
     ReceivedClose, Session, SessionEnd, TerminatedSessionError, WebTransportConnection,
@@ -20,13 +20,15 @@ use snafu::Snafu;
 mod tree;
 use tree::Resident;
 
-/// The three owners of an established session. Poll the driver until it
+/// The shared session and the three owners of CONNECT. Poll the driver until it
 /// returns, even when neither application direction currently needs work.
 pub struct RunningSession<
     S: WebTransportConnection + 'static,
     R: RequestStreamRole,
     Y: Synchronization,
 > {
+    /// Clone this to open and accept data streams and exchange datagrams.
+    pub session: crate::SharedSession<S>,
     /// Drives the CONNECT stream between transfers to the application.
     pub driver: SessionDriver<S, R, Y>,
     /// Receives events in order, one at a time.
@@ -74,7 +76,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for StartSessio
 }
 
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
-    /// Installs the CONNECT stream in its own driver. The three entries
+    /// Installs the CONNECT stream in its own driver. The three CONNECT entries
     /// use the same synchronization family, selected by the host.
     ///
     /// # Errors
@@ -94,6 +96,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
                 source,
             });
         }
+        let session = self.share();
         let ConnectReader::Handshake {
             reader: Some(reader),
         } = self.reader
@@ -114,6 +117,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
         };
         let shared = Y::share(State::Running(Resident::new(work)));
         Ok(RunningSession {
+            session,
             driver: SessionDriver(Shared(shared.clone())),
             reader: SessionReader(Shared(shared.clone())),
             writer: SessionWriter(Shared(shared)),

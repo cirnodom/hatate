@@ -60,6 +60,13 @@ impl<Y: DatagramLayer> StreamDatagramsRemains<Y> {
         Ok(())
     }
 
+    pub(crate) fn reader_converted(&mut self, stream: StreamId) {
+        if let Some(entry) = self.streams.get_mut(&stream) {
+            entry.attached.reader_converted();
+            self.forget_if_done(stream);
+        }
+    }
+
     pub(crate) fn forget_if_done(&mut self, stream: StreamId) {
         let alloc::collections::btree_map::Entry::Occupied(mut entry) = self.streams.entry(stream)
         else {

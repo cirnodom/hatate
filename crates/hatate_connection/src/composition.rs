@@ -32,6 +32,7 @@ use crate::{
     protocol::{
         FinalResponse, PartDriverArgs, PartListStart, PartLocals, RequestAbort, SettingList,
         StartedParts, StreamSide, TrackRequestStreams, start_parts,
+        streams::{NotRequest, StreamReady},
     },
     qpack_table::{QpackTables, QpackTablesOf},
     quic::{QuicLayer, StreamId},
@@ -579,7 +580,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// [`RequestLayerError`]: the connection ended, or the peer sent GOAWAY.
     pub(crate) fn request_layer(&mut self) -> Result<LayerOf<T::Choices>, RequestLayerError> {
         if let Some(result) = self.try_enter(|core| {
-            if let Some(goaway) = core.peer.goaway {
+            if let Some(goaway) = core.peer.view().goaway {
                 return Err(RequestLayerError::Goaway { goaway });
             }
             Ok(core.quic.layer().clone())

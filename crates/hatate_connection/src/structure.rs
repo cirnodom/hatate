@@ -9,7 +9,7 @@ use nitori_driver::{
     driver::{Edit, HandlerFor},
     export_needs,
     id::Numbered,
-    need::Ref,
+    need::{Fire, Ref},
     nitori_hetero::{List, list::List0, list_pat},
     request::{HandleRequest, NodeRequest, UndeliveredReason},
     structure::{NodeKind, SlotVec},
@@ -18,6 +18,7 @@ use nitori_driver::{
 use crate::{
     ConnectionComposition, LayerOf,
     config::QpackConfig,
+    protocol::streams::{Delivery, ItemOf, StreamReady},
     quic::{QuicLayer, StreamId},
     state::Quic,
 };
@@ -138,16 +139,13 @@ pub struct PeerStart<Y: QuicLayer> {
 impl<T: ConnectionComposition> NodeKind for PeerUnidirectional<T> {
     type Children = List0;
     type Start = PeerStart<LayerOf<T::Choices>>;
-    type Request = PeerAsk;
+    type Request = FinishStart<T>;
     type Handler = PeerHandler<T>;
 }
 
-/// What a node of a peer's unidirectional stream is asked to change in
-/// itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerAsk {
-    /// The stream is done with: the node ends.
+pub enum FinishStart<T: ConnectionComposition> {
     End,
+    Deliver(ItemOf<T>),
 }
 
 /// Handles what a node of a peer's unidirectional stream is asked: it ends.
@@ -157,15 +155,16 @@ pub struct PeerHandler<T>(PhantomData<fn() -> T>);
 impl<T: ConnectionComposition> HandleRequest<PeerUnidirectional<T>, WakePriority>
     for PeerHandler<T>
 {
-    type Needs = List![];
+    type Needs = Fire<StreamReady<T>>;
 
     fn handle<P: HandlerFor<PeerUnidirectional<T>, Self, WakePriority>>(
-        edit: Edit<'_, PeerUnidirectional<T>, P>,
-        ask: PeerAsk,
+        mut edit: Edit<'_, PeerUnidirectional<T>, P>,
+        ask: FinishStart<T>,
     ) {
-        match ask {
-            PeerAsk::End => edit.end_self(()),
+        if let FinishStart::Deliver(item) = ask {
+            edit.lend(|mut fire| fire.fire(&Delivery::<T>::new(item)));
         }
+        edit.end_self(())
     }
 
     fn undelivered<R: NodeKind>(_: NodeRequest<R, PeerUnidirectional<T>>, _: UndeliveredReason) {}
@@ -186,6 +185,7 @@ impl<T> Numbered for RequestStream<T> {
 
 /// What a node of a request stream starts from: the ends of the stream.
 pub struct RequestStart<Y: QuicLayer> {
+    pub(crate) role: Role,
     pub(crate) receive: Option<Y::ReceiveStream>,
     pub(crate) send: Option<Y::SendStream>,
 }
@@ -193,15 +193,8 @@ pub struct RequestStart<Y: QuicLayer> {
 impl<T: ConnectionComposition> NodeKind for RequestStream<T> {
     type Children = List0;
     type Start = RequestStart<LayerOf<T::Choices>>;
-    type Request = RequestAsk;
+    type Request = FinishStart<T>;
     type Handler = RequestHandler<T>;
-}
-
-/// What a node of a request stream is asked to change in itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestAsk {
-    /// The stream was handed over or refused: the node ends.
-    End,
 }
 
 /// Handles what a node of a request stream is asked: it ends.
@@ -209,15 +202,16 @@ pub struct RequestHandler<T>(PhantomData<fn() -> T>);
 
 #[export_needs(export)]
 impl<T: ConnectionComposition> HandleRequest<RequestStream<T>, WakePriority> for RequestHandler<T> {
-    type Needs = List![];
+    type Needs = Fire<StreamReady<T>>;
 
     fn handle<P: HandlerFor<RequestStream<T>, Self, WakePriority>>(
-        edit: Edit<'_, RequestStream<T>, P>,
-        ask: RequestAsk,
+        mut edit: Edit<'_, RequestStream<T>, P>,
+        ask: FinishStart<T>,
     ) {
-        match ask {
-            RequestAsk::End => edit.end_self(()),
+        if let FinishStart::Deliver(item) = ask {
+            edit.lend(|mut fire| fire.fire(&Delivery::<T>::new(item)));
         }
+        edit.end_self(())
     }
 
     fn undelivered<R: NodeKind>(_: NodeRequest<R, RequestStream<T>>, _: UndeliveredReason) {}
@@ -254,9 +248,11 @@ impl<T: ConnectionComposition> HandleRequest<Connection<T>, WakePriority> for Co
                 debug_assert!(added.is_ok(), "a layer gives a stream once");
             }
             ConnectionAsk::Request { id, receive, send } => {
+                let role = edit.lend(|list_pat![quic]| quic.role);
                 let added = edit.add_at::<RequestStream<T>, _>(
                     id,
                     RequestStart {
+                        role,
                         receive: Some(receive),
                         send: Some(send),
                     },

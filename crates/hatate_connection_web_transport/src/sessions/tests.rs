@@ -15,7 +15,10 @@ fn status(code: u16) -> StatusCode {
 
 #[test]
 fn a_session_is_established_by_a_2xx_final_response() {
-    let mut sessions = WebTransportSessions::new();
+    let mut sessions = WebTransportSessions::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+    );
     sessions.declare(stream(0)).unwrap();
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
     assert!(!sessions.final_response(stream(0), status(200)));
@@ -26,7 +29,10 @@ fn a_session_is_established_by_a_2xx_final_response() {
 
 #[test]
 fn a_session_is_rejected_by_another_final_response_and_forgotten() {
-    let mut sessions = WebTransportSessions::new();
+    let mut sessions = WebTransportSessions::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+    );
     sessions.declare(stream(0)).unwrap();
     assert!(sessions.final_response(stream(0), status(404)));
     assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
@@ -36,7 +42,10 @@ fn a_session_is_rejected_by_another_final_response_and_forgotten() {
 #[test]
 fn a_session_is_rejected_by_204_205_and_206() {
     for code in [204, 205, 206] {
-        let mut sessions = WebTransportSessions::new();
+        let mut sessions = WebTransportSessions::new(
+            hatate_connection::test_support::memory_layers().0,
+            crate::EarlyStreams::default(),
+        );
         sessions.declare(stream(0)).unwrap();
         assert!(sessions.final_response(stream(0), status(code)));
         assert_eq!(sessions.state(stream(0)), SessionState::Rejected);
@@ -45,7 +54,10 @@ fn a_session_is_rejected_by_204_205_and_206() {
 
 #[test]
 fn the_final_response_of_another_request_leaves_the_session() {
-    let mut sessions = WebTransportSessions::new();
+    let mut sessions = WebTransportSessions::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+    );
     sessions.declare(stream(0)).unwrap();
     assert!(!sessions.final_response(stream(4), status(500)));
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
@@ -53,7 +65,10 @@ fn the_final_response_of_another_request_leaves_the_session() {
 
 #[test]
 fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
-    let mut sessions = WebTransportSessions::new();
+    let mut sessions = WebTransportSessions::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+    );
     sessions.declare(stream(0)).unwrap();
     sessions.final_response(stream(0), status(200));
     sessions.released(stream(0), StreamSide::Send);
@@ -66,7 +81,10 @@ fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
 
 #[test]
 fn a_withdrawn_declaration_is_forgotten() {
-    let mut sessions = WebTransportSessions::new();
+    let mut sessions = WebTransportSessions::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+    );
     sessions.declare(stream(0)).unwrap();
     sessions.withdraw(stream(4));
     assert_eq!(sessions.state(stream(0)), SessionState::Declared);
@@ -76,7 +94,10 @@ fn a_withdrawn_declaration_is_forgotten() {
 
 #[test]
 fn a_terminated_session_is_forgotten() {
-    let mut sessions = WebTransportSessions::new();
+    let mut sessions = WebTransportSessions::new(
+        hatate_connection::test_support::memory_layers().0,
+        crate::EarlyStreams::default(),
+    );
     sessions.declare(stream(0)).unwrap();
     sessions.final_response(stream(0), status(200));
     sessions.terminated(stream(4));

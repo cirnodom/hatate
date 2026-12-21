@@ -8,15 +8,15 @@ use crate::protocol::WireParts;
 
 /// The receiving end of a request stream that its reader gave up
 /// ([`RequestStreamReader::into_stream`](crate::RequestStreamReader::into_stream)), over the stream `R` of the QUIC
-/// layer.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the application matches it as soon as it is given; boxing the frames would allocate for each"
-)]
-pub enum ReleasedReceiveStream<R: Receiver<Family: Read>> {
+/// layer. The list `L` preserves the original frame classification even
+/// after the reader no longer owns this stream.
+pub enum ReleasedReceiveStream<
+    R: Receiver<Family: Read>,
+    L: hatate_wire::frame::set::FrameSetOn<RequestStreamKind> = WireParts,
+> {
     /// The reader had read nothing: the stream as the layer gave it.
     Unread(R),
     /// The reader was at a frame: the frames of the stream, read from the
     /// next head on with the poison state the heads are read on.
-    Frames(FrameStream<WireParts, RequestStreamKind, R, <R::Family as Read>::Metadata>),
+    Frames(FrameStream<L, RequestStreamKind, R, <R::Family as Read>::Metadata>),
 }

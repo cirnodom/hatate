@@ -1,18 +1,18 @@
 //! The node of a unidirectional stream the peer opened: what its first
 //! bytes say it is, and then reading it as that.
+use hatate_wire::stream::part::StreamSet;
 use hatate_wire::{
     Role,
     error_code::{ErrorCode, ErrorCodeOf},
     stream::{
         ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
-        codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
+        codec::{DispatchedUnidirectionalStream, ReadUnidirectionalStreamError},
         http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
     },
 };
 use nitori_call::{LentAccess, OnReceiver, call};
 use nitori_codec::{DecodeFrom, staged::MapIo};
-use nitori_driver::nitori_hetero::sum::Sum1;
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanHost, LoanNeeds},
     export_needs,
@@ -27,11 +27,11 @@ use crate::{
     codeless::CodelessReceiveStream,
     error::{ConnectionError, SingleStreamKind},
     origins::{Cursor, EncoderOf},
-    protocol::WireParts,
+    protocol::streams::{Dispatch, Extensions, SplitHttp, Tail, Wires},
     qpack_table::QpackTablesOf,
     quic::{QuicLayer, ReceiveStream},
     state::{Closing, PeerSide},
-    structure::{Connection, PeerAsk, PeerStart, PeerUnidirectional, WakePriority},
+    structure::{Connection, FinishStart, PeerStart, PeerUnidirectional, WakePriority},
 };
 
 mod control;
@@ -56,18 +56,15 @@ pub(crate) fn code_or_closed<E: ErrorCodeOf<ErrorCode>>(error: &E) -> ErrorCode 
 ///
 /// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
 fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
-    failure: Sum1<Http3UnidirectionalStreamError<E>>,
+    failure: Http3UnidirectionalStreamError<E>,
 ) -> ConnectionError {
     match failure {
-        Sum1::V0(
-            Http3UnidirectionalStreamError::Push { .. }
-            | Http3UnidirectionalStreamError::PushId { .. }
-            | Http3UnidirectionalStreamError::PushEnded,
-        ) => ConnectionError::PushNotAllowed,
-        Sum1::V0(failure) => ConnectionError::ControlStream {
+        Http3UnidirectionalStreamError::Push { .. }
+        | Http3UnidirectionalStreamError::PushId { .. }
+        | Http3UnidirectionalStreamError::PushEnded => ConnectionError::PushNotAllowed,
+        failure => ConnectionError::ControlStream {
             code: code_or_closed(&failure),
         },
-        Sum1::Next(none) => match none {},
     }
 }
 
@@ -120,15 +117,16 @@ pub async fn peer_stream<
         Role::Server => read_from_client::<T, W>(host, stream).await,
         Role::Client => read_from_server::<T, W>(host, stream).await,
     };
-    if let Err(error) = result {
-        host.with(|mut view| {
-            let list_pat![_, closing, _, _, _] = view.needs();
-            closing.fail(error);
-        });
-    }
     host.with(|mut view| {
-        let list_pat![_, _, _, own, requests] = view.needs();
-        requests.push(NodeRequest::new(own.clone(), PeerAsk::End));
+        let list_pat![_, closing, _, own, requests] = view.needs();
+        let ask = match result {
+            Ok(ask) => ask,
+            Err(error) => {
+                closing.fail(error);
+                FinishStart::End
+            }
+        };
+        requests.push(NodeRequest::new(own.clone(), ask));
     });
 }
 
@@ -165,7 +163,7 @@ macro_rules! read_class {
         async fn $name<T, W>(
             host: &mut impl LentAccess<Family = W>,
             stream: <LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
-        ) -> Result<(), ConnectionError>
+        ) -> Result<FinishStart<T>, ConnectionError>
         where
             T: ConnectionComposition,
             W: CallFamily<
@@ -179,7 +177,7 @@ macro_rules! read_class {
             >;
             let mut cursor = EncoderOf::<T::Choices>::start(|| stream.stream_id());
             let start =
-                <ReceivedUnidirectionalStream<WireParts, $class, Stream<T>, _> as DecodeFrom<
+                <DispatchedUnidirectionalStream<Wires<T>, $class, Stream<T>, _> as DecodeFrom<
                     Stream<T>,
                     OnReceiver,
                 >>::decode_from(CodelessReceiveStream::new(stream))
@@ -191,17 +189,27 @@ macro_rules! read_class {
                 Err(
                     ReadUnidirectionalStreamError::EndedBeforeType
                     | ReadUnidirectionalStreamError::Type { .. },
-                ) => return Ok(()),
+                ) => return Ok(FinishStart::End),
                 Err(ReadUnidirectionalStreamError::Rejected { source, .. }) => {
-                    return source
-                        .error_code()
-                        .map_or(Ok(()), |code| Err(ConnectionError::StreamStart { code }));
+                    return source.error_code().map_or(Ok(FinishStart::End), |code| {
+                        Err(ConnectionError::StreamStart { code })
+                    });
                 }
                 Err(ReadUnidirectionalStreamError::Part { source }) => {
-                    return Err(claimed_stream_failure(source.into_inner()));
+                    return match <Wires<T> as SplitHttp<$class>>::split_error::<
+                        crate::error::StreamReadError<
+                            crate::quic::ReceiveError<crate::state::Layer<T>>,
+                        >,
+                    >(source.into_inner())
+                    {
+                        Ok(failure) => Err(claimed_stream_failure(failure)),
+                        Err(other) => other.error_code().map_or(Ok(FinishStart::End), |code| {
+                            Err(ConnectionError::StreamStart { code })
+                        }),
+                    };
                 }
             };
-            match start.transpose() {
+            match start {
                 ReceivedStream::Unknown(unknown) => {
                     // RFC 9114 §6.2: abort reading, with H3_STREAM_CREATION_ERROR.
                     // The access is given to `map_io`, which stops it and
@@ -209,27 +217,55 @@ macro_rules! read_class {
                     drop(unknown.into_stream().map_io(|mut stream| {
                         stream.stop_sending(ErrorCode::H3_STREAM_CREATION_ERROR)
                     }));
-                    Ok(())
+                    Ok(FinishStart::End)
                 }
-                ReceivedStream::Known(known) => match known.transpose() {
-                    Sum1::V0(http3) => match http3.transpose() {
-                        Http3UnidirectionalStream::Control(stream) => {
+                ReceivedStream::Known(known) => {
+                    let width = known.width();
+                    let result = <Wires<T> as SplitHttp<$class>>::split::<
+                        Stream<T>,
+                        crate::quic::Metadata<crate::state::Layer<T>>,
+                    >(known.into_stream().into_stream());
+                    match result {
+                        Ok(Http3UnidirectionalStream::Control(stream)) => {
                             claim::<T, W>(host, SingleStreamKind::Control)?;
-                            control::read($role, host, stream.into_stream()).await
+                            control::read($role, host, stream)
+                                .await
+                                .map(|()| FinishStart::End)
                         }
-                        Http3UnidirectionalStream::Push(_) => Err(ConnectionError::PushNotAllowed),
-                        Http3UnidirectionalStream::QpackEncoder(stream) => {
+                        Ok(Http3UnidirectionalStream::Push(_)) => {
+                            Err(ConnectionError::PushNotAllowed)
+                        }
+                        Ok(Http3UnidirectionalStream::QpackEncoder(stream)) => {
                             claim::<T, W>(host, SingleStreamKind::QpackEncoder)?;
-                            let _ = cursor.take(|| stream.width().encoded_len() as u64);
-                            qpack_streams::read_encoder(host, cursor, stream.into_stream()).await
+                            let _ = cursor.take(|| width.encoded_len() as u64);
+                            qpack_streams::read_encoder(host, cursor, stream)
+                                .await
+                                .map(|()| FinishStart::End)
                         }
-                        Http3UnidirectionalStream::QpackDecoder(stream) => {
+                        Ok(Http3UnidirectionalStream::QpackDecoder(stream)) => {
                             claim::<T, W>(host, SingleStreamKind::QpackDecoder)?;
-                            qpack_streams::read_decoder(host, stream.into_stream()).await
+                            qpack_streams::read_decoder(host, stream)
+                                .await
+                                .map(|()| FinishStart::End)
                         }
-                    },
-                    Sum1::Next(none) => match none {},
-                },
+                        Err(other) => {
+                            type Y<T> = crate::state::Layer<T>;
+                            let stream =
+                                <Tail<T> as StreamSet<$class, Wires<T>>>::map_stream_io::<
+                                    Stream<T>,
+                                    _,
+                                    crate::quic::Metadata<Y<T>>,
+                                >(other, CodelessReceiveStream::into_inner);
+                            Ok(FinishStart::Deliver(<Extensions<T> as Dispatch<
+                                Y<T>,
+                                $class,
+                                Wires<T>,
+                            >>::deliver(
+                                stream, ()
+                            )))
+                        }
+                    }
+                }
             }
         }
     };

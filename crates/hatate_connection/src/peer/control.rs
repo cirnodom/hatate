@@ -3,8 +3,11 @@
 //! [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 use hatate_wire::{
     Role,
-    frame::{GoawayId, Http3FrameType, PushId},
-    settings::{codec::SettingParameter, set::Settings},
+    frame::{
+        Frame, GoawayFrameType, GoawayId, Http3FrameType, MaxPushIdFrameType, PushId,
+        SettingsFrameType,
+    },
+    settings::{Setting, codec::SettingParameter, set::Settings},
     stream::http3::ControlStream,
 };
 use hatate_wire_qpack::QpackMaxTableCapacity;
@@ -18,16 +21,33 @@ use sakuya_var_int::{VarInt, VarIntField};
 
 use super::{PeerStream, code_or_closed};
 use crate::{
-    ConnectionComposition, LayerOf,
+    ConnectionComposition, FrameHeader, LayerOf, ReceivedControlId, ReceivedSettings,
     codeless::CodelessReceiveStream,
     error::ConnectionError,
-    protocol::{SettingList, WireParts},
+    protocol::{SettingList, streams::Wires},
     quic::{Metadata, QuicLayer},
+    state::AcceptedSettings,
     structure::{PeerUnidirectional, WakePriority},
 };
 
-type PeerControlStream<Y> =
-    ControlStream<WireParts, CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>, Metadata<Y>>;
+fn header<T: Copy + Into<VarInt> + TryFrom<VarInt>, F: Copy, P, M: Clone>(
+    frame: &Frame<F, P, M>,
+    kind: T,
+) -> FrameHeader<T, M> {
+    FrameHeader {
+        r#type: Value {
+            value: VarIntField::new(kind, frame.r#type().width()).expect("same frame type"),
+            metadata: frame.type_metadata().clone(),
+        },
+        length: Value {
+            value: frame.length(),
+            metadata: frame.length_metadata().clone(),
+        },
+    }
+}
+
+type PeerControlStream<T, Y> =
+    ControlStream<Wires<T>, CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>, Metadata<Y>>;
 
 /// Reads the control stream: the SETTINGS frame it starts with, and then the
 /// frames after it, until it fails.
@@ -39,7 +59,7 @@ type PeerControlStream<Y> =
 pub(super) async fn read<T, W>(
     role: Role,
     host: &mut impl LentAccess<Family = W>,
-    mut stream: PeerControlStream<LayerOf<T::Choices>>,
+    mut stream: PeerControlStream<T, LayerOf<T::Choices>>,
 ) -> Result<(), ConnectionError>
 where
     T: ConnectionComposition,
@@ -50,8 +70,14 @@ where
         >,
 {
     let mut settings = Settings::<SettingList<T>>::new();
+    let mut original;
     {
-        let mut payload = stream.frame().into_payload();
+        let mut frame = stream.frame();
+        original = ReceivedSettings {
+            header: header(&frame, SettingsFrameType),
+            parameters: alloc::vec::Vec::new(),
+        };
+        let payload = frame.payload();
         while payload.remaining() > 0 {
             let parameter = payload
                 .decode::<SettingParameter<_>, OnReceiver>()
@@ -59,11 +85,23 @@ where
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),
                 })?;
-            settings
-                .insert(parameter)
+            let found = settings
+                .insert(SettingParameter {
+                    identifier: Value {
+                        value: parameter.identifier.value,
+                        metadata: (),
+                    },
+                    value: Value {
+                        value: parameter.value.value,
+                        metadata: (),
+                    },
+                })
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),
                 })?;
+            if matches!(found, Setting::Known(_)) {
+                original.parameters.push(parameter);
+            }
         }
     }
     host.with(|mut view| {
@@ -76,18 +114,23 @@ where
             .find::<QpackMaxTableCapacity>()
             .map_or(VarInt::ZERO, |setting| setting.value().get());
         tables.apply_peer_settings(peer_max);
-        peer.settings = Some(settings);
+        peer.received.settings = Some(alloc::boxed::Box::new(AcceptedSettings {
+            values: settings,
+            original,
+            goaway: None,
+            max_push_id: None,
+        }));
         peer.wake_settings_waiters();
     });
     loop {
-        let frame = stream
+        let mut frame = stream
             .next_known_frame::<OnReceiver, _>()
             .await
             .map_err(|error| ConnectionError::ControlStream {
                 code: code_or_closed(&error),
             })?;
         let frame_type = frame.frame_type().value();
-        let mut payload = frame.into_payload();
+        let payload = frame.payload();
         if frame_type == Http3FrameType::Goaway.value() {
             let id = payload
                 .decode_to_end::<Value<VarIntField<GoawayId>, _>, OnReceiver>()
@@ -103,12 +146,15 @@ where
                 if role == Role::Client && received.get().get() % 4 != 0 {
                     return Err(ConnectionError::GoawayNotRequestStream { id: received });
                 }
-                match peer.goaway {
+                match peer.view().goaway {
                     Some(previous) if received.get().get() > previous.get().get() => {
                         Err(ConnectionError::GoawayIncreased { previous, received })
                     }
                     _ => {
-                        peer.goaway = Some(received);
+                        peer.received.after_settings().goaway = Some(ReceivedControlId {
+                            header: header(&frame, GoawayFrameType),
+                            id,
+                        });
                         Ok(())
                     }
                 }
@@ -123,12 +169,15 @@ where
             host.with(|mut view| {
                 let list_pat![peer, _, _, _, _] = view.needs();
                 let received = id.value.get();
-                match peer.max_push_id {
+                match peer.view().max_push_id {
                     Some(previous) if received.get().get() < previous.get().get() => {
                         Err(ConnectionError::MaxPushIdDecreased { previous, received })
                     }
                     _ => {
-                        peer.max_push_id = Some(received);
+                        peer.received.after_settings().max_push_id = Some(ReceivedControlId {
+                            header: header(&frame, MaxPushIdFrameType),
+                            id,
+                        });
                         Ok(())
                     }
                 }

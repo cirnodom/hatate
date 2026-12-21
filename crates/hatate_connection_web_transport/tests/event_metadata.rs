@@ -4,6 +4,8 @@
 #[path = "event_metadata/application.rs"]
 mod application;
 mod common;
+#[path = "event_metadata/streams.rs"]
+mod streams;
 
 use std::{
     cell::RefCell,
@@ -41,10 +43,20 @@ use nitori_io::{
 };
 use sakuya_var_int::VarIntWidth;
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Marks {
     bytes: Vec<u8>,
     offsets: Vec<usize>,
+}
+
+impl Clone for Marks {
+    fn clone(&self) -> Self {
+        streams::record_clone(self);
+        Self {
+            bytes: self.bytes.clone(),
+            offsets: self.offsets.clone(),
+        }
+    }
 }
 
 impl Combine for Marks {
@@ -55,14 +67,18 @@ impl Combine for Marks {
     }
 }
 
+#[derive(Clone)]
 struct Marked {
     stream: MemoryReceiveStream,
-    offset: usize,
+    offset: Rc<std::cell::Cell<usize>>,
 }
 
 impl Marked {
     fn new(stream: MemoryReceiveStream) -> Self {
-        Self { stream, offset: 0 }
+        Self {
+            stream,
+            offset: Default::default(),
+        }
     }
 }
 
@@ -109,12 +125,12 @@ impl ReadChunk for Marked {
         MemoryReceiveStream::poll_read_chunk(Pin::new(&mut view), cx, NonZeroUsize::MIN).map_ok(
             |chunk| {
                 chunk.map(|segment| {
-                    let start = this.offset;
-                    this.offset += segment.chunk.len();
+                    let start = this.offset.get();
+                    this.offset.set(start + segment.chunk.len());
                     ChunkSegment {
                         metadata: Marks {
                             bytes: segment.chunk.to_vec(),
-                            offsets: (start..this.offset).collect(),
+                            offsets: (start..this.offset.get()).collect(),
                         },
                         chunk: segment.chunk,
                     }
@@ -137,7 +153,8 @@ impl Skip for Marked {
         let this = host.get_pin_mut().get_mut();
         let mut view = Pin::new(&mut this.stream).view();
         MemoryReceiveStream::poll_skip(Pin::new(&mut view), cx, maximum).map_ok(|count| {
-            this.offset += count.unwrap_or_default();
+            this.offset
+                .set(this.offset.get() + count.unwrap_or_default());
             count
         })
     }
@@ -247,7 +264,8 @@ type Shared = Rc<RefCell<ConnectionDriver<MarkedWt>>>;
 
 /// A bare client and the established session of the marked server.
 struct Rig {
-    _peer: MemoryLayer,
+    peer: MemoryLayer,
+    streams: hatate_connection_web_transport::SharedSession<Shared>,
     stream: MemoryBidirectionalStream,
     sent: usize,
     session: RunningSession<Shared, Server, Sync>,
@@ -276,7 +294,7 @@ impl Rig {
                 (),
                 hatate_connection_extended_connect::Settings::default(),
                 hatate_connection_datagram::Config::default(),
-                hatate_connection_web_transport::Settings::default()
+                hatate_connection_web_transport::Config::default()
             ],
         )));
         let handle = ConnectionHandle::new(driver.clone());
@@ -296,9 +314,11 @@ impl Rig {
         complete(&driver, handle.peer_settings(|_| ())).unwrap();
         let mut session = Session::declare(request).unwrap();
         complete(&driver, session.write_response(response(200))).unwrap();
+        let streams = session.share();
         let session = session.start::<Sync>().unwrap();
         Self {
-            _peer: peer,
+            peer,
+            streams,
             stream,
             sent: request_head.len(),
             session,
@@ -643,4 +663,24 @@ fn fin_has_no_header_but_explicit_empty_close_has_one() {
     assert_eq!(value.application_error_code.metadata.bytes, [0; 4]);
     assert!(value.application_error_message.metadata.bytes.is_empty());
     assert!(value.application_error_message.metadata.offsets.is_empty());
+}
+
+impl hatate_connection::quic::PeerResetCode for MarkedLayer {
+    fn reset_code(error: &hatate_connection::test_support::MemoryReadError) -> Option<ErrorCode> {
+        <MemoryLayer as hatate_connection::quic::PeerResetCode>::reset_code(error)
+    }
+}
+impl hatate_connection::quic::PeerStopCode<hatate_connection::test_support::MemoryWriteError>
+    for MarkedLayer
+{
+    fn stop_code(error: &hatate_connection::test_support::MemoryWriteError) -> Option<ErrorCode> {
+        <MemoryLayer as hatate_connection::quic::PeerStopCode<_>>::stop_code(error)
+    }
+}
+
+impl hatate_connection::quic::IntoSharedReceiveStream for Marked {
+    type Shared = Self;
+    fn into_shared(self) -> Self {
+        self
+    }
 }

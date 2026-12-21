@@ -22,6 +22,15 @@ use crate::{DatagramDriverArgs, NoDatagramSemanticsError, QueueBounds, ownership
 mod retained;
 mod semantics;
 
+/// Whether the server can still hand this identifier to the application.
+/// No stream record is allocated for a datagram by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Unseen,
+    Pending,
+    Retired,
+}
+
 use semantics::Semantics;
 
 /// Authority proof granting external mutable access to [`StreamDatagrams`] and
@@ -62,9 +71,9 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     delivered: Option<StreamId>,
     /// The datagrams of potential or undecided requests, oldest first.
     unclaimed: Queue<Unclaimed<Y::ReceivedDatagram>>,
-    /// A queued request lost a buffered datagram before acceptance. Only
-    /// records streams still held by the HTTP request queue, never IDs
-    /// for which no request has been dispatched.
+    /// A request that can still reach the application lost a buffered
+    /// datagram. Only track IDs already open in QUIC and clear the mark at
+    /// dispatch refusal or application handoff.
     lost_before_accept: BTreeSet<StreamId>,
     bounds: DatagramDriverArgs,
     /// A sender submits a datagram through this layer while it still
@@ -344,8 +353,8 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     }
 
     /// A datagram the peer sent, whole: kept for its stream, or dropped.
-    /// `waits_for_accept` tells whether a request stream waits in the queue
-    /// of requests for the application to accept it.
+    /// The server distinguishes requests not yet classified from streams
+    /// already known to carry something else.
     ///
     /// # Errors
     ///
@@ -357,7 +366,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     pub(crate) fn received(
         &mut self,
         datagram: Y::ReceivedDatagram,
-        waits_for_accept: impl Fn(StreamId) -> bool,
+        admit: impl Fn(StreamId) -> Admission,
     ) -> Result<(), ReadDatagramError> {
         let datagram = read_datagram(datagram)?;
         if !self.bounds.sent_h3_datagram {
@@ -404,22 +413,31 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                     return Ok(());
                 }
             }
-        } else if self.delivered.is_some_and(|delivered| stream <= delivered)
-            && !waits_for_accept(stream)
-        {
-            return Ok(());
+        } else {
+            match admit(stream) {
+                Admission::Retired => return Ok(()),
+                Admission::Unseen if self.delivered.is_some_and(|id| stream <= id) => return Ok(()),
+                Admission::Unseen | Admission::Pending => {}
+            }
         }
         self.unclaimed.push_dropping_oldest(
             self.bounds.unclaimed,
             Unclaimed { stream, payload },
             len,
             |lost| {
-                if !self.streams.contains_key(&lost.stream) && waits_for_accept(lost.stream) {
+                if !self.streams.contains_key(&lost.stream)
+                    && admit(lost.stream) == Admission::Pending
+                {
                     self.lost_before_accept.insert(lost.stream);
                 }
             },
         );
         Ok(())
+    }
+
+    pub(crate) fn release_unclaimed(&mut self, stream: StreamId) {
+        self.lost_before_accept.remove(&stream);
+        self.unclaimed.extract(stream, |_, _| {});
     }
 
     /// Taking the HTTP stream over only makes handles available.
@@ -574,6 +592,13 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         }
     }
 
+    pub(crate) fn reader_converted(&mut self, stream: StreamId) {
+        if let Some(entry) = self.streams.get_mut(&stream) {
+            entry.attached.reader_converted();
+            self.forget_if_done(stream);
+        }
+    }
+
     pub(crate) fn forget_if_done(&mut self, stream: StreamId) {
         let alloc::collections::btree_map::Entry::Occupied(mut entry) = self.streams.entry(stream)
         else {
@@ -600,6 +625,12 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         self.streams
             .get(&stream)
             .map(|tracked| (tracked.queue.entries.len(), tracked.queue.bytes))
+    }
+
+    /// How many potential requests have already lost a datagram.
+    #[cfg(test)]
+    pub(crate) fn lost_count(&self) -> usize {
+        self.lost_before_accept.len()
     }
 
     /// The streams of the unclaimed datagrams, oldest first, and their bytes.

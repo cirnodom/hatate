@@ -188,17 +188,16 @@ fn the_part_follows_extended_connect() {
     assert_eq!(enabled, Some(EnableConnectProtocol::new(true)));
 }
 
-/// Opens the request stream 0 from the raw client `client` with a HEADERS
-/// frame, which the server dispatches.
+// HEADERS with `:method GET`, `:scheme https`, `:path /` from the
+// static table, with literal authority "x".
+const GET: &[u8] = &[0x01, 0x08, 0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 1, b'x'];
+
+/// Opens the next request stream from the raw client with a HEADERS frame.
 fn open_request(
     client: &MemoryLayer,
 ) -> hatate_connection::test_support::MemoryBidirectionalStream {
     let opened = client.open_bidirectional();
-    // HEADERS with `:method GET`, `:scheme https`, `:path /` from the
-    // static table, with literal authority "x".
-    opened
-        .send
-        .write(&[0x01, 0x08, 0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 1, b'x']);
+    opened.send.write(GET);
     opened
 }
 

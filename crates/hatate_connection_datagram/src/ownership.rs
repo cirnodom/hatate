@@ -162,6 +162,11 @@ impl Attached {
         *self.side(side) = Attachment::Issued(share.clone());
     }
 
+    /// A DATA reader retains its HTTP direction but can issue no receivers.
+    pub(crate) fn reader_converted(&mut self) {
+        self.receive = Attachment::Split(self.receive.detach());
+    }
+
     pub(crate) fn release(&mut self, side: StreamSide) {
         let slot = self.side(side);
         *slot = Attachment::Released(slot.detach());

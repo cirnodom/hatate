@@ -451,9 +451,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
-    pub fn into_stream(
-        mut self,
-    ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
+    pub fn into_stream(mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
         self.stream.take_stream()
     }
 }
@@ -472,9 +470,7 @@ impl<S: SharedConnection> MessageReader<S> {
     /// Gives the receiving end of the stream up, as
     /// [`RequestStreamReader::into_stream`] does, and keeps the reader, which
     /// has no stream after it.
-    fn take_stream(
-        &mut self,
-    ) -> Option<ReleasedReceiveStream<<LayerOf<S::Choices> as QuicLayer>::ReceiveStream>> {
+    fn take_stream(&mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
         if self.payload_truncated() {
             // The frame was cut short: the connection fails, and the stream
             // is not given.

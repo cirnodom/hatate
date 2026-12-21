@@ -8,6 +8,8 @@
 //! component of the driver part through the connection.
 #![feature(impl_trait_in_assoc_type)]
 
+mod empty_part;
+
 use std::{
     cell::RefCell,
     future::Future,
@@ -46,10 +48,7 @@ mod probe {
     };
     use hatate_wire::{
         Role,
-        settings::{
-            MaxFieldSectionSize,
-            set::{SettingList, SettingsPart},
-        },
+        settings::{MaxFieldSectionSize, set::SettingList},
     };
     use nitori_call::{LentAccess, call};
     use nitori_driver::nitori_hetero::list::List0;
@@ -67,12 +66,7 @@ mod probe {
     #[derive(Numbered)]
     pub struct Probe;
 
-    /// The settings the probe claims: none.
-    pub struct ProbeWire;
-
-    impl SettingsPart for ProbeWire {
-        type Settings = List0;
-    }
+    crate::empty_part::no_streams!(Probe);
 
     impl<C: ConnectionChoices> hatate_connection::protocol::Part<C, hatate_connection::Http> for Probe {
         type Output = hatate_connection::Http;
@@ -112,7 +106,7 @@ mod probe {
     }
 
     impl PartStart for Probe {
-        type Wire = ProbeWire;
+        type Wire = crate::empty_part::Wire;
         type Local = ProbeLocal;
         type SettingsLocal = ();
         type DriverArgs = ProbeArgs;

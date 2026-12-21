@@ -362,6 +362,19 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         self.shared.with(|driver| driver.peer_max_push_id())
     }
 
+    /// Borrow the most recently accepted control fields, including those
+    /// retained after a normal connection end. The callback runs under the
+    /// connection borrow. It must not reenter this connection.
+    pub fn with_peer_control<R>(
+        &self,
+        read: impl FnOnce(
+            crate::PeerControl<'_, crate::quic::Metadata<crate::LayerOf<S::Choices>>>,
+        ) -> R,
+    ) -> R {
+        self.shared
+            .with(|driver| driver.read_peer(|peer| read(peer.control)))
+    }
+
     /// Inspect the complete settings of this connection's protocol parts.
     /// The callback runs under the shared borrow and must not reenter this
     /// connection. Returns `None` until the complete frame has arrived.

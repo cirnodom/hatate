@@ -35,7 +35,7 @@ pub trait IsExclusive {
 /// HTTP/3 needs both directions before it can dispatch an incoming
 /// stream or open a request. On failure it gives up its own ends.
 /// STOP_SENDING does not revoke other readers.
-pub(crate) fn take_bidirectional<R: ReceiveStream + IsExclusive, W: SendStream + IsExclusive>(
+pub fn take_bidirectional<R: ReceiveStream + IsExclusive, W: SendStream + IsExclusive>(
     mut ends: BidirectionalStream<R, W>,
 ) -> Result<BidirectionalStream<R, W>, SharedBidirectionalStreamError> {
     let side = if !ends.receive.is_exclusive() {

@@ -7,6 +7,8 @@
 //!   and `write_data()` / `DataFrameWriter` returning `ConnectionEnd::Panicked`
 #![feature(impl_trait_in_assoc_type)]
 
+mod empty_part;
+
 use std::{
     cell::RefCell,
     future::{Future, poll_fn},
@@ -31,11 +33,7 @@ use hatate_connection::{
     quic::BidirectionalStream,
     test_support::{MemoryLayer, memory_layers},
 };
-use hatate_wire::{
-    Role,
-    error_code::ErrorCode,
-    settings::set::{SettingList, SettingsPart},
-};
+use hatate_wire::{Role, error_code::ErrorCode, settings::set::SettingList};
 use iku_semantics::{
     field::{FieldIndexing, FieldSection, WithIndexing},
     method::Method,
@@ -62,11 +60,7 @@ mod tracker {
     #[derive(Numbered)]
     pub struct TrackPart;
 
-    pub struct TrackWire;
-
-    impl SettingsPart for TrackWire {
-        type Settings = List0;
-    }
+    crate::empty_part::no_streams!(TrackPart);
 
     #[derive(Clone, Default)]
     pub struct TrackLocal {
@@ -102,7 +96,7 @@ mod tracker {
     impl<T: ConnectionComposition> TrackRequestStreams<T> for TrackPart {}
 
     impl PartStart for TrackPart {
-        type Wire = TrackWire;
+        type Wire = crate::empty_part::Wire;
         type Local = TrackLocal;
         type SettingsLocal = ();
         type DriverArgs = TrackDriverArgs;

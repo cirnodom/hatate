@@ -52,12 +52,20 @@ fn exercise(status: u16, boundary: usize) -> usize {
     let mut client = Session::declare(request).unwrap();
     let mut server = Session::declare(peer).unwrap();
     let old = client.datagram_receiver().clone();
+    let streams = client.share();
+    let other = server.share();
+    let opened = complete(&ends, other.open_unidirectional()).unwrap();
+    let both = complete(&ends, other.open_bidirectional()).unwrap();
     server
         .datagram_sender()
         .send(Bytes::from_static(b"early"))
         .unwrap();
     c.poll_driver();
+    let mut one = pin!(streams.accept_unidirectional());
+    let mut two = pin!(streams.accept_bidirectional());
     let mut receive = pin!(old.receive());
+    assert!(poll(one.as_mut()).is_pending());
+    assert!(poll(two.as_mut()).is_pending());
     assert!(poll(receive.as_mut()).is_pending());
     complete(&ends, server.write_response(response(status))).unwrap();
 
@@ -69,6 +77,22 @@ fn exercise(status: u16, boundary: usize) -> usize {
     let delivered = poll(receive.as_mut());
     if boundary != usize::MAX {
         assert!(ended);
+    }
+    if ended || status == 403 {
+        assert!(matches!(poll(one.as_mut()), Poll::Ready(Err(_))));
+        assert!(matches!(poll(two.as_mut()), Poll::Ready(Err(_))));
+    } else if status == 103 {
+        assert!(poll(one.as_mut()).is_pending());
+        assert!(poll(two.as_mut()).is_pending());
+    } else {
+        let Poll::Ready(Ok(single)) = poll(one.as_mut()) else {
+            panic!("missing single direction")
+        };
+        let Poll::Ready(Ok(pair)) = poll(two.as_mut()) else {
+            panic!("missing both directions")
+        };
+        assert_eq!(single.id(), opened.id());
+        assert_eq!(pair.send.id(), both.receive.id());
     }
     match read {
         Poll::Ready(Ok(head)) => {
@@ -158,6 +182,10 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     let stream = peer.accept_bidirectional().unwrap();
     let mut client = Session::declare(request).unwrap();
     let receiver = client.datagram_receiver().clone();
+    let early = peer.open_unidirectional();
+    early.write(&[0x40, 0x54, 0, b'k']);
+    let streams = client.share();
+    let mut accept = pin!(streams.accept_unidirectional());
     let mut incoming = pin!(receiver.receive());
     peer.send_datagram(Bytes::from_static(b"\x00early"))
         .unwrap();
@@ -169,9 +197,11 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
         let mut read = pin!(client.read_response::<TooSmall>());
         assert!(poll(read.as_mut()).is_pending());
         assert!(poll(incoming.as_mut()).is_pending());
+        assert!(poll(accept.as_mut()).is_pending());
         if stop_before {
             drop(SharedConnectionDriver::new(c.shared.clone()));
             assert_eq!(poll(incoming.as_mut()), Poll::Ready(Ok(None)));
+            assert!(matches!(poll(accept.as_mut()), Poll::Ready(Err(_))));
             assert!(matches!(
                 poll(read.as_mut()),
                 Poll::Ready(Err(ReadResponseError::Read { .. }))
@@ -188,6 +218,15 @@ fn delayed_insert(stop_before: bool, boundary: usize) -> usize {
     let observed = poll(incoming.as_mut());
     if boundary != usize::MAX {
         assert_eq!(c.handle.end(), Some(ConnectionEnd::DriverDropped));
+    }
+    if c.handle.end().is_some() {
+        assert!(matches!(poll(accept.as_mut()), Poll::Ready(Err(_))));
+    } else {
+        use hatate_connection::quic::SendStream as _;
+        let Poll::Ready(Ok(single)) = poll(accept.as_mut()) else {
+            panic!("missing single direction")
+        };
+        assert_eq!(single.id(), early.stream_id());
     }
     match result {
         Poll::Ready(Err(ReadResponseError::Build { source: "full" })) => {

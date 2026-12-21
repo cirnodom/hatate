@@ -141,7 +141,7 @@ fn commit<S: WebTransportConnection, T>(
     action: impl FnOnce() -> T,
     done: impl FnOnce(&T) -> bool,
 ) -> T {
-    delivery.with::<WebTransportSessions, WebTransportSessionsRemains, _>(
+    delivery.with::<WebTransportSessions<hatate_connection::LayerOf<S::Choices>>, WebTransportSessionsRemains, _>(
         WebTransportAuthority::grant(),
         WebTransportAuthority::grant(),
         |loan| {
@@ -199,7 +199,11 @@ impl<S: WebTransportConnection> Session<S, Client> {
         };
         let stream = reader.id();
         let phase = &mut self.phase;
-        let head = hatate_connection_datagram::read_response_with::<S, B, WebTransportSessions>(
+        let head = hatate_connection_datagram::read_response_with::<
+            S,
+            B,
+            WebTransportSessions<hatate_connection::LayerOf<S::Choices>>,
+        >(
             reader,
             WebTransportAuthority::grant(),
             |delivery, status| {

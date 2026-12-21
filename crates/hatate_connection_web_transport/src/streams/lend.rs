@@ -1,0 +1,220 @@
+//! Borrow the session direction only across a synchronous call.
+//! Do not keep a connection loan during application buffer callbacks.
+use super::*;
+use nitori_io::{Filled, LentBuffer, WriteLent, WriteLentResult};
+
+type ReadPoll<S, T> = Poll<Result<Option<T>, StreamError<quic::ReceiveError<Layer<S>>>>>;
+
+struct Reading<'a, S: WebTransportConnection> {
+    session: &'a SessionAddress<S>,
+    stream: StreamId,
+    end: Option<End<Reader<S>>>,
+}
+
+impl<S: WebTransportConnection> Reading<'_, S> {
+    fn put_back(&mut self) -> bool {
+        if self.end.is_none() {
+            return true;
+        }
+        let _ = self.session.on(|b| {
+            if let Some(slot) = b.live.reads.get_mut(&self.stream) {
+                debug_assert!(slot.is_none());
+                *slot = self.end.take();
+            }
+        });
+        if let Some(mut end) = self.end.take() {
+            end.quic.stop_sending(WT_SESSION_GONE);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn completed(&mut self) {
+        let _ = self.session.on(|b| b.live.reads.remove(&self.stream));
+        self.end = None;
+    }
+}
+
+impl<S: WebTransportConnection> Drop for Reading<'_, S> {
+    fn drop(&mut self) {
+        self.put_back();
+    }
+}
+
+impl<S: WebTransportConnection> Receive<S> {
+    pub(super) fn with_read<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        empty: bool,
+        operation: impl FnOnce(
+            &mut Reader<S>,
+            &mut Context<'_>,
+        ) -> Poll<Result<Option<T>, quic::ReceiveError<Layer<S>>>>,
+    ) -> ReadPoll<S, T> {
+        match self.phase {
+            ReadPhase::End => return Poll::Ready(Ok(None)),
+            ReadPhase::Failed => {
+                return operation(&mut self.io, cx)
+                    .map_err(|e| StreamError::classify(e, Layer::<S>::reset_code));
+            }
+            ReadPhase::Open => {}
+        }
+        let stream = self.id();
+        let held = self.streams.with_state(|book, established| {
+            let Some(slot) = book.live.reads.get_mut(&stream) else {
+                return Poll::Ready(None);
+            };
+            if !established && let Some(end) = slot {
+                return end.observe(cx, Poll::Pending);
+            }
+            Poll::Ready(slot.take())
+        });
+        let held = match held {
+            Ok(Poll::Ready(Some(end))) => end,
+            Ok(Poll::Pending) => return Poll::Pending,
+            _ => {
+                return Poll::Ready(Err(StreamError::Ended {
+                    source: StreamsEndedError,
+                }));
+            }
+        };
+        let mut reading = Reading {
+            session: &self.streams,
+            stream,
+            end: Some(held),
+        };
+        let result = operation(&mut self.io, cx);
+        let result = match &mut reading.end {
+            Some(item) => item.observe(cx, result),
+            None => result,
+        };
+        match &result {
+            Poll::Ready(Ok(None)) if !empty => {
+                self.phase = ReadPhase::End;
+                reading.completed();
+            }
+            Poll::Ready(Err(_)) => {
+                self.phase = ReadPhase::Failed;
+                reading.completed();
+            }
+            _ => {
+                if !reading.put_back() && result.is_pending() {
+                    return Poll::Ready(Err(StreamError::Ended {
+                        source: StreamsEndedError,
+                    }));
+                }
+            }
+        }
+        result.map_err(|source| StreamError::classify(source, Layer::<S>::reset_code))
+    }
+}
+
+/// A caller may synchronously use another stream of this connection. Move
+/// the session's copy of this sending direction to the stack until the
+/// grant has been committed or returned. The application holds its own
+/// copy exclusively for this poll. The map keeps the same slot throughout.
+struct Writing<'a, S: WebTransportConnection> {
+    session: &'a SessionAddress<S>,
+    stream: StreamId,
+    end: Option<Sending<Writer<S>>>,
+}
+impl<S: WebTransportConnection> Writing<'_, S> {
+    fn put_back(&mut self) -> bool {
+        if self.end.is_none() {
+            return true;
+        }
+        let _ = self.session.on(|b| {
+            if let Some(slot) = b.live.writes.get_mut(&self.stream) {
+                debug_assert!(slot.is_none());
+                *slot = self.end.take();
+            }
+        });
+        if let Some(Sending {
+            mut end,
+            header_len: head,
+        }) = self.end.take()
+        {
+            // The session ended while this direction was lent. QUIC has
+            // decided what the fill kept and released the writable region.
+            let _ = end.quic.reset_stream_at(WT_SESSION_GONE, head);
+            false
+        } else {
+            true
+        }
+    }
+}
+impl<S: WebTransportConnection> Drop for Writing<'_, S> {
+    fn drop(&mut self) {
+        self.put_back();
+    }
+}
+
+impl<S: WebTransportConnection> Send<S> {
+    pub(super) fn with_write<R, E>(
+        &mut self,
+        cx: &mut Context<'_>,
+        operation: impl FnOnce(&mut Writer<S>, &mut Context<'_>) -> Poll<Result<R, E>>,
+    ) -> Poll<Result<R, StreamError<E>>>
+    where
+        Layer<S>: PeerStopCode<E>,
+    {
+        let stream = self.id();
+        let held = self
+            .streams
+            .on(|b| b.live.writes.get_mut(&stream).and_then(Option::take));
+        let Ok(held) = held else {
+            return Poll::Ready(Err(StreamError::Ended {
+                source: StreamsEndedError,
+            }));
+        };
+        let mut lent = Writing {
+            session: &self.streams,
+            stream,
+            end: held,
+        };
+        let result = operation(&mut self.io, cx);
+        let result = match &mut lent.end {
+            Some(Sending { end, .. }) => end.observe(cx, result),
+            None => result,
+        };
+        // Even if termination interleaved, a Ready value belongs to the
+        // caller and a completed prefix cannot be consumed twice.
+        if !lent.put_back() && result.is_pending() {
+            return Poll::Ready(Err(StreamError::Ended {
+                source: StreamsEndedError,
+            }));
+        }
+        result.map_err(|source| {
+            StreamError::classify(source, <Layer<S> as PeerStopCode<E>>::stop_code)
+        })
+    }
+}
+
+impl<S: WebTransportConnection, O> WriteLent<O> for Send<S>
+where
+    WriteFamily<S>: WriteLent<O>,
+    Layer<S>: PeerStopCode<WriteFailure<S, O>>,
+{
+    type Buffer<'l> = <WriteFamily<S> as WriteLent<O>>::Buffer<'l>;
+    fn poll_write_lent<'v, T, A, F>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        wanted: NonZeroUsize,
+        fill: F,
+    ) -> Poll<WriteLentResult<Self, O, T, A>>
+    where
+        Self: 'v,
+        F: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, O>, A>,
+    {
+        host.get_pin_mut().get_mut().with_write(cx, |io, cx| {
+            let view = Pin::new(io).view();
+            <WriteFamily<S> as WriteLent<O>>::poll_write_lent(
+                core::pin::pin!(view),
+                cx,
+                wanted,
+                fill,
+            )
+        })
+    }
+}

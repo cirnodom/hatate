@@ -24,7 +24,7 @@ use nitori_codec::prelude::*;
 use nitori_driver::{
     call::{CallFamily, CallKind, Composition, Declared, LoanHost, LoanNeeds},
     export_needs,
-    need::{Mut, Ref, RequestBox, Requests},
+    need::{Fire, Mut, Ref, RequestBox, Requests, SequentialNeeds},
     nitori_hetero::{List, list_pat},
     request::NodeRequest,
     structure::KeyAddress,
@@ -36,10 +36,10 @@ use sakuya_var_int::{VarInt, VarIntField};
 use crate::{
     ConnectionComposition, IsExclusive, LayerOf,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
-    protocol::{FrameSetting, SettingList as Settings, StreamSide},
+    protocol::{FrameSetting, SettingList as Settings, StreamSide, streams::NotRequest},
     qpack_table::QpackTablesOf,
     quic::{BidirectionalStream, QuicLayer, ReceiveStream, SendStream},
-    state::{CloseReason, Closing, LocalSide, Quic},
+    state::{CloseReason, Closing, Incoming, LocalSide, Quic},
     structure::{Connection, ConnectionAsk, ConnectionStart, WakePriority},
 };
 
@@ -501,13 +501,19 @@ pub async fn accept<
 
 #[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for AcceptRequests<T> {
-    type Needs = List![
-        Mut<Quic<LayerOf<T::Choices>>>,
-        Ref<LocalSide>,
-        Mut<Closing>,
-        Mut<QpackTablesOf<T::Choices>>,
-        Requests<NodeRequest<Connection<T>, Connection<T>>>
-    ];
+    type Needs = SequentialNeeds<
+        List![
+            List![
+                Mut<Quic<LayerOf<T::Choices>>>,
+                Ref<LocalSide>,
+                Mut<Closing>,
+                Mut<QpackTablesOf<T::Choices>>,
+                Mut<Incoming<T>>,
+                Requests<NodeRequest<Connection<T>, Connection<T>>>
+            ],
+            Fire<NotRequest>
+        ],
+    >;
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(_: &mut ConnectionStart<T>) -> Self {
@@ -543,8 +549,10 @@ pub async fn accept_requests<
 ) {
     host.with(|mut view| view.set_wake_priority(WakePriority::Critical));
     let layer = host.with(|mut view| {
-        let list_pat![quic, _, _, _, _] = view.needs();
-        quic.layer.clone()
+        view.needs()
+            .reborrow()
+            .next(|list_pat![quic, _, _, _, _, _]| quic.layer.clone())
+            .0
     });
     while let Ok(stream) = layer.accept_bidirectional().await {
         let BidirectionalStream { receive, send } =
@@ -552,22 +560,47 @@ pub async fn accept_requests<
                 Ok(ends) => ends,
                 Err(error) => {
                     host.with(|mut view| {
-                        let list_pat![quic, _, closing, tables, _] = view.needs();
-                        // A client-initiated stream can have outstanding
-                        // sections even if we have read none of its bytes
-                        // (RFC 9204 §2.2.2.2).
-                        if quic.role == Role::Server {
-                            tables.cancel_stream(closing, error.stream);
+                        let (retired, rest) = view.needs().reborrow().next(
+                            |list_pat![quic, _, closing, tables, incoming, _]| {
+                                // A client-initiated stream can have outstanding
+                                // sections even if we have read none of its bytes
+                                // (RFC 9204 §2.2.2.2).
+                                if quic.role == Role::Server {
+                                    tables.cancel_stream(closing, error.stream);
+                                    incoming.retire(error.stream);
+                                    return true;
+                                }
+                                false
+                            },
+                        );
+                        if retired {
+                            rest.next(|mut fire| fire.fire(error.stream));
                         }
                     });
                     continue;
                 }
             };
         host.with(|mut view| {
-            let list_pat![quic, local, closing, tables, requests] = view.needs();
-            accepted_bidirectional::<T>(
-                quic.role, local, closing, tables, *requests, receive, send,
+            let id = receive.stream_id();
+            let (retired, rest) = view.needs().reborrow().next(
+                |list_pat![quic, local, closing, tables, incoming, requests]| {
+                    let accepted = accepted_bidirectional::<T>(
+                        quic.role, local, closing, tables, requests, receive, send,
+                    );
+                    if quic.role == Role::Server {
+                        if accepted {
+                            incoming.opened(id);
+                        } else {
+                            incoming.retire(id);
+                            return true;
+                        }
+                    }
+                    false
+                },
             );
+            if retired {
+                rest.next(|mut fire| fire.fire(id));
+            }
         });
     }
 }
@@ -582,20 +615,27 @@ fn accepted_bidirectional<T: ConnectionComposition>(
     requests: RequestBox<'_, NodeRequest<Connection<T>, Connection<T>>>,
     mut receive: <LayerOf<T::Choices> as QuicLayer>::ReceiveStream,
     mut send: <LayerOf<T::Choices> as QuicLayer>::SendStream,
-) {
+) -> bool {
+    use crate::protocol::streams::{Extensions, Layout};
+    let routes = <Extensions<T> as Layout<crate::state::Layer<T>>>::ENABLED;
     match role {
-        Role::Client => closing.fail(ConnectionError::ServerBidirectionalStream),
-        Role::Server => {
+        Role::Client if !routes => {
+            closing.fail(ConnectionError::ServerBidirectionalStream);
+            false
+        }
+        Role::Server | Role::Client => {
             let id = receive.stream_id();
-            if local.rejects(id) {
+            if !routes && local.rejects(id) {
                 receive.stop_sending(ErrorCode::H3_REQUEST_REJECTED);
                 send.reset(ErrorCode::H3_REQUEST_REJECTED);
                 tables.cancel_stream(closing, id);
+                false
             } else {
                 requests.push(NodeRequest::new(
                     KeyAddress::here(),
                     ConnectionAsk::Request { id, receive, send },
                 ));
+                true
             }
         }
     }

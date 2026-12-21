@@ -1,8 +1,9 @@
 use core::fmt;
 
 use hatate_connection::{
-    ConnectionLoan, IsExclusive, RequestStreamRole, error::ConnectionEndedError,
-    quic::BidirectionalStream,
+    ConnectionLoan, IsExclusive, RequestStreamRole,
+    error::ConnectionEndedError,
+    quic::{BidirectionalStream, DatagramLayer as _, ResetStreamAtLayer as _},
 };
 use hatate_connection_datagram::{DatagramSendExt as _, DeferredDatagrams, TakeDatagramsError};
 use hatate_wire::{Role, error_code::ErrorCode};
@@ -98,7 +99,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             ConnectionLoan::Ended(ended) => Err(Refusal::ConnectionEnded(ConnectionEndedError {
                 end: ended.end,
             })),
-            ConnectionLoan::Live(list_pat![sessions, peer, quic, datagrams]) => {
+            ConnectionLoan::Live(list_pat![sessions, peer, datagrams]) => {
                 let role = R::ROLE;
                 if !extended_connect {
                     return Err(Refusal::NotExtendedConnect);
@@ -125,8 +126,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 };
                 let wt_enabled = peer.find::<WtEnabled>().is_some_and(|s| s.enabled());
                 let h3_datagram = peer.find::<H3Datagram>().is_some_and(|s| s.enabled());
-                let max_datagram_frame_size = quic.datagram_frame_limits().peer > 0;
-                let reset_stream_at = quic.peer_advertises_reset_stream_at();
+                let max_datagram_frame_size = sessions.layer.datagram_frame_limits().peer > 0;
+                let reset_stream_at = sessions.layer.peer_advertises_reset_stream_at();
                 match role {
                     Role::Client => {
                         let enable_connect_protocol = peer
@@ -232,7 +233,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
             Ok(handles) => handles,
             Err(source) => {
                 lend_sessions(&connection, |loan| {
-                    if let ConnectionLoan::Live(list_pat![sessions, _, _, _]) = loan {
+                    if let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan {
                         sessions.withdraw(stream);
                     }
                 });

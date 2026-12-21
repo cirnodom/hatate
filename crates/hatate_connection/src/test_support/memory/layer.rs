@@ -1,4 +1,6 @@
 //! The pair of layers of the in-memory connection, and what they share.
+mod admission;
+
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     future::Future,
@@ -14,7 +16,7 @@ use sakuya_var_int::VarInt;
 use super::pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe, lock};
 use crate::quic::{
     BidirectionalStream, DatagramFrameLimits, DatagramLayer, LayerEnd, QuicLayer,
-    ResetStreamAtLayer, SendDatagramError, StreamId,
+    ResetStreamAtLayer, SendDatagramError, StreamDirection, StreamId,
 };
 
 /// The ends of a pair, 0 the client and 1 the server.
@@ -48,14 +50,17 @@ struct World {
     opened_bidirectional: [VecDeque<MemoryBidirectionalStream>; ENDS],
     /// The wakers of the futures accepting bidirectional streams at each end.
     accepting_bidirectional: [Vec<Waker>; ENDS],
-    /// The wakers of the futures waiting to open a bidirectional stream at
-    /// each end.
-    opening_bidirectional: [Vec<Waker>; ENDS],
+    /// Per-operation registrations, shared by opening and merely waiting.
+    credit_waiters: Vec<CreditWaiter>,
+    next_ticket: u64,
+    unidirectional_limit: [Option<u64>; ENDS],
     /// How many bidirectional streams each end opened.
     opened_bidirectional_count: [u64; ENDS],
     /// How many bidirectional streams in all each end may open, if there is
     /// a limit: what the peer allowed with MAX_STREAMS.
     bidirectional_limit: [Option<u64>; ENDS],
+    /// Taken only when this end actually opens a stream.
+    next_write_limit: [Option<usize>; ENDS],
     /// The pipes of the streams opened, which fail when the layer closes.
     pipes: Vec<alloc::sync::Weak<Mutex<Pipe>>>,
     /// What each end may send in a datagram: for `guaranteed` the size of
@@ -74,6 +79,8 @@ struct World {
     receiving_datagrams: [Vec<Waker>; ENDS],
     /// Whether the peer of each end advertised `reset_stream_at`.
     peer_reset_stream_at: [bool; ENDS],
+    /// Local configuration for any peer-initiated bidirectional stream.
+    reliable_replies: [bool; ENDS],
 }
 
 impl Default for World {
@@ -88,9 +95,12 @@ impl Default for World {
             stopping: Default::default(),
             opened_bidirectional: Default::default(),
             accepting_bidirectional: Default::default(),
-            opening_bidirectional: Default::default(),
+            credit_waiters: Vec::new(),
+            next_ticket: 0,
+            unidirectional_limit: Default::default(),
             opened_bidirectional_count: Default::default(),
             bidirectional_limit: Default::default(),
+            next_write_limit: Default::default(),
             pipes: Vec::new(),
             datagram_limits: [DATAGRAM_FRAME_LIMITS; ENDS],
             received_datagrams: Default::default(),
@@ -99,6 +109,7 @@ impl Default for World {
             datagram_send_queue_full: Default::default(),
             receiving_datagrams: Default::default(),
             peer_reset_stream_at: [true; ENDS],
+            reliable_replies: [false; ENDS],
         }
     }
 }
@@ -113,11 +124,63 @@ fn wake(wakers: &mut Vec<Waker>) {
     }
 }
 
+struct CreditWaiter {
+    ticket: u64,
+    end: usize,
+    direction: StreamDirection,
+    waker: Waker,
+}
+
 impl World {
+    fn can_open(&self, end: usize, direction: StreamDirection) -> Result<bool, MemoryLayerError> {
+        if MemoryLayer::over(self, end) {
+            return Err(MemoryLayerError);
+        }
+        let (opened, limit) = match direction {
+            StreamDirection::Unidirectional => {
+                (self.opened_count[end], self.unidirectional_limit[end])
+            }
+            StreamDirection::Bidirectional => (
+                self.opened_bidirectional_count[end],
+                self.bidirectional_limit[end],
+            ),
+        };
+        Ok(limit.is_none_or(|total| opened < total))
+    }
+
+    fn remove_ticket(&mut self, ticket: u64) -> Option<Waker> {
+        let slot = self
+            .credit_waiters
+            .iter()
+            .position(|wait| wait.ticket == ticket)?;
+        Some(self.credit_waiters.swap_remove(slot).waker)
+    }
+
+    fn take_credit_waiters(
+        &mut self,
+        end: usize,
+        direction: Option<StreamDirection>,
+    ) -> Vec<Waker> {
+        self.credit_waiters
+            .extract_if(.., |wait| {
+                wait.end == end && direction.is_none_or(|d| wait.direction == d)
+            })
+            .map(|wait| wait.waker)
+            .collect()
+    }
+
     /// A pipe of a new stream, which fails with the layer when it is closed.
     fn new_pipe(&mut self) -> SharedPipe {
         let pipe = SharedPipe::default();
         self.pipes.push(Arc::downgrade(&pipe));
+        pipe
+    }
+
+    fn new_sending_pipe(&mut self, end: usize) -> SharedPipe {
+        let pipe = self.new_pipe();
+        if let Some(bytes) = self.next_write_limit[end].take() {
+            lock(&pipe).limit_write(end, bytes);
+        }
         pipe
     }
 
@@ -128,25 +191,27 @@ impl World {
             let mut pipe = lock(&pipe);
             pipe.layer_closed = true;
             pipe.wake_reader();
+            pipe.wake_writers();
         }
     }
 
-    fn wake_all(&mut self) {
+    fn take_all(&mut self, mut waiting: Vec<Waker>) -> Vec<Waker> {
         for wakers in self
             .accepting
             .iter_mut()
             .chain(&mut self.ending)
             .chain(&mut self.accepting_bidirectional)
-            .chain(&mut self.opening_bidirectional)
             .chain(&mut self.receiving_datagrams)
         {
-            wake(wakers);
+            waiting.append(wakers);
         }
+        waiting
     }
 }
 
 /// Why a [`MemoryLayer`] accepts or opens no more streams.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, snafu::Snafu)]
+#[snafu(display("the in-memory QUIC layer ended"))]
 pub struct MemoryLayerError;
 
 /// One end of an in-memory QUIC connection. A clone is the same end, which
@@ -183,20 +248,37 @@ impl MemoryLayer {
     pub fn reject_zero_rtt(&self) {
         let mut world = lock(&self.world);
         world.rejected[self.end] = true;
-        world.wake_all();
+        for pipe in world.pipes.iter().filter_map(alloc::sync::Weak::upgrade) {
+            lock(&pipe).reject_limited_writer(self.end);
+        }
+        let waiting = world.take_credit_waiters(self.end, None);
+        let mut waiting = world.take_all(waiting);
+        drop(world);
+        wake(&mut waiting);
     }
 
     /// Has the peer stop, with `code`, the unidirectional streams this end
     /// opens from the one that is number `first` on, counting from 0: a
-    /// write to such a stream fails.
+    /// write to such a stream fails. The same threshold applies separately
+    /// to bidirectional streams when the opener supplies a reliable prefix.
     pub fn stop_streams_opened_from(&self, first: u64, code: ErrorCode) {
         lock(&self.world).stopping[self.end] = Some((first, code));
+    }
+
+    /// Limit writes on the next stream this end opens, in either direction
+    /// class. A pending open does not take this budget. Only the opener's
+    /// sending direction is limited, and its peer can grant more bytes.
+    pub fn limit_next_write(&self, bytes: usize) {
+        lock(&self.world).next_write_limit[self.end] = Some(bytes);
     }
 
     /// Opens a unidirectional stream for the peer to accept, without
     /// waiting, as the peer plays it in a test.
     pub fn open_unidirectional(&self) -> MemorySendStream {
-        open_unidirectional(&mut lock(&self.world), self.end)
+        let mut waiting = Vec::new();
+        let stream = open_unidirectional(&mut lock(&self.world), self.end, &mut waiting);
+        wake(&mut waiting);
+        stream
     }
 
     /// Accepts a unidirectional stream the peer opened, without waiting.
@@ -208,7 +290,10 @@ impl MemoryLayer {
     /// and whatever the limit is, as the peer plays it in a test. The ends
     /// are this end's: the peer's are the ones it accepts.
     pub fn open_bidirectional(&self) -> MemoryBidirectionalStream {
-        open_bidirectional(&mut lock(&self.world), self.end)
+        let mut waiting = Vec::new();
+        let stream = open_bidirectional(&mut lock(&self.world), self.end, &mut waiting);
+        wake(&mut waiting);
+        stream
     }
 
     /// Accepts a bidirectional stream the peer opened, without waiting, as
@@ -223,9 +308,26 @@ impl MemoryLayer {
     ///
     /// [RFC 9000 §4.6]: https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6
     pub fn limit_bidirectional_streams(&self, total: u64) {
+        self.limit_streams(StreamDirection::Bidirectional, total);
+    }
+
+    /// Allows this end to open `total` unidirectional streams in all.
+    /// Manual opens still bypass the limit and count towards the total.
+    pub fn limit_unidirectional_streams(&self, total: u64) {
+        self.limit_streams(StreamDirection::Unidirectional, total);
+    }
+
+    fn limit_streams(&self, direction: StreamDirection, total: u64) {
         let mut world = lock(&self.world);
-        world.bidirectional_limit[self.end] = Some(total);
-        wake(&mut world.opening_bidirectional[self.end]);
+        match direction {
+            StreamDirection::Unidirectional => world.unidirectional_limit[self.end] = Some(total),
+            StreamDirection::Bidirectional => world.bidirectional_limit[self.end] = Some(total),
+        }
+        if world.can_open(self.end, direction) == Ok(true) {
+            let mut waiting = world.take_credit_waiters(self.end, Some(direction));
+            drop(world);
+            wake(&mut waiting);
+        }
     }
 
     /// Sets what this end may send in a datagram, as the peer's
@@ -235,6 +337,11 @@ impl MemoryLayer {
     /// change while it lives: a test sets them before it sends.
     pub fn set_datagram_frame_limits(&self, limits: DatagramFrameLimits) {
         lock(&self.world).datagram_limits[self.end] = limits;
+    }
+
+    /// Models a local responder policy selected before stream creation.
+    pub fn enable_reliable_replies(&self) {
+        lock(&self.world).reliable_replies[self.end] = true;
     }
 
     /// Sets whether the peer of this end advertised `reset_stream_at`
@@ -269,54 +376,58 @@ impl MemoryLayer {
 
 /// Opens a unidirectional stream of `end`, and queues its receiving end for
 /// the peer to accept.
-fn open_unidirectional(world: &mut World, end: usize) -> MemorySendStream {
+fn open_unidirectional(
+    world: &mut World,
+    end: usize,
+    waiting: &mut Vec<Waker>,
+) -> MemorySendStream {
     let count = world.opened_count[end];
     world.opened_count[end] += 1;
     // RFC 9000 §2.1: bit 0 is the initiator (0 client), bit 1 the
     // direction (1 unidirectional); the rest counts.
     let id =
         StreamId::new(VarInt::new(count * 4 + 2 + end as u64).expect("a test opens few streams"));
-    let pipe = world.new_pipe();
+    let pipe = world.new_sending_pipe(end);
     if let Some((from, code)) = world.stopping[end]
         && count >= from
     {
-        lock(&pipe).stopped = Some(code);
+        lock(&pipe).stop(code);
     }
-    world.opened[end].push_back(MemoryReceiveStream {
-        id,
-        pipe: pipe.clone(),
-    });
-    wake(&mut world.accepting[1 - end]);
-    MemorySendStream { id, pipe }
+    world.opened[end].push_back(MemoryReceiveStream::new(id, pipe.clone()));
+    waiting.append(&mut world.accepting[1 - end]);
+    MemorySendStream::new(id, pipe)
 }
 
 /// Opens a bidirectional stream of `end`, and queues the other end's ends for
 /// the peer to accept.
-fn open_bidirectional(world: &mut World, end: usize) -> MemoryBidirectionalStream {
+fn open_bidirectional(
+    world: &mut World,
+    end: usize,
+    waiting: &mut Vec<Waker>,
+) -> MemoryBidirectionalStream {
     let count = world.opened_bidirectional_count[end];
     world.opened_bidirectional_count[end] += 1;
     // RFC 9000 §2.1: bit 0 is the initiator (0 client), bit 1 the direction
     // (0 bidirectional); the rest counts.
     let id = StreamId::new(VarInt::new(count * 4 + end as u64).expect("a test opens few streams"));
-    let to_peer = world.new_pipe();
+    let to_peer = world.new_sending_pipe(end);
+    if let Some((from, code)) = world.stopping[end]
+        && count >= from
+    {
+        lock(&to_peer).stop_on_prefix(code);
+    }
     let from_peer = world.new_pipe();
+    let responder = 1 - end;
+    lock(&from_peer).reset_reply_on_stop =
+        world.reliable_replies[responder] && world.peer_reset_stream_at[responder];
     world.opened_bidirectional[end].push_back(BidirectionalStream {
-        receive: MemoryReceiveStream {
-            id,
-            pipe: to_peer.clone(),
-        },
-        send: MemorySendStream {
-            id,
-            pipe: from_peer.clone(),
-        },
+        receive: MemoryReceiveStream::new(id, to_peer.clone()),
+        send: MemorySendStream::new(id, from_peer.clone()),
     });
-    wake(&mut world.accepting_bidirectional[1 - end]);
+    waiting.append(&mut world.accepting_bidirectional[1 - end]);
     BidirectionalStream {
-        receive: MemoryReceiveStream {
-            id,
-            pipe: from_peer,
-        },
-        send: MemorySendStream { id, pipe: to_peer },
+        receive: MemoryReceiveStream::new(id, from_peer),
+        send: MemorySendStream::new(id, to_peer),
     }
 }
 
@@ -327,35 +438,66 @@ type Step<T> = fn(&mut World, usize) -> Poll<T>;
 /// The list of wakers a [`MemoryLayer`] future waits on.
 type Waiting = fn(&mut World, usize) -> &mut Vec<Waker>;
 
-/// The future of a [`MemoryLayer`] that accepts or opens a stream, or waits
-/// for its end.
-///
-/// It takes what it waits for in the poll that returns it, and nothing before
-/// that, so dropping it loses nothing. Each future has its own waker in the
-/// list of the event it waits for, and an event wakes every waker on the
-/// list, so a future that was woken and is dropped before it was polled
-/// leaves no other waiting.
+/// One token per pending operation, independent of the task polling it.
+struct Registration {
+    layer: MemoryLayer,
+    ticket: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let removed = lock(&self.layer.world).remove_ticket(self.ticket);
+        drop(removed);
+    }
+}
+
+enum Operation<T> {
+    Event {
+        step: Step<T>,
+        waiting: Waiting,
+    },
+    Credit {
+        direction: StreamDirection,
+        ready: fn(&mut World, usize, &mut Vec<Waker>) -> T,
+        ended: fn() -> T,
+        registered: Option<Registration>,
+    },
+}
+
+/// An in-memory operation. A stream is only taken on the poll that returns
+/// it. Waking a waiter never reserves stream credit.
 pub struct MemoryLayerFuture<'a, T> {
     layer: &'a MemoryLayer,
-    step: Step<T>,
-    waiting: Waiting,
+    operation: Operation<T>,
 }
 
 impl<T> Future for MemoryLayerFuture<'_, T> {
     type Output = T;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        let this = &mut *self;
-        let mut world = lock(&this.layer.world);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let this = self.get_mut();
         let end = this.layer.end;
-        let polled = (this.step)(&mut world, end);
-        if polled.is_pending() {
-            let wakers = (this.waiting)(&mut world, end);
-            if !wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
-                wakers.push(cx.waker().clone());
+        match &mut this.operation {
+            Operation::Event { step, waiting } => {
+                let mut world = lock(&this.layer.world);
+                let polled = step(&mut world, end);
+                if polled.is_pending() {
+                    let wakers = waiting(&mut world, end);
+                    if !wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                        wakers.push(cx.waker().clone());
+                    }
+                }
+                polled
             }
+            Operation::Credit {
+                direction,
+                ready,
+                ended,
+                registered,
+            } => this
+                .layer
+                .poll_admission(cx, *direction, registered, *ready, *ended),
         }
-        polled
     }
 }
 
@@ -363,8 +505,23 @@ impl MemoryLayer {
     fn future<T>(&self, step: Step<T>, waiting: Waiting) -> MemoryLayerFuture<'_, T> {
         MemoryLayerFuture {
             layer: self,
-            step,
-            waiting,
+            operation: Operation::Event { step, waiting },
+        }
+    }
+
+    fn credit_future<T>(
+        &self,
+        direction: StreamDirection,
+        ready: fn(&mut World, usize, &mut Vec<Waker>) -> Result<T, MemoryLayerError>,
+    ) -> MemoryLayerFuture<'_, Result<T, MemoryLayerError>> {
+        MemoryLayerFuture {
+            layer: self,
+            operation: Operation::Credit {
+                direction,
+                ready,
+                ended: || Err(MemoryLayerError),
+                registered: None,
+            },
         }
     }
 
@@ -404,16 +561,9 @@ impl QuicLayer for MemoryLayer {
     }
 
     fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
-        // Opening does not wait: the in-memory layer has no limit on these.
-        self.future(
-            |world, end| {
-                if Self::over(world, end) {
-                    return Poll::Ready(Err(MemoryLayerError));
-                }
-                Poll::Ready(Ok(open_unidirectional(world, end)))
-            },
-            |world, end| &mut world.accepting[end],
-        )
+        self.credit_future(StreamDirection::Unidirectional, |world, end, waiting| {
+            Ok(open_unidirectional(world, end, waiting))
+        })
     }
 
     fn accept_bidirectional(&self) -> Self::AcceptBidirectional<'_> {
@@ -432,20 +582,9 @@ impl QuicLayer for MemoryLayer {
     }
 
     fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
-        self.future(
-            |world, end| {
-                if Self::over(world, end) {
-                    return Poll::Ready(Err(MemoryLayerError));
-                }
-                if let Some(limit) = world.bidirectional_limit[end]
-                    && world.opened_bidirectional_count[end] >= limit
-                {
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(open_bidirectional(world, end)))
-            },
-            |world, end| &mut world.opening_bidirectional[end],
-        )
+        self.credit_future(StreamDirection::Bidirectional, |world, end, waiting| {
+            Ok(open_bidirectional(world, end, waiting))
+        })
     }
 
     fn close(&self, code: ErrorCode) {
@@ -454,7 +593,14 @@ impl QuicLayer for MemoryLayer {
             world.closed = Some((self.end, code));
             world.fail_streams();
         }
-        world.wake_all();
+        let waiting = world
+            .credit_waiters
+            .drain(..)
+            .map(|wait| wait.waker)
+            .collect();
+        let mut waiting = world.take_all(waiting);
+        drop(world);
+        wake(&mut waiting);
     }
 
     fn ended(&self) -> Self::Ended<'_> {
@@ -531,5 +677,22 @@ impl DatagramLayer for MemoryLayer {
 impl ResetStreamAtLayer for MemoryLayer {
     fn peer_advertises_reset_stream_at(&self) -> bool {
         lock(&self.world).peer_reset_stream_at[self.end]
+    }
+}
+
+impl crate::quic::PeerResetCode for MemoryLayer {
+    fn reset_code(error: &super::MemoryReadError) -> Option<ErrorCode> {
+        match error {
+            super::MemoryReadError::Reset { code } => Some(*code),
+            _ => None,
+        }
+    }
+}
+impl crate::quic::PeerStopCode<super::MemoryWriteError> for MemoryLayer {
+    fn stop_code(error: &super::MemoryWriteError) -> Option<ErrorCode> {
+        match error {
+            super::MemoryWriteError::Stopped { code } => Some(*code),
+            _ => None,
+        }
     }
 }

@@ -70,10 +70,10 @@ pin_project_lite::pin_project! {
     /// to complete the HTTP exchange. Pin the session for this borrow or
     /// to call [`Self::finish`] or [`Self::abort`] before startup.
     ///
-    /// # Datagrams
+    /// # Data streams and datagrams
     ///
-    /// Clone the handles from [`Self::datagram_sender`] and
-    /// [`Self::datagram_receiver`] before startup to use them in other tasks.
+    /// [`Self::share`] shares the data streams and datagrams with other
+    /// tasks, including while this session is performing the handshake.
     /// All senders may send from declaration. All receivers wait until local
     /// establishment, then share one queue in arrival order. Rejection or
     /// termination before establishment discards early datagrams.
@@ -88,7 +88,8 @@ pin_project_lite::pin_project! {
     /// Pass the established session by value to [`Self::start`], choosing
     /// a [`nitori_sync::Synchronization`]. On failure [`StartSessionError`]
     /// returns the original session. On success [`RunningSession`] supplies
-    /// one driver, one reader and one writer. Keep polling [`SessionDriver`]
+    /// a [`crate::SharedSession`] plus one driver, one reader and one writer
+    /// for CONNECT. Keep polling [`SessionDriver`]
     /// alongside the connection driver. The reader and writer can run in
     /// separate tasks, each handling one capsule at a time.
     ///
@@ -399,6 +400,13 @@ pub enum SessionState {
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
+    pub(crate) fn address(&self) -> crate::streams::SessionAddress<S> {
+        crate::streams::SessionAddress {
+            connection: self.reader.connection_handle().clone(),
+            session: self.id(),
+        }
+    }
+
     /// The session ID: the identifier of the CONNECT stream ([draft §4]).
     ///
     /// [draft §4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4
@@ -424,7 +432,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         }
         let stream = self.id();
         let unavailable = lend_sessions(self.reader.connection_handle(), |loan| match loan {
-            ConnectionLoan::Live(list_pat![sessions, _, _, _]) => {
+            ConnectionLoan::Live(list_pat![sessions, _, _]) => {
                 sessions.state(stream) != SessionState::Rejected
             }
             ConnectionLoan::Ended(ended) => {
@@ -551,7 +559,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
 /// Close both datagram directions and erase the session in one connection
 /// operation. A CONNECT writer can still have a final frame to send.
 fn forget<S: WebTransportConnection>(delivery: &DeferredDatagrams<S>, stream: StreamId) {
-    delivery.with::<WebTransportSessions, WebTransportSessionsRemains, _>(
+    delivery.with::<WebTransportSessions<hatate_connection::LayerOf<S::Choices>>, WebTransportSessionsRemains, _>(
         WebTransportAuthority::grant(),
         WebTransportAuthority::grant(),
         |loan| match loan {

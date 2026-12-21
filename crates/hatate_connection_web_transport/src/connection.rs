@@ -1,12 +1,10 @@
 //! What the sessions of the application reach of their connection: the
-//! session kept on the connection node, the peer's SETTINGS, the layer and HTTP datagrams,
+//! session kept on the connection node, the peer's SETTINGS and datagram state,
 //! lent through [`ConnectionHandle::lend_connection_with`]
 //! ([`WebTransportConnection`]).
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, LayerOf,
-    driver_declarations::{PeerSide, Quic},
-    protocol::FindPartKept,
-    quic::ResetStreamAtLayer,
+    driver_declarations::PeerSide, protocol::FindPartKept, quic::WtLayer,
 };
 use hatate_connection_datagram::{
     DatagramConnection, DeliveryNeeds, driver_declarations::StreamDatagrams,
@@ -24,9 +22,8 @@ use crate::sessions::{WebTransportAuthority, WebTransportSessions, WebTransportS
 /// `T`, together. Not stable.
 #[doc(hidden)]
 pub type SessionNeeds<T> = List![
-    Mut<WebTransportSessions>,
+    Mut<WebTransportSessions<LayerOf<<T as ConnectionComposition>::Choices>>>,
     Ref<PeerSide<T>>,
-    Ref<Quic<LayerOf<<T as ConnectionComposition>::Choices>>>,
     Ref<StreamDatagrams<LayerOf<<T as ConnectionComposition>::Choices>>>
 ];
 
@@ -37,7 +34,7 @@ pub type SessionNeeds<T> = List![
 #[doc(hidden)]
 pub trait WebTransportConnection:
     DatagramConnection<
-        Choices: ConnectionChoices<Layer: ResetStreamAtLayer>,
+        Choices: ConnectionChoices<Layer: WtLayer>,
         Composition: ConnectionComposition<
             Protocol: FindPartKept<Self::Composition, crate::Part>,
             Driver: Lend<
@@ -45,7 +42,7 @@ pub trait WebTransportConnection:
                 SessionNeeds<Self::Composition>,
             > + Lend<
                 RootOf<<Self::Composition as ConnectionComposition>::Driver>,
-                DeliveryNeeds<Self::Composition, WebTransportSessions>,
+                DeliveryNeeds<Self::Composition, WebTransportSessions<LayerOf<Self::Choices>>>,
             >,
         >,
     >
@@ -54,19 +51,19 @@ pub trait WebTransportConnection:
 
 impl<S> WebTransportConnection for S
 where
-    S: DatagramConnection<Choices: ConnectionChoices<Layer: ResetStreamAtLayer>>,
+    S: DatagramConnection<Choices: ConnectionChoices<Layer: WtLayer>>,
     <S::Composition as ConnectionComposition>::Protocol: FindPartKept<S::Composition, crate::Part>,
     <S::Composition as ConnectionComposition>::Driver: Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
             SessionNeeds<S::Composition>,
         > + Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
-            DeliveryNeeds<S::Composition, WebTransportSessions>,
+            DeliveryNeeds<S::Composition, WebTransportSessions<LayerOf<S::Choices>>>,
         >,
 {
 }
 
-/// Borrows the WebTransport sessions and peer/layer state from `connection`,
+/// Borrows the WebTransport sessions and peer/datagram state from `connection`,
 /// or the outside [`WebTransportSessionsRemains`] once the tree has been
 /// dropped.
 pub(crate) fn lend_sessions<S: WebTransportConnection, R>(
@@ -81,7 +78,7 @@ pub(crate) fn lend_sessions<S: WebTransportConnection, R>(
     ) -> R,
 ) -> R {
     connection.lend_connection_with::<SessionNeeds<S::Composition>, WebTransportSessionsRemains, _>(
-        list![WebTransportAuthority::grant(), (), (), ()],
+        list![WebTransportAuthority::grant(), (), ()],
         WebTransportAuthority::grant(),
         op,
     )

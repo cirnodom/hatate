@@ -1,13 +1,15 @@
 //! WebTransport over HTTP/3 ([draft-ietf-webtrans-http3-17]) provides
-//! connection settings and sessions on extended CONNECT requests.
+//! sessions, data streams, datagrams and capsules on extended CONNECT requests.
 //!
 //! Select [`Part`] after extended CONNECT
 //! ([`hatate_connection_extended_connect::Part`]) and include HTTP Datagrams
 //! ([`hatate_connection_datagram::Part`]) in the same composition. Supply
-//! [`Settings`] for the WebTransport part. The QUIC layer must support
-//! datagrams ([`DatagramLayer`]) and report whether the peer accepts
-//! RESET_STREAM_AT frames ([`ResetStreamAtLayer`]). Both endpoints need
-//! extended CONNECT, HTTP and QUIC datagrams, and the `reset_stream_at`
+//! [`Config`] for the WebTransport part. Its [`Settings`] go on the wire.
+//! [`EarlyStreams`] limits buffering on the local connection.
+//! The transport must implement [`hatate_connection::quic::WtLayer`],
+//! including datagrams, shared stream ends, reliable resets and confirmation
+//! of the sending direction. Both endpoints need extended CONNECT, HTTP
+//! and QUIC datagrams, and the `reset_stream_at`
 //! transport parameter ([draft §3.1]).
 //!
 //! ```
@@ -39,7 +41,7 @@
 //!         (),
 //!         hatate_connection_extended_connect::Settings::default(),
 //!         hatate_connection_datagram::Config::default(),
-//!         hatate_connection_web_transport::Settings::default(),
+//!         hatate_connection_web_transport::Config::default(),
 //!     ],
 //! );
 //! ```
@@ -61,13 +63,57 @@
 //! Exchange one response head at a time with [`Session::write_response`]
 //! on the server and [`Session::read_response`] on the client. Only a
 //! rejected session lends the HTTP stream through [`Session::connect_stream`].
-//! Keep the session movable on the success path. Clone any datagram handles
-//! you need before passing the established session to [`Session::start`].
+//! Keep the session movable on the success path. Use [`Session::share`] to
+//! give a business task a [`SharedSession`] without sharing the handshake.
+//!
+//! # Data streams
+//!
+//! An application can open streams and send datagrams from declaration.
+//! The peer may refuse early streams or drop early datagrams ([draft §4.6]).
+//! Incoming streams, datagrams and replies on locally opened streams wait
+//! for the local endpoint to establish the session. Advance the handshake
+//! concurrently or before waiting for any of them.
+//!
+//! Opening uses stream credit. The transport's
+//! [`WriteReliablePrefix`](hatate_connection::quic::WriteReliablePrefix)
+//! operation handles the initial write independently of application data.
+//! Use [`SharedSession::open_bidirectional_with`] or
+//! [`SharedSession::open_unidirectional_with`] to supply its options.
+//! The peer's initiating direction has a [`Receive::header`]. The reply
+//! direction starts at the first application byte.
+//!
+//! ```
+//! # use std::{cell::RefCell, rc::Rc};
+//! # use hatate_connection::{Http, LayerChoices, ConnectionDriver, test_support::MemoryLayer};
+//! # struct Mine;
+//! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [
+//! #     Http, hatate_connection_extended_connect::Part,
+//! #     hatate_connection_datagram::Part, hatate_connection_web_transport::Part,
+//! # ]);
+//! # type Connection = Rc<RefCell<ConnectionDriver<Mine>>>;
+//! use hatate_connection_web_transport::{Commitment, SharedSession};
+//! use nitori_io::prelude::*;
+//!
+//! // Run this task alongside both drivers.
+//! async fn send_one(session: SharedSession<Connection>)
+//!     -> Result<Commitment, Box<dyn std::error::Error>>
+//! {
+//!     let mut stream = session.open_unidirectional().await?;
+//!     stream.write_all_unpin(&b"hello"[..], ()).await?;
+//!     stream.finish()?;
+//!     Ok(stream.all_data_committed().await?)
+//! }
+//! ```
+//!
+//! The application can also drop a finished writer without waiting for
+//! confirmation. The connection driver takes over that wait. A reliable
+//! reset leaves the transport responsible for the required prefix.
 //!
 //! # Running a session
 //!
 //! Choose a [`nitori_sync::Synchronization`] when starting the session.
-//! [`RunningSession`] gives the application a driver, a reader and a writer.
+//! [`RunningSession`] gives the application a cloneable session for streams
+//! and datagrams, and a driver, a reader and a writer for CONNECT.
 //! Poll [`SessionDriver`] to completion alongside the HTTP/3 connection
 //! driver, even between application calls. It returns a [`SessionEnd`].
 //!
@@ -85,11 +131,10 @@
 //! [draft-ietf-webtrans-http3-17]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17
 //! [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
 //! [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+//! [draft §4.6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.6
 //! [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
 //! [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
 //! [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
-//! [`DatagramLayer`]: hatate_connection::quic::DatagramLayer
-//! [`ResetStreamAtLayer`]: hatate_connection::quic::ResetStreamAtLayer
 #![no_std]
 #![forbid(unsafe_code)]
 #![feature(impl_trait_in_assoc_type)]
@@ -100,16 +145,21 @@
     clippy::alloc_instead_of_core
 )]
 
+extern crate alloc;
+mod arrivals;
+mod streams;
+pub use hatate_connection::quic::StreamDirection;
+pub use streams::opening::{OpenError, SharedUnidirectionalStreamError, StreamAccessError};
+pub use streams::{
+    AwaitCommitError, Commitment, Receive, ResetError, Send, SharedSession, StreamError,
+    StreamsEndedError,
+};
 mod connection;
 mod driver;
 mod session;
 mod sessions;
 
-use hatate_connection::{
-    ConnectionChoices, LayerOf,
-    protocol::PartStart,
-    quic::{DatagramLayer, ResetStreamAtLayer},
-};
+use hatate_connection::{ConnectionChoices, LayerOf, protocol::PartStart, quic::WtLayer};
 use hatate_wire::{
     Role,
     settings::{
@@ -164,7 +214,7 @@ pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 /// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
 ///
 /// fn forge(handle: &ConnectionHandle<Shared>) {
-///     handle.lend_connection_with::<Mut<WebTransportSessions>, WebTransportSessionsRemains, _>(
+///     handle.lend_connection_with::<Mut<WebTransportSessions<MemoryLayer>>, WebTransportSessionsRemains, _>(
 ///         WebTransportAuthority(()),
 ///         WebTransportAuthority(()),
 ///         |_| (),
@@ -262,7 +312,7 @@ pub use crate::__web_transport_part_entry as Part;
 /// use wt::driver_declarations::WebTransportSessions;
 /// use nitori_driver::{need::Mut, nitori_hetero::List};
 /// fn borrow(driver: &mut ConnectionDriver<Host>) {
-///     driver.lend::<List![Mut<WebTransportSessions>, Mut<WebTransportSessions>], _>(|_| ());
+///     driver.lend::<List![Mut<WebTransportSessions<MemoryLayer>>, Mut<WebTransportSessions<MemoryLayer>>], _>(|_| ());
 /// }
 /// ```
 ///
@@ -279,8 +329,14 @@ pub use crate::__web_transport_part_entry as Part;
 /// ```
 #[doc(hidden)]
 pub mod driver_declarations {
+    #[nitori_driver::reexport_declarations(CallKind)]
+    pub use crate::driver::DriveStreams;
+    #[nitori_driver::reexport_declarations(Reaction)]
+    pub use crate::driver::RetireRequest;
     #[nitori_driver::reexport_declarations(part)]
     pub use crate::driver::WebTransportDriverPart;
+    #[nitori_driver::reexport_declarations(Reaction)]
+    pub use crate::driver::WhenReady;
     #[nitori_driver::reexport_declarations(Build, Component, from = crate::driver)]
     pub use crate::sessions::WebTransportSessions;
 }
@@ -295,7 +351,7 @@ pub mod driver_declarations {
 impl<C: ConnectionChoices>
     hatate_connection::protocol::Part<C, hatate_connection_extended_connect::Part> for Part
 where
-    LayerOf<C>: DatagramLayer + ResetStreamAtLayer,
+    LayerOf<C>: WtLayer,
 {
     type Output = hatate_connection_extended_connect::Part;
 }
@@ -320,6 +376,48 @@ impl Default for Settings {
     }
 }
 
+/// Parameters for WebTransport. Only the settings travel on the wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Config {
+    /// The local endpoint's HTTP/3 settings.
+    pub settings: Settings,
+    /// The connection-wide limit before establishment.
+    pub early: EarlyStreams,
+}
+
+/// Limits on peer streams received before local establishment (draft §4.6).
+/// Both directions share one allowance, including arrivals that precede
+/// the CONNECT request. Establishing a session immediately releases its
+/// entries. The default is four streams, refusing new arrivals at the limit.
+/// HTTP datagrams have a separate allowance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EarlyStreams {
+    /// Count unidirectional and bidirectional streams together.
+    /// Zero rejects all streams received before establishment.
+    pub limit: usize,
+    /// At the limit, allow a declared session to displace the oldest stream
+    /// that has no corresponding session yet. Otherwise refuse the new arrival.
+    pub prefer_declared: bool,
+}
+
+impl Default for EarlyStreams {
+    fn default() -> Self {
+        Self {
+            limit: 4,
+            prefer_declared: false,
+        }
+    }
+}
+
+impl hatate_connection::protocol::DivideLocal<Settings, EarlyStreams> for Config {
+    fn divide_local(self) -> hatate_connection::protocol::DividedLocal<Settings, EarlyStreams> {
+        hatate_connection::protocol::DividedLocal {
+            settings: self.settings,
+            driver_args: self.early,
+        }
+    }
+}
+
 /// Both roles fill the slot of SETTINGS_WT_ENABLED from
 /// [`Settings::wt_enabled`]: a server to say that it supports WebTransport
 /// ([draft §3.1]), and a client to name the version of the draft it uses
@@ -329,7 +427,9 @@ impl Default for Settings {
 /// [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 impl PartStart for Part {
     type Wire = hatate_wire_web_transport::Part;
-    type Local = Settings;
+    type Local = Config;
+    type SettingsLocal = Settings;
+    type DriverArgs = EarlyStreams;
     fn local_slots(
         local: Settings,
         _role: Role,

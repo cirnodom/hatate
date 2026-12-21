@@ -89,6 +89,7 @@ pub use request_writer::{
     FinishRequestStreamError, RequestStreamWriter, WriteDataFrame, WriteRequestStreamError, frame,
 };
 pub use shared::{SharedConnection, SharedConnectionDriver};
+pub use state::{PeerControl, ReceivedControlId, ReceivedSettings};
 
 /// The declarations of the driver of a connection, for what
 /// [`composition!`] writes and for the driver parts of extensions: the node
@@ -113,7 +114,10 @@ pub mod driver_declarations {
         ConnectionComposition, LayerOf,
         clock::StoppedClock,
         composition::{CoreNeeds, DriverComposition},
-        protocol::PartDriverArgs,
+        protocol::{
+            PartDriverArgs,
+            streams::{NotRequest, StreamReady},
+        },
         quic::StreamId,
         structure::{
             Connection, ConnectionStart, PeerStart, PeerUnidirectional, RequestStart,

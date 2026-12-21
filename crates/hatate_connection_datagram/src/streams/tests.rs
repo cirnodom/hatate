@@ -69,7 +69,7 @@ fn datagram(quarter: u8, payload: &[u8]) -> Bytes {
 
 fn receive(datagrams: &mut Datagrams, quarter: u8, payload: &[u8]) {
     datagrams
-        .received(datagram(quarter, payload), |_| false)
+        .received(datagram(quarter, payload), |_| super::Admission::Unseen)
         .unwrap();
 }
 
@@ -203,7 +203,7 @@ fn without_the_setting_sent_every_datagram_is_dropped() {
     // A datagram that cannot be read is still an error.
     assert!(
         datagrams
-            .received(Bytes::from_static(&[0x40]), |_| false)
+            .received(Bytes::from_static(&[0x40]), |_| super::Admission::Unseen)
             .is_err()
     );
 }
@@ -212,16 +212,22 @@ fn without_the_setting_sent_every_datagram_is_dropped() {
 fn a_datagram_that_cannot_be_read_is_an_error() {
     let mut datagrams = default_kept();
     // Too short for its Quarter Stream ID.
-    assert!(datagrams.received(Bytes::new(), |_| false).is_err());
     assert!(
         datagrams
-            .received(Bytes::from_static(&[0x40]), |_| false)
+            .received(Bytes::new(), |_| super::Admission::Unseen)
+            .is_err()
+    );
+    assert!(
+        datagrams
+            .received(Bytes::from_static(&[0x40]), |_| super::Admission::Unseen)
             .is_err()
     );
     // 2^60, one over the largest Quarter Stream ID.
     assert!(
         datagrams
-            .received(Bytes::from_static(&[0xd0, 0, 0, 0, 0, 0, 0, 0]), |_| false)
+            .received(Bytes::from_static(&[0xd0, 0, 0, 0, 0, 0, 0, 0]), |_| {
+                super::Admission::Unseen
+            })
             .is_err()
     );
     // 2^60 − 1 is read.
@@ -229,7 +235,7 @@ fn a_datagram_that_cannot_be_read_is_an_error() {
         datagrams
             .received(
                 Bytes::from_static(&[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
-                |_| false
+                |_| super::Admission::Unseen
             )
             .is_ok()
     );
@@ -344,7 +350,13 @@ fn a_datagram_of_a_stream_waiting_to_be_accepted_waits_unclaimed() {
     datagrams.declare(stream(2)).unwrap();
     // The stream 1 waits in the queue of requests, behind the stream 2.
     datagrams
-        .received(datagram(1, b"a"), |waiting| waiting == stream(1))
+        .received(datagram(1, b"a"), |waiting| {
+            if waiting == stream(1) {
+                super::Admission::Pending
+            } else {
+                super::Admission::Unseen
+            }
+        })
         .unwrap();
     assert_eq!(datagrams.unclaimed(), (vec![stream(1)], 1));
     datagrams.delivered(stream(1));
@@ -352,7 +364,13 @@ fn a_datagram_of_a_stream_waiting_to_be_accepted_waits_unclaimed() {
     assert_eq!(payloads(&datagrams, 1), [b"a".to_vec()]);
     // One that does not wait is dropped.
     datagrams
-        .received(datagram(0, b"b"), |waiting| waiting == stream(1))
+        .received(datagram(0, b"b"), |waiting| {
+            if waiting == stream(1) {
+                super::Admission::Pending
+            } else {
+                super::Admission::Unseen
+            }
+        })
         .unwrap();
     assert_eq!(datagrams.unclaimed(), (Vec::new(), 0));
 }
@@ -539,7 +557,13 @@ fn undecided_an_eviction_remembers_only_dispatched_requests_until_acceptance() {
     let mut datagrams = kept(bounds(1, 1), bounds(1, 1));
     for quarter in 0..32 {
         datagrams
-            .received(datagram(quarter, b"aa"), |id| id == stream(7))
+            .received(datagram(quarter, b"aa"), |id| {
+                if id == stream(7) {
+                    super::Admission::Pending
+                } else {
+                    super::Admission::Unseen
+                }
+            })
             .unwrap();
     }
     assert_eq!(datagrams.lost_before_accept.len(), 1);

@@ -47,8 +47,19 @@ impl MapOptions<Marks> for WriteMarks {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct Marks(Vec<usize>);
+
+thread_local! {
+    static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Clone for Marks {
+    fn clone(&self) -> Self {
+        COPIES.set(COPIES.get() + 1);
+        Self(self.0.clone())
+    }
+}
 
 impl Combine for Marks {
     fn combine(mut self, next: Self) -> Self {
@@ -463,6 +474,33 @@ fn a_short_write_reports_progress_in_the_incomplete_field() {
 }
 
 #[test]
+fn dispatch_moves_the_original_type_metadata_to_the_claiming_part() {
+    use hatate_wire::stream::codec::DispatchedUnidirectionalStream as Routed;
+    let raw = [0x80, 0, 0, 0x54, 0x40, 0, b'p'];
+    COPIES.set(0);
+    let full = ur!(Parts, CU, &raw).unwrap();
+    assert_eq!(full.type_metadata().0, [0, 1, 2, 3]);
+    assert_eq!(COPIES.replace(0), 1);
+
+    let routed =
+        run(<Routed<Parts, CU, _, Marks> as DecodeFrom<_, OnReceiver>>::decode_from(source(&raw)))
+            .unwrap();
+    let ReceivedStream::Known(known) = routed else {
+        panic!("expected a WebTransport stream")
+    };
+    assert_eq!(known.width(), VarIntWidth::Four);
+    let stream = second(known.transpose()).into_stream();
+    assert_eq!(stream.header().signal.value.get().value(), STREAM);
+    let parts = stream.into_parts();
+    assert_eq!(parts.header.signal.value.width(), VarIntWidth::Four);
+    assert_eq!(parts.header.signal.metadata.0, [0, 1, 2, 3]);
+    assert_eq!(parts.header.session.value.width(), VarIntWidth::Two);
+    assert_eq!(parts.header.session.metadata.0, [4, 5]);
+    assert_eq!(parts.io.rest(), b"p");
+    assert_eq!(COPIES.get(), 0);
+}
+
+#[test]
 fn an_unknown_unidirectional_stream_retains_its_type_and_untouched_body() {
     use nitori_codec::staged::MapIo as _;
     let raw = [0x40, 0x55, b'?'];
@@ -474,6 +512,21 @@ fn an_unknown_unidirectional_stream_retains_its_type_and_untouched_body() {
     };
     assert_eq!(other.value().get(), 0x55);
     let _ = other.map_io(|io| assert_eq!(io.rest(), b"?"));
+
+    use hatate_wire::stream::codec::DispatchedUnidirectionalStream as Routed;
+    COPIES.set(0);
+    let routed =
+        run(<Routed<Parts, SU, _, Marks> as DecodeFrom<_, OnReceiver>>::decode_from(source(&raw)))
+            .unwrap();
+    let ReceivedStream::Unknown(other) = routed else {
+        panic!("dispatch claimed an unknown type")
+    };
+    assert_eq!(other.width(), VarIntWidth::Two);
+    assert_eq!(other.type_metadata().0, [0, 1]);
+    let other = other.into_stream();
+    assert_eq!(other.value().get(), 0x55);
+    let _ = other.map_io(|io| assert_eq!(io.rest(), b"?"));
+    assert_eq!(COPIES.get(), 0);
 }
 
 #[test]
