@@ -144,6 +144,54 @@ fn error_codes_round_trip_at_group_edges_and_their_holes_do_not() {
 }
 
 #[test]
+fn a_wide_session_id_counts_only_on_the_initiating_half_of_a_reset_stream() {
+    let (client, server) = default_pair();
+    let _earlier = (0..16)
+        .map(|_| client.layer.open_bidirectional())
+        .collect::<Vec<_>>();
+    let sessions = establish(&client, &server, "/wide-reset");
+    assert_eq!(sessions.client_session.id().get().get(), 64);
+    let mut local = complete(&[&client], sessions.client_session.open_bidirectional()).unwrap();
+    let peer = server.layer.accept_bidirectional().unwrap();
+    let one = VarInt::from_u32(1);
+    let code = StreamErrorCode::new(30);
+    complete(
+        &[&client],
+        Pin::new(&mut local.send).write_all(b"abc".as_slice(), ()),
+    )
+    .unwrap();
+    local.send.reset_at(code, one).unwrap();
+    let prefix = peer.receive.read_available();
+    assert_eq!(prefix, [0x40, 0x41, 0x40, 0x40, b'a']);
+    assert_eq!(peer.receive.reliable_size(), Some(VarInt::from_u32(5)));
+
+    // Give those exact bytes to the server on another stream. Its own
+    // sending direction starts at the first application byte.
+    let raw = client.layer.open_bidirectional();
+    raw.send.write(&prefix);
+    let mut remote = complete(
+        &[&client, &server],
+        sessions.server_session.accept_bidirectional(),
+    )
+    .unwrap();
+    let first = complete(
+        &[&client, &server],
+        remote.receive.read_chunk_unpin(NonZeroUsize::MIN),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.chunk.as_ref(), b"a");
+    complete(
+        &[&client, &server],
+        Pin::new(&mut remote.send).write_all(b"reply".as_slice(), ()),
+    )
+    .unwrap();
+    remote.send.reset_at(code, one).unwrap();
+    assert_eq!(raw.receive.reliable_size(), Some(one));
+    assert_eq!(raw.receive.read_available(), b"r");
+}
+
+#[test]
 fn a_nonzero_session_id_with_a_wider_encoding_survives_every_split() {
     let (c, s) = default_pair();
     // Delay the first sixteen lower-ID streams. Only the actual CONNECT

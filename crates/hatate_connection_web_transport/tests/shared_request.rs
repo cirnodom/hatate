@@ -404,6 +404,61 @@ fn a_datagram_abort_stops_reads_of_a_borrowed_data_payload() {
 }
 
 #[test]
+fn a_waiting_frame_payload_checks_the_abort_before_consuming_new_bytes() {
+    use hatate_connection::{Data, ReadRequestStreamError, quic::DatagramLayer as _};
+    use hatate_wire::frame::payload::PayloadError;
+    use hatate_wire_datagram::H3_DATAGRAM_ERROR;
+    use nitori_io::prelude::*;
+    use std::{num::NonZeroUsize, pin::pin, sync::Arc, task::Poll};
+
+    let (client, server) = default_pair();
+    let mut streams = request_streams(&client, &server, get());
+    let rx = streams.server.receive.datagram_receiver().unwrap();
+    assert_eq!(streams.client.send.id().get().get(), 0);
+    let peer = streams.client.send.into_send_stream();
+    // A DATA header with one byte outstanding.
+    peer.write(&[0, 1]);
+    let Some(RequestStreamFrame::Data(Data(mut payload))) = complete(
+        &[&client, &server],
+        streams.server.receive.next_frame::<RequestStreamFrame<_>>(),
+    )
+    .unwrap() else {
+        panic!("expected a DATA payload");
+    };
+    {
+        let wake = Arc::new(common::Signal::default());
+        let mut read = pin!(payload.read_chunk_unpin(NonZeroUsize::MIN));
+        assert!(wake.poll(read.as_mut()).is_pending());
+        rx.declare(DatagramDeclaration::WithoutSemantics).unwrap();
+        client
+            .layer
+            .send_datagram(Bytes::from_static(b"\x00late"))
+            .unwrap();
+        settle(&client, &server);
+
+        // The transport supplies the wakeup. The pending call must see the
+        // abort before it can return the now available byte.
+        peer.write(b"x");
+        assert!(wake.take());
+        assert!(matches!(
+            wake.poll(read.as_mut()),
+            Poll::Ready(Err(PayloadError::Host {
+                source: ReadRequestStreamError::DatagramWithoutSemantics
+            }))
+        ));
+    }
+    assert_eq!(payload.remaining(), 1);
+    assert_eq!(peer.stopped(), Some(H3_DATAGRAM_ERROR));
+    assert!(matches!(
+        complete(
+            &[&client, &server],
+            streams.server.receive.next_frame::<RequestStreamFrame<_>>()
+        ),
+        Err(ReadRequestStreamError::Failed)
+    ));
+}
+
+#[test]
 fn a_partial_data_header_cannot_delay_a_new_abort_on_either_read_path() {
     use common::poll;
     use hatate_connection::{ReadRequestStreamError, quic::DatagramLayer as _};

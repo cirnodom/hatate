@@ -136,19 +136,19 @@ fn invalid_session_ids_close_the_connection_on_every_class() {
 
 #[test]
 fn misplaced_signal_after_a_reserved_frame_is_rejected_without_reading_a_length() {
+    let bytes = [0x21, 0, 0x40, 0x41, 0];
     for server in [false, true] {
-        let (c, s) = default_pair();
-        settle(&c, &s);
-        let peer = if server { &s } else { &c };
-        peer.layer
-            .open_bidirectional()
-            .send
-            .write(&[0x21, 0, 0x40, 0x41]);
-        settle(&c, &s);
-        assert_eq!(
-            peer.layer.closed(),
-            Some((false, ErrorCode::H3_FRAME_UNEXPECTED))
-        );
+        for input in [&bytes[..4], &bytes[..]] {
+            let (c, s) = default_pair();
+            settle(&c, &s);
+            let peer = if server { &s } else { &c };
+            peer.layer.open_bidirectional().send.write(input);
+            settle(&c, &s);
+            assert_eq!(
+                peer.layer.closed(),
+                Some((false, ErrorCode::H3_FRAME_UNEXPECTED))
+            );
+        }
     }
 }
 

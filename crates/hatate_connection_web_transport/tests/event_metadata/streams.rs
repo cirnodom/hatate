@@ -91,3 +91,52 @@ fn the_reply_has_no_header_and_keeps_its_first_byte_at_zero() {
     assert!(opened.receive.header().is_none());
     check_payload(&rig.driver, &mut opened.receive, 0);
 }
+
+#[test]
+fn a_bidirectional_stream_exchanges_bytes_while_a_capsule_type_is_incomplete() {
+    use hatate_connection::quic::SendStream as _;
+
+    let mut rig = Rig::new();
+    // Only the first half of the four-byte WT_DRAIN_SESSION type.
+    let first = rig.send(&[0x80, 0]);
+    {
+        let mut event = pin!(drive(
+            &mut rig.session.driver,
+            rig.session.reader.next_event()
+        ));
+        let ready = std::sync::Arc::new(common::Signal::default());
+        assert!(ready.poll(event.as_mut()).is_pending());
+
+        let peer = rig.peer.open_bidirectional();
+        peer.send.write(&[0x40, 0x41, 0, b'a', b'b', b'c']);
+        let mut stream = complete(&rig.driver, rig.streams.accept_bidirectional()).unwrap();
+        assert_eq!(stream.receive.id(), peer.send.stream_id());
+        check_payload(&rig.driver, &mut stream.receive, 3);
+        complete(&rig.driver, stream.send.write_all_unpin(&b"reply"[..], ())).unwrap();
+        assert_eq!(peer.receive.read_available(), b"reply");
+        assert!(ready.poll(event.as_mut()).is_pending());
+
+        // Complete the type and its zero Length in a separate DATA frame.
+        ready.take();
+        let rest = data_frame(&[0x78, 0xae, 0]);
+        let second = rig.sent + rest.len() - 3;
+        rig.stream.send.write(&rest);
+        assert!(ready.take());
+        let Poll::Ready(Ok(SessionEvent::DrainRequested(header))) = ready.poll(event.as_mut())
+        else {
+            panic!("the original wait must deliver the drain request")
+        };
+        assert_eq!(header.capsule_type.metadata.bytes, [0x80, 0, 0x78, 0xae]);
+        assert_eq!(
+            header.capsule_type.metadata.offsets,
+            [first.start, first.start + 1, second, second + 1]
+        );
+        assert_eq!(header.length.metadata.offsets, [second + 2]);
+        rig.sent += rest.len();
+    }
+    rig.stream.send.end();
+    assert!(matches!(
+        rig.event(),
+        SessionEvent::Closed(ReceivedClose::Fin)
+    ));
+}
