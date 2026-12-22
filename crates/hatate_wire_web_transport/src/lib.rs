@@ -40,6 +40,7 @@
 )]
 
 use hatate_wire::{
+    Role,
     error_code::ErrorCode,
     frame::{
         codec::UnexpectedFrameTypeError,
@@ -160,17 +161,23 @@ impl KeyedSetting for WtEnabled {
     fn value(&self) -> VarIntField<VarInt> {
         self.value
     }
+
+    /// The setting has no meaning when a client sends it, and a server
+    /// ignores it ([draft §3.1]).
+    ///
+    /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
+    fn is_ignored_from(sender: Role) -> bool {
+        sender == Role::Client
+    }
 }
 
 /// A SETTINGS_WT_ENABLED value other than 0 or 1.
 ///
-/// The draft requires the value to be 0 or 1 ([draft §3.1]) and says nothing
-/// of a receiver that gets another; this crate rejects it as a connection
-/// error of type H3_SETTINGS_ERROR, which RFC 9114 defines for a SETTINGS
-/// frame whose contents are invalid ([RFC 9114 §8.1]).
+/// A client that receives a value above 1 treats it as a connection error of
+/// type H3_SETTINGS_ERROR ([draft §3.1]). A server ignores the setting, so it
+/// does not check the value ([`KeyedSetting::is_ignored_from`]).
 ///
 /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
-/// [RFC 9114 §8.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(display("SETTINGS_WT_ENABLED is {} rather than 0 or 1", value.get()))]
 pub struct WtEnabledValueError {

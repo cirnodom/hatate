@@ -7,7 +7,11 @@ use hatate_wire::{
         Frame, GoawayFrameType, GoawayId, Http3FrameType, MaxPushIdFrameType, PushId,
         SettingsFrameType,
     },
-    settings::{Setting, codec::SettingParameter, set::Settings},
+    settings::{
+        Setting,
+        codec::SettingParameter,
+        set::{SettingList as WireSettings, Settings},
+    },
     stream::http3::ControlStream,
 };
 use hatate_wire_qpack::QpackMaxTableCapacity;
@@ -70,6 +74,10 @@ where
         >,
 {
     let mut settings = Settings::<SettingList<T>>::new();
+    let sender = match role {
+        Role::Client => Role::Server,
+        Role::Server => Role::Client,
+    };
     let mut original;
     {
         let mut frame = stream.frame();
@@ -85,6 +93,9 @@ where
                 .map_err(|error| ConnectionError::ControlStream {
                     code: code_or_closed(&error),
                 })?;
+            if <SettingList<T> as WireSettings>::ignores(parameter.identifier.value.get(), sender) {
+                continue;
+            }
             let found = settings
                 .insert(SettingParameter {
                     identifier: Value {

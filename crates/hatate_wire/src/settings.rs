@@ -11,11 +11,13 @@
 //! value, and an identifier that a type has already taken in the frame is a
 //! connection error of type H3_SETTINGS_ERROR. An identifier that no type
 //! claims is handed to the caller as [`Setting::Unknown`], to be ignored
-//! ([RFC 9114 §9]), and is not kept.
+//! ([RFC 9114 §9]), and is not kept. A setting that means nothing when the
+//! peer's role sends it is ignored in the same way, by an endpoint that asks
+//! [`set::SettingList::ignores`] first.
 //!
 //! [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
-use crate::registry::ClaimedValues;
+use crate::{Role, registry::ClaimedValues};
 use core::error::Error;
 use hatate_wire_qpack::{QpackBlockedStreams, QpackMaxTableCapacity};
 use sakuya_var_int::{VarInt, VarIntField, VarIntWidth, VarIntWidthError};
@@ -48,6 +50,18 @@ pub trait KeyedSetting: Copy {
 
     /// The value as it is on the wire.
     fn value(&self) -> VarIntField<VarInt>;
+
+    /// Whether an endpoint ignores this setting when `sender` sent it, which
+    /// is so for a setting that means something from one role only.
+    ///
+    /// An endpoint that knows its peer's role asks before it interprets a
+    /// parameter, and treats an ignored one as it does an unknown setting:
+    /// the value is not checked, not kept, and may repeat. By default no
+    /// setting is ignored.
+    fn is_ignored_from(sender: Role) -> bool {
+        let _ = sender;
+        false
+    }
 }
 
 /// A setting with the width of its identifier on the wire.

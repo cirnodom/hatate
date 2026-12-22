@@ -326,6 +326,19 @@ fn the_value_error_reports_the_value_and_0_and_1_are_taken_at_any_width() {
 }
 
 #[test]
+fn only_wt_enabled_of_a_client_is_ignored() {
+    for sender in [Role::Client, Role::Server] {
+        for identifier in [0x01, 0x06, 0x07, 0x08, 0x33, 0x21, 0x20b8_933b] {
+            assert_eq!(
+                AllList::ignores(VarInt::from_u32(identifier), sender),
+                identifier == 0x20b8_933b && sender == Role::Client,
+                "{identifier:#x} from {sender:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_repeat_is_found_before_the_value_is_checked() {
     let repeat = |first: u8, second: u8| {
         read_all(&[&WT_ENABLED[..], &[first], &WT_ENABLED, &[second]].concat())

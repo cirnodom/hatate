@@ -139,6 +139,10 @@ impl<L: SettingList> Settings<L> {
     /// [`Setting::Unknown`]: it is returned and not kept, and may repeat.
     /// The metadata of the parameter is not kept.
     ///
+    /// Who sent the frame is not known here. An endpoint that leaves out what
+    /// its peer's role makes meaningless asks [`SettingList::ignores`] before
+    /// it calls this.
+    ///
     /// # Errors
     ///
     /// [`InsertSettingError`]; its [`ErrorCodeOf::error_code`] gives the

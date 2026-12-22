@@ -1,6 +1,6 @@
 //! The setting types of a list of parts, and the settings read with them.
 use super::{Keyed, KeyedSetting, RESERVED_SETTING_IDENTIFIERS};
-use crate::registry::is_reserved;
+use crate::{Role, registry::is_reserved};
 use alloc::vec::Vec;
 use core::fmt;
 use nitori_hetero::{
@@ -101,6 +101,11 @@ pub trait SettingList {
     /// The slots with every slot empty.
     fn empty() -> Self::Slots;
 
+    /// Whether the type that claims `identifier` is ignored when `sender`
+    /// sent it ([`KeyedSetting::is_ignored_from`]); `false` if no type claims
+    /// it.
+    fn ignores(identifier: VarInt, sender: Role) -> bool;
+
     /// Whether the slot of the type that claims `identifier` holds a
     /// setting; `false` if no type claims it.
     fn is_taken(slots: &Self::Slots, identifier: VarInt) -> bool;
@@ -139,6 +144,10 @@ impl SettingList for List0 {
 
     fn empty() -> List0 {
         List0
+    }
+
+    fn ignores(_identifier: VarInt, _sender: Role) -> bool {
+        false
     }
 
     fn is_taken(_slots: &List0, _identifier: VarInt) -> bool {
@@ -200,6 +209,13 @@ macro_rules! setting_segment {
 
             fn empty() -> Self::Slots {
                 $kl::list::$list($(None::<Keyed<$ty>>,)+ $rest::empty())
+            }
+
+            fn ignores(identifier: VarInt, sender: Role) -> bool {
+                $(if identifier == $ty::IDENTIFIER {
+                    return $ty::is_ignored_from(sender);
+                })+
+                $rest::ignores(identifier, sender)
             }
 
             fn is_taken(slots: &Self::Slots, identifier: VarInt) -> bool {
