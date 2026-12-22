@@ -156,18 +156,19 @@ A pending write can be cancelled before handoff. Abandoning a write after handof
 
 ## Development
 
-Run the following commands from the repository root with rustup. The toolchain file selects the compiler and the bare-metal target.
+Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-11-25` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. Packages remain unpublished (`publish = false`). The `no_std` packages are checked on `x86_64-unknown-none`.
+
+SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori and iku packages and `sakuya_var_int` are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed.
+
+From the repository root:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets
-cargo test --locked --workspace --all-targets --all-features
-cargo test --locked --workspace --doc
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
-cargo build --locked -p hatate_qpack -p hatate_wire -p hatate_wire_qpack -p hatate_wire_datagram -p hatate_wire_extended_connect -p hatate_wire_web_transport -p hatate_connection -p hatate_connection_datagram -p hatate_connection_extended_connect -p hatate_connection_web_transport --target x86_64-unknown-none
-for package in hatate_qpack hatate_wire hatate_wire_qpack hatate_wire_datagram hatate_wire_extended_connect hatate_wire_web_transport hatate_connection hatate_connection_datagram hatate_connection_extended_connect hatate_connection_web_transport; do cargo clippy --locked -p "$package" --no-default-features --target x86_64-unknown-none -- -D warnings; done
+scripts/check.sh
 ```
+
+It checks that the Git dependencies are locked at the sources `Cargo.toml` declares, formatting, Clippy on the workspace with default and all features, the tests of the workspace with default and all features, its doctests, the documentation with warnings denied, and, for every package whose `lib.rs` declares `no_std`, a build and Clippy without default features on `x86_64-unknown-none`. It runs every item even after a failure and exits 1 at the end if any failed. Cargo reads the usual environment variables, for example `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`.
+
+For local development, an ignored `.cargo/config.toml` may patch the Git dependencies to local checkouts under `[patch."https://github.com/opengensokyonet/snafu"]` and the corresponding sections for nitori, iku and sakuya. Keep that configuration and the resulting path-source lockfile changes out of commits; the committed lockfile records the public Git sources.
 
 ## Fuzzing
 
