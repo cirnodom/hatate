@@ -99,7 +99,7 @@ pub enum DecoderInstructionError {
 }
 
 /// Opaque monotonic token identifying an unacknowledged [`OutstandingSection`]
-/// so a failed or cancelled write only rolls back the section it registered.
+/// so a write that is rolled back only removes the section it registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SectionToken(u64);
 
@@ -393,8 +393,8 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
     ///
     /// Returns `Some(token)` when `required_insert_count` is nonzero so the
     /// caller can roll back the entry via
-    /// [`rollback_outstanding`](Self::rollback_outstanding) if writing the
-    /// section fails or is cancelled.
+    /// [`rollback_outstanding`](Self::rollback_outstanding) if the peer is
+    /// not going to decode the section.
     pub(crate) fn record_outstanding(
         &mut self,
         stream: StreamId,

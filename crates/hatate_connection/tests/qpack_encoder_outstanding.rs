@@ -11,10 +11,10 @@ use common::{
 };
 use hatate_connection::{
     Headers, PseudoHeaders, Server,
-    quic::BidirectionalStream,
+    quic::{BidirectionalStream, ReceiveStream as _, SendStream as _},
     test_support::{MemoryReceiveStream, MemorySendStream},
 };
-use hatate_wire::Role;
+use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::status::StatusCode;
 
 /// A server whose peer offers a dynamic table and plays its decoder.
@@ -48,7 +48,18 @@ impl Encoding {
     /// A request of the peer, read to its end: the stream the response comes
     /// on and the writer of it.
     fn request(&mut self) -> (MemoryReceiveStream, Writer<Server>) {
+        let request = self.request_granting(None);
+        (request.receive, request.writer)
+    }
+
+    /// A [`request`](Self::request) whose response stream takes `limit`
+    /// octets and then no more, if a limit is given.
+    fn request_granting(&mut self, limit: Option<usize>) -> Request {
         let BidirectionalStream { receive, send } = self.p.peer.open_bidirectional();
+        if let Some(limit) = limit {
+            receive.limit_new_response(limit);
+        }
+        let id = send.stream_id().get().get();
         send.write(&static_get());
         send.end();
         let (mut reader, writer) = accepted(&mut self.p).expect("accepted");
@@ -58,7 +69,35 @@ impl Encoding {
                 Poll::Ready(Ok(Seen::Headers(_) | Seen::End))
             ));
         }
-        (receive, writer)
+        Request {
+            receive,
+            writer,
+            id,
+        }
+    }
+
+    /// Answers a request with the field `server: value`.
+    fn answer(&mut self, value: &'static str) {
+        let (receive, mut writer) = self.request();
+        self.head(&mut writer, 200, &[("server", value)]);
+        writer.finish().unwrap();
+        self.p.settle();
+        receive.read_available();
+    }
+
+    /// Whether answering with `value`, which the table does not have, inserts
+    /// it: in a full table that evicts the oldest entry.
+    fn inserts(&mut self, value: &'static str) -> bool {
+        self.encoder.read_available();
+        self.answer(value);
+        !self.encoder.read_available().is_empty()
+    }
+
+    /// The peer cancels the stream `id` ([RFC 9204 §4.4.2]).
+    fn cancel(&mut self, id: u64) {
+        assert!(id < 63, "the identifier takes one octet");
+        self.decoder.write(&[0x40 | u8::try_from(id).unwrap()]);
+        assert!(!self.p.settle(), "{:?}", self.p.end);
     }
 
     /// Writes a response head with `status` and the fields `list`.
@@ -72,6 +111,36 @@ impl Encoding {
         let mut write = Box::pin(writer.write_headers(&head));
         assert!(matches!(step(&mut self.p, &mut write), Poll::Ready(Ok(()))));
     }
+}
+
+/// A request the server was given.
+struct Request {
+    receive: MemoryReceiveStream,
+    writer: Writer<Server>,
+    id: u64,
+}
+
+/// SETTINGS_QPACK_MAX_TABLE_CAPACITY = 164: four entries `server: aaN` of 41
+/// octets, each the most the default policy inserts.
+const CAPACITY_164: [u8; 6] = [0x00, 0x04, 0x03, 0x01, 0x40, 0xa4];
+
+/// A connection whose table is full of the entries `server: aa0` to
+/// `server: aa3`, all of them known received and none referred to.
+fn full_table() -> Encoding {
+    let mut server = encoding(&CAPACITY_164);
+    for value in ["aa0", "aa1", "aa2", "aa3"] {
+        server.answer(value);
+        server.decoder.write(&[0x01]);
+        assert!(!server.p.settle(), "{:?}", server.p.end);
+    }
+    server
+}
+
+/// A response head that refers to the oldest entry of [`full_table`] and is
+/// longer than what a test lets the stream take.
+fn referring_head() -> Headers {
+    const LONG: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    response(200, &[("server", "aa0"), ("x-long", LONG)])
 }
 
 fn response(status: u16, list: &[(&'static str, &'static str)]) -> Headers {
@@ -115,5 +184,64 @@ fn a_peer_that_never_acknowledges_stops_the_references_at_the_limit() {
     server.head(&mut writer, 200, &[("server", "x")]);
     assert_eq!(required_insert_count(&receive.read_available()), 0);
     assert!(server.p.end.is_none());
-    server.encoder.read_available();
+}
+
+#[test]
+fn a_head_dropped_after_octets_were_taken_keeps_its_references() {
+    let mut server = full_table();
+    let Request {
+        receive,
+        mut writer,
+        id,
+    } = server.request_granting(Some(12));
+    let head = referring_head();
+    let mut write = Box::pin(writer.write_headers(&head));
+    assert!(step(&mut server.p, &mut write).is_pending());
+    drop(write);
+    // The octet of the reference is among those the stream took.
+    assert_eq!(receive.read_available().len(), 12);
+    assert!(!server.inserts("bb4"), "the oldest entry was evicted");
+    // Resetting the stream does not say that the peer reads none of it.
+    drop(writer);
+    assert!(receive.reset_code().is_some());
+    assert!(!server.inserts("bb5"), "the oldest entry was evicted");
+
+    server.cancel(id);
+    assert!(server.inserts("bb6"));
+}
+
+#[test]
+fn a_head_dropped_before_any_octet_was_taken_releases_its_references() {
+    let mut server = full_table();
+    let Request {
+        receive,
+        mut writer,
+        ..
+    } = server.request_granting(Some(0));
+    let head = referring_head();
+    let mut write = Box::pin(writer.write_headers(&head));
+    assert!(step(&mut server.p, &mut write).is_pending());
+    drop(write);
+    assert!(receive.read_available().is_empty());
+    assert!(server.inserts("bb4"));
+}
+
+#[test]
+fn a_head_whose_write_fails_releases_its_references() {
+    let mut server = full_table();
+    let Request {
+        mut receive,
+        mut writer,
+        ..
+    } = server.request_granting(Some(12));
+    let head = referring_head();
+    let mut write = Box::pin(writer.write_headers(&head));
+    assert!(step(&mut server.p, &mut write).is_pending());
+    receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+    assert!(matches!(
+        step(&mut server.p, &mut write),
+        Poll::Ready(Err(_))
+    ));
+    drop(write);
+    assert!(server.inserts("bb4"));
 }

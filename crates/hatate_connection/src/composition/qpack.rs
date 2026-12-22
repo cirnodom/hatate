@@ -133,8 +133,9 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// Rolls back an unacknowledged HEADERS section registered by
-    /// [`encode_headers`](Self::encode_headers) if writing the frame failed or
-    /// was cancelled. Safe to call after an earlier driver panic.
+    /// [`encode_headers`](Self::encode_headers), when the peer is not going to
+    /// decode it: writing the frame failed, or was dropped before the stream
+    /// took any of it. Safe to call after an earlier driver panic.
     pub(crate) fn rollback_headers(&mut self, stream: StreamId, token: SectionToken) {
         let _ = self.try_enter(|core| {
             core.tables.encoder.rollback_outstanding(stream, token);

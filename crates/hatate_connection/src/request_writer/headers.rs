@@ -1,4 +1,6 @@
+use bytes::Buf;
 use core::{
+    marker::PhantomData,
     pin::{Pin, pin},
     task::{Context, Poll},
 };
@@ -8,8 +10,9 @@ use iku_semantics::{
     field::{FieldLine, FieldSection},
     status::StatusCode,
 };
-use nitori_call::{Call, CallPoll, Lend, Receiver};
+use nitori_call::{Call, CallPoll, Lend, Receiver, ReceiverFamily};
 use nitori_codec::host::EncodeOperation;
+use nitori_io::{Write, WriteResult};
 
 use super::{
     Headers, PseudoHeaders, RequestStreamWriter, Stage, WriteAllError, WriteRequestStreamError,
@@ -27,12 +30,37 @@ use crate::{
     request_role::{Head, Message as _},
 };
 
-/// Roll back the outstanding QPACK section if the frame stays incomplete.
-/// Once QUIC accepts the whole frame the writer must advance, even if
-/// waking an application task unwinds the operation.
+/// What a HEADERS frame being written leaves behind when the write ends,
+/// however it ends.
+///
+/// Encoding a section that refers to the dynamic table records it as
+/// outstanding, which keeps the entries it refers to from being evicted. The
+/// record is taken back here only when the peer is not going to decode the
+/// section: the write failed with a failure of the stream (the peer stopped
+/// it, or the layer ended), or the write was dropped, or cut short, before the
+/// stream took an octet of the frame.
+///
+/// Once the stream took some octets and the write is dropped, or unwinds, the
+/// record stays. The peer may decode what reaches it as it comes, so evicting
+/// a referred entry would break the MUST NOT of [RFC 9204 §2.1.1]. Resetting
+/// the stream does not make this safe: what was sent before a reset may still
+/// be delivered ([RFC 9000 §3.2]). What says that the references are no longer
+/// outstanding is the Stream Cancellation of the peer's decoder
+/// ([RFC 9204 §2.2.2.2]). A peer that never sends it leaves a record that
+/// counts towards the bound on outstanding sections.
+///
+/// Once QUIC accepts the whole frame the writer must advance, even if waking
+/// an application task unwinds the operation.
+///
+/// [RFC 9000 §3.2]: https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2
+/// [RFC 9204 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.1
+/// [RFC 9204 §2.2.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2
 struct HeaderWrite<'a, S: SharedConnection> {
     writer: &'a mut super::MessageWriter<S>,
     progress: SectionProgress,
+    /// Whether the stream may have taken octets of the frame that the peer
+    /// can still read.
+    taken: bool,
 }
 
 enum SectionProgress {
@@ -43,17 +71,65 @@ enum SectionProgress {
 impl<S: SharedConnection> Drop for HeaderWrite<'_, S> {
     fn drop(&mut self) {
         match self.progress {
-            SectionProgress::Writing(Some(token)) => self
+            SectionProgress::Writing(Some(token)) if !self.taken => self
                 .writer
                 .connection
                 .shared()
                 .with(|driver| driver.rollback_headers(self.writer.id, token)),
-            SectionProgress::Writing(None) => {}
+            SectionProgress::Writing(_) => {}
             SectionProgress::Written(next) => {
                 self.writer.send.complete();
                 self.writer.stage = next;
             }
         }
+    }
+}
+
+/// Writes to the sending end of the family `F` that note whether the end may
+/// have taken an octet. The layer's writes report what they take one at a
+/// time, and the encoding of a frame that does not complete reports nothing of
+/// them, so they are watched here.
+struct Noting<F>(PhantomData<fn(F) -> F>);
+
+pin_project_lite::pin_project! {
+    /// The view of a sending end lent to one poll of a [`Noting`] write.
+    struct NotingView<'v, V> {
+        #[pin]
+        end: V,
+        taken: &'v mut bool,
+    }
+}
+
+impl<F: ReceiverFamily> ReceiverFamily for Noting<F> {
+    type ReceiverView<'v>
+        = NotingView<'v, F::ReceiverView<'v>>
+    where
+        Self: 'v;
+}
+
+impl<F: Write<()>> Write<()> for Noting<F> {
+    type Error = F::Error;
+    type Report = F::Report;
+
+    fn poll_write<'v, I: Buf + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        input: &mut I,
+        options: &(),
+    ) -> Poll<WriteResult<Self, ()>>
+    where
+        Self: 'v,
+    {
+        let view = host.project();
+        let before = **view.taken;
+        // Until the end answers, it may have taken some: this is what stays
+        // if it unwinds instead.
+        **view.taken = true;
+        let written = F::poll_write(view.end, cx, input, options);
+        if !matches!(written, Poll::Ready(Ok(Some(_)))) {
+            **view.taken = before;
+        }
+        written
     }
 }
 
@@ -286,6 +362,7 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
         let write = HeaderWrite {
             writer: &mut endpoint.stream,
             progress: SectionProgress::Writing(token),
+            taken: false,
         };
         let writer = &mut *write.writer;
         writer.send.begin().map_err(|failure| {
@@ -316,7 +393,7 @@ pin_project_lite::pin_project! {
     pub struct EncodedHeaders<'a, S: SharedConnection> {
         write: Option<HeaderWrite<'a, S>>,
         #[pin]
-        call: Call<SendFamily<S>, EncodeOperation<HeadersFrame>>,
+        call: Call<Noting<SendFamily<S>>, EncodeOperation<HeadersFrame>>,
         next: Stage,
     }
 }
@@ -333,7 +410,10 @@ impl<'a, S: SharedConnection> Future for EncodedHeaders<'a, S> {
                 .send
                 .begun()
                 .expect("the encoder began this frame");
-            let view = pin!(Pin::new(stream).view());
+            let view = pin!(NotingView {
+                end: Pin::new(stream).view(),
+                taken: &mut write.taken,
+            });
             this.call.poll_return_with(Some(Lend::Fixed(view)), cx)
         };
         let result = match poll {
@@ -347,6 +427,8 @@ impl<'a, S: SharedConnection> Future for EncodedHeaders<'a, S> {
                 let failure = send_failure(error);
                 // WriteZero cut the frame short. Leave that writer abandoned.
                 if !matches!(failure, SendFailure::Abandoned) {
+                    // The stream failed: the peer reads no more of it.
+                    write.taken = false;
                     write.writer.send.complete();
                 }
                 Err(failure)
