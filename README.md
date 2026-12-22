@@ -36,7 +36,7 @@ hatate implements the following RFCs and Internet-Drafts in its own code. Specif
 
 ## Development
 
-Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-11-25` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. Packages remain unpublished (`publish = false`). The `no_std` packages are checked on `x86_64-unknown-none`.
+Install [rustup](https://rustup.rs/) and Python 3. The repository pins `nightly-2026-12-22` with rustfmt, Clippy and the `x86_64-unknown-none` target in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Nightly language features are required: `impl_trait_in_assoc_type` in most packages, and also `associated_type_defaults` in `hatate_connection`. Packages remain unpublished (`publish = false`). The `no_std` packages are checked on `x86_64-unknown-none`.
 
 SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori and iku packages and `sakuya_var_int` are also Git dependencies pinned to commits. Cargo fetches these sources automatically; no sibling checkout is needed.
 
