@@ -1,6 +1,6 @@
 //! End-to-end regression test ensuring an early `STOP_SENDING` paired with
-//! `StreamCancellation` on a failed `write_headers` rolls back the outstanding
-//! section without leaking `ref_count` or blocking future evictions.
+//! `StreamCancellation` on a failed `write_headers` leaves no reference behind
+//! that blocks future evictions.
 mod common;
 
 use bytes::Bytes;

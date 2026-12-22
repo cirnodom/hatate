@@ -245,3 +245,77 @@ fn a_head_whose_write_fails_releases_its_references() {
     drop(write);
     assert!(server.inserts("bb4"));
 }
+
+/// Where the Stream Cancellation of a request comes, relative to the encoding
+/// of its response head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cancellation {
+    /// After the head.
+    After,
+    /// Before the head, with STOP_SENDING, which fails the write.
+    BeforeWithStop,
+    /// Before the head, and once more after it.
+    BeforeThenAgain,
+    /// Before the head, and never again.
+    Before,
+}
+
+/// Answers a request cancelled as `cancellation` says with a head that refers
+/// to the oldest entry if it may, and then says how many of six new values are
+/// inserted.
+fn inserted_after(cancellation: Cancellation) -> usize {
+    let mut server = full_table();
+    let Request {
+        mut receive,
+        mut writer,
+        id,
+    } = server.request_granting(None);
+    if cancellation != Cancellation::After {
+        server.cancel(id);
+    }
+    if cancellation == Cancellation::BeforeWithStop {
+        receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+    }
+    let head = response(200, &[("server", "aa0")]);
+    let mut write = Box::pin(writer.write_headers(&head));
+    let Poll::Ready(written) = step(&mut server.p, &mut write) else {
+        panic!("the write is not held up");
+    };
+    drop(write);
+    assert_eq!(
+        written.is_ok(),
+        cancellation != Cancellation::BeforeWithStop
+    );
+    receive.stop_sending(ErrorCode::H3_REQUEST_CANCELLED);
+    drop(writer);
+    if matches!(
+        cancellation,
+        Cancellation::After | Cancellation::BeforeThenAgain
+    ) {
+        server.cancel(id);
+    }
+    ["bb4", "bb5", "bb6", "bb7", "bb8", "bb9"]
+        .into_iter()
+        .filter(|value| {
+            let inserted = server.inserts(value);
+            if inserted {
+                // Entries not yet known received would not be evicted either.
+                server.decoder.write(&[0x01]);
+                assert!(!server.p.settle(), "{:?}", server.p.end);
+            }
+            inserted
+        })
+        .count()
+}
+
+#[test]
+fn no_order_of_cancellation_and_head_leaves_an_entry_held() {
+    for cancellation in [
+        Cancellation::After,
+        Cancellation::BeforeWithStop,
+        Cancellation::BeforeThenAgain,
+        Cancellation::Before,
+    ] {
+        assert_eq!(inserted_after(cancellation), 6, "{cancellation:?}");
+    }
+}

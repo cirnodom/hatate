@@ -9,7 +9,7 @@ mod entries;
 mod tests;
 
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
 
@@ -71,6 +71,24 @@ const MIN_USEFUL_CAPACITY: u64 = ENTRY_OVERHEAD;
 ///
 /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 const MAX_OUTSTANDING_SECTIONS: usize = 1024;
+
+/// The most streams cancelled by the peer's decoder that the encoder
+/// remembers ([RFC 9204 §4.4.2]).
+///
+/// A Stream Cancellation can arrive before this endpoint encodes a section on
+/// the stream, as STOP_SENDING travels apart from it. The peer then sends no
+/// acknowledgment and no further cancellation for the stream, so a record of
+/// that section would never be released and would hold the entries it refers
+/// to. The sections of a remembered stream therefore refer to no entry.
+///
+/// The memory can be bounded because forgetting a stream only risks one such
+/// record that lasts as long as the connection, which
+/// [`MAX_OUTSTANDING_SECTIONS`] bounds. A peer that fills the memory affects
+/// its own connection only. When it is full, the lowest identifier is
+/// forgotten.
+///
+/// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
+const MAX_CANCELLED_STREAMS: usize = 256;
 
 /// An instruction of the peer's decoder cannot be applied to what this
 /// endpoint's encoder has sent ([RFC 9204 §4.4]).
@@ -152,6 +170,9 @@ pub(crate) struct EncoderTable<P, S> {
     outstanding: BTreeMap<StreamId, VecDeque<OutstandingSection>>,
     /// The sections in `outstanding`, over all its streams.
     outstanding_sections: usize,
+    /// The streams the peer's decoder cancelled last, at most
+    /// [`MAX_CANCELLED_STREAMS`].
+    cancelled: BTreeSet<StreamId>,
     policy: P,
 }
 
@@ -172,6 +193,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
             next_section_token: 0,
             outstanding: BTreeMap::new(),
             outstanding_sections: 0,
+            cancelled: BTreeSet::new(),
             policy,
         }
     }
@@ -280,6 +302,15 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
                         }
                     }
                 }
+                // Once the peer's settings leave no table, there is nothing a
+                // section could refer to. Before they arrive there may still
+                // be one: the settings come on another stream.
+                if self.peer_max_capacity.is_none() || self.capacity != VarInt::ZERO {
+                    self.cancelled.insert(stream);
+                    if self.cancelled.len() > MAX_CANCELLED_STREAMS {
+                        self.cancelled.pop_first();
+                    }
+                }
                 Ok(())
             }
             DecoderInstruction::InsertCountIncrement(increment) => {
@@ -382,10 +413,11 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
         entry.ref_count = entry.ref_count.saturating_sub(1);
     }
 
-    /// Whether the next field section may refer to entries of the dynamic
-    /// table: not while [`MAX_OUTSTANDING_SECTIONS`] are outstanding.
-    pub(crate) const fn may_reference(&self) -> bool {
-        self.outstanding_sections < MAX_OUTSTANDING_SECTIONS
+    /// Whether the next field section of `stream` may refer to entries of the
+    /// dynamic table: not while [`MAX_OUTSTANDING_SECTIONS`] are outstanding,
+    /// and not on a stream [remembered](MAX_CANCELLED_STREAMS) as cancelled.
+    pub(crate) fn may_reference(&self, stream: StreamId) -> bool {
+        self.outstanding_sections < MAX_OUTSTANDING_SECTIONS && !self.cancelled.contains(&stream)
     }
 
     /// Records an unacknowledged field section on `stream` whose referenced

@@ -14,6 +14,9 @@ use crate::{Headers, PseudoHeaders, qpack_table::QpackTables};
 /// The most sections the encoder keeps outstanding.
 const LIMIT: u32 = 1024;
 
+/// The most cancelled streams the encoder remembers.
+const CANCELLED: u32 = 256;
+
 type Tables = QpackTables<NameListPolicy, Ring>;
 
 /// Tables whose entry `x-known: one` is inserted and known received, so that
@@ -161,4 +164,69 @@ fn name_references_stop_at_the_limit_and_insertions_go_on() {
     let inserted = tables.encoder.inserted();
     assert!(!refers(&mut tables, LIMIT + 1, "six", FieldIndexing::Allow));
     assert_eq!(tables.encoder.inserted(), inserted.next().unwrap());
+}
+
+#[test]
+fn a_cancelled_stream_is_not_referred_for() {
+    let mut tables = seeded();
+    tables.encoder.apply(&cancel(8)).unwrap();
+    assert!(!refers(&mut tables, 8, "one", FieldIndexing::Allow));
+    let (prefix, line, _) = section(&mut tables, 8, "two", FieldIndexing::NoInsert);
+    assert_eq!(prefix, SectionPrefix::default());
+    assert_eq!(line, Line::Literal);
+    assert_eq!(ledger(&tables), 0);
+    assert!(refers(&mut tables, 12, "one", FieldIndexing::Allow));
+}
+
+#[test]
+fn a_full_record_of_cancelled_streams_drops_the_lowest_identifier() {
+    let mut tables = seeded();
+    for n in 0..CANCELLED {
+        tables.encoder.apply(&cancel(4 * n)).unwrap();
+    }
+    assert!(!refers(&mut tables, 0, "one", FieldIndexing::Allow));
+    tables.encoder.apply(&cancel(4 * CANCELLED)).unwrap();
+    assert!(refers(&mut tables, 0, "one", FieldIndexing::Allow));
+    for n in 1..=CANCELLED {
+        assert!(
+            !refers(&mut tables, 4 * n, "one", FieldIndexing::Allow),
+            "{n}"
+        );
+    }
+
+    // Cancellations of high identifiers displace the low ones: the record
+    // does not grow with them.
+    for n in 0..10_000 {
+        tables.encoder.apply(&cancel(1_000_000 + 4 * n)).unwrap();
+    }
+    assert_eq!(tables.encoder.cancelled.len(), CANCELLED as usize);
+    assert!(refers(
+        &mut tables,
+        4 * CANCELLED,
+        "one",
+        FieldIndexing::Allow
+    ));
+    assert!(!refers(
+        &mut tables,
+        1_000_000 + 4 * 9_999,
+        "one",
+        FieldIndexing::Allow
+    ));
+}
+
+#[test]
+fn a_stream_cancelled_before_the_peer_settings_is_remembered() {
+    let mut table = new_table(VarInt::from_u32(512), AllowAllPolicy);
+    table.apply(&cancel(8)).unwrap();
+    table.apply_peer_settings(VarInt::from_u32(512));
+    assert!(!table.may_reference(stream(8)));
+    assert!(table.may_reference(stream(12)));
+}
+
+#[test]
+fn an_encoder_without_a_table_remembers_no_cancelled_stream() {
+    let mut table = new_table(VarInt::from_u32(512), AllowAllPolicy);
+    table.apply_peer_settings(VarInt::ZERO);
+    table.apply(&cancel(8)).unwrap();
+    assert!(table.cancelled.is_empty());
 }

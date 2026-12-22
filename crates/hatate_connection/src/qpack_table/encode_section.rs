@@ -115,7 +115,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         let allow_insert = self.encoder_instructions.can_insert();
         // Asked once: the section is recorded once, however many entries it
         // refers to.
-        let may_reference = self.encoder.may_reference();
+        let may_reference = self.encoder.may_reference(stream);
         let mut insert_batch = Vec::new();
         let mut referenced = Vec::new();
         let pseudo = flatten_pseudo(headers.pseudo);
