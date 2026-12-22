@@ -1,4 +1,235 @@
-//! An HTTP/3 connection as a nitori driver.
+//! An HTTP/3 connection ([RFC 9114]) as a [nitori] driver.
+//!
+//! The connection opens this endpoint's control stream, with SETTINGS, and its
+//! QPACK encoder and decoder streams, accepts the peer's unidirectional
+//! streams, reads the peer's control stream (SETTINGS, GOAWAY, MAX_PUSH_ID)
+//! and QPACK streams, and discards a stream of an unknown type. It reads the
+//! start of each request a client opens on a bidirectional stream, the type and
+//! the length of its first frame and no more. A server turns away a request
+//! whose first frame it reads after its GOAWAY names the stream, refuses a
+//! stream that starts with a frame of a type no part has, and fails the
+//! connection for one that starts with a DATA frame. When the peer breaks a
+//! rule of them, the connection closes with the code of RFC 9114 §8 or
+//! RFC 9204 §6.
+//!
+//! It uses QUIC through the [`QuicLayer`](quic::QuicLayer) interface, which is
+//! defined here and has an in-memory implementation behind the `test-support`
+//! feature. The package works with `no_std` and an allocator; the `std` feature
+//! makes the driver `Send` when the layer, its streams and the futures of its
+//! methods are.
+//!
+//! # QPACK
+//!
+//! The decoder has a dynamic table of up to 4096 octets, which the peer's
+//! encoder fills through the encoder stream and the field sections of requests,
+//! responses and trailers are read against. A section that needs entries the
+//! table has not received yet waits for them, for as many as 16 streams at a
+//! time. The decoder tells the peer's encoder what it read, and which streams
+//! it stopped reading, on its decoder stream.
+//!
+//! The encoder uses the peer's dynamic table without blocking streams: it
+//! references only acknowledged entries, within the Known Received Count. It is
+//! guided by per-line `FieldIndexing` policies and a pluggable
+//! [`DynamicTablePolicy`] (default [`NameListPolicy`], configured through
+//! [`ConnectionChoices`] and [`ConnectionConfig`]), with a single batch in
+//! flight on its encoder stream as backpressure. It keeps the entries it
+//! inserts in a record queue chosen through
+//! [`ConnectionChoices::EncoderTableStorage`] (by default the
+//! `RingRecordQueue` of `nitori_buffer`), and asks the queue before evicting
+//! anything. An entry the queue would not take is not inserted, and the field
+//! is written as a literal.
+//!
+//! # Handles
+//!
+//! The application reaches the connection through handles. The host puts the
+//! [`ConnectionDriver`] in a `nitori_sync::SharedState` wrapper of its choice
+//! (`Rc<RefCell<…>>`, or `Arc<Mutex<…>>` with the `std` feature), spawns a
+//! [`SharedConnectionDriver`] on a clone, which completes with how the
+//! connection ended, and gives the application a [`ConnectionHandle`] on
+//! another. A client opens a request with
+//! [`open_request`](ConnectionHandle::open_request) and a server takes one with
+//! [`accept_request`](ConnectionHandle::accept_request). The handle also sends
+//! GOAWAY, closes the connection, and shows what the peer's SETTINGS and GOAWAY
+//! said: [`peer_settings`](ConnectionHandle::peer_settings) waits for the
+//! SETTINGS frame, and
+//! [`with_peer_control`](ConnectionHandle::with_peer_control) gives the original
+//! widths and read metadata of the accepted SETTINGS frame and recognized
+//! parameters and of the most recent valid GOAWAY and MAX_PUSH_ID. Only those
+//! records are kept.
+//!
+//! A QUIC layer for a part that needs the peer to have enabled RESET_STREAM_AT,
+//! such as WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17), also
+//! implements [`quic::ResetStreamAtLayer`].
+//!
+//! # Requests and responses
+//!
+//! Both ends of a request stream carry the local role. On the client,
+//! `RequestStreamWriter<S, Client>` writes the request and
+//! `RequestStreamReader<S, Client>` reads the response. On the server,
+//! `RequestStreamReader<S, Server>` reads the request and
+//! `RequestStreamWriter<S, Server>` writes the response. A function that works
+//! with either pair can use one `R:` [`RequestStreamRole`]. Each end can be used
+//! as soon as the pair is handed over. The request direction publishes the
+//! method classification used to interpret the response. Only the response
+//! direction records the final status.
+//!
+//! The [`RequestStreamReader`] gives the frames of a message one at a time with
+//! [`next_frame`](RequestStreamReader::next_frame): a HEADERS frame decoded into
+//! [`Headers`], or a DATA frame whose payload is read from the reader and not
+//! buffered. The [`RequestStreamWriter`] writes the same frames and ends the
+//! message with [`finish`](RequestStreamWriter::finish). Their documentation
+//! states the checks, what dropping or cancelling does, and the errors. A
+//! [`Headers`] is made from a [`RequestHead`] or a [`ResponseHead`] of
+//! `iku_semantics` with `Headers::from`, which leaves out what HTTP/3 does not
+//! carry, and converts back with `TryFrom`. A reader also becomes a
+//! [`DataStreamReader`], which lends the DATA frames as one stream of bytes, the
+//! data stream of RFC 9297 §3.1. `into_stream` and `into_send_stream` give the
+//! streams up.
+//!
+//! # Reading request stream frames
+//!
+//! Use `reader.next_frame::<RequestStreamFrame<_>>().await` to receive the
+//! library's HEADERS and DATA representation. A result type supplied by the
+//! caller can also select the implementation: an application can implement
+//! [`ReceiveFrame`] and supply a [`BuildHeaders`] implementation for the head
+//! and trailers. By default the builder receives the typed pseudo-headers
+//! followed by the ordinary field lines in order, with the indexing policy of
+//! each occurrence.
+//!
+//! To track where a field came from, select a [`DecoderOrigins`] implementation
+//! in [`ConnectionChoices`] and pass an instance in
+//! [`QpackConfig::decoder_origins`]. The decoder calls `insert` when adding a
+//! dynamic entry and `field` when decoding a line. A line can refer to a
+//! previous entry even when it uses only that entry's name. The recorder chooses
+//! what to keep for each entry and what to return for each line. The default
+//! connection keeps no origin records.
+//!
+//! A custom recorder gets the stream range of each compressed line and the
+//! original reads that overlap it. A read can span two lines; intersect its
+//! range with the line's range to locate the relevant bytes. Set
+//! [`DecoderOrigins::Capture`] to [`RangesOnly`] to omit those read segments.
+//! Encoder instructions still carry metadata for each field.
+//!
+//! Set [`BuildHeaders::Start`] and [`BuildHeaders::Line`] to choose what reaches
+//! `begin` and `push`. The reader converts [`ReceivedStart`] and
+//! [`ReceivedFieldLine`] with `From`. The start includes the HEADERS frame
+//! header, the QPACK prefix and any recorded pseudo-headers in wire order. The
+//! conversion borrows the frame's type and length metadata; choosing the owned
+//! `ReceivedStart` clones those two values and moves the rest. Choosing it
+//! alone gives you the frame header and prefix even with the default decoder,
+//! which leaves `lines` empty. To retain the pseudo-header names and QPACK
+//! representations in wire order without per-entry history or read segments,
+//! use a custom recorder with `Capture = RangesOnly`, `Entry = ()` and
+//! `Line = ()`. The package's test `tests/receive_metadata/origins.rs` shows
+//! both full and selective collection.
+//!
+//! A builder chooses a storage scheme through `StorageFor` and the request forms
+//! of the selected parts. Each field can use its own storage. The built-in
+//! decoders require storage that can take a complete `Bytes` value and provide a
+//! default replacement. The reader keeps enough information to check a later
+//! Host line, and hands its value and policy to `finish` only when there is no
+//! explicit authority. Builder callbacks run synchronously and must not
+//! reenter the same shared connection. The application receives a local
+//! construction error with the consumed HEADERS frame and can keep reading; the
+//! reader enforces the HTTP/3 message rules independently.
+//!
+//! When the reader returns `RequestStreamFrame::Data(Data(payload))`, the
+//! [`DataPayload`] borrows the reader until the application releases it. Its
+//! `header()` method borrows the original type and length, including their
+//! encoding widths and separate metadata. Each read of the payload returns the
+//! metadata of the bytes it delivers. At the wire layer,
+//! `FrameStream::frame_ref()` borrows the metadata of both header fields and
+//! `frame()` clones it. Reading or skipping bytes through either payload
+//! advances the same cursor.
+//!
+//! # Writing request stream frames
+//!
+//! Use `writer.write_frame(frame::Headers(head))` or
+//! `writer.write_frame(frame::Data(payload))`. The convenience methods
+//! [`write_headers`](RequestStreamWriter::write_headers) and
+//! [`write_data`](RequestStreamWriter::write_data) forward to the same checks and
+//! encoders. For DATA, pass a byte slice, array, `Vec<u8>`, `Bytes` or
+//! `BytesMut` directly; both methods use `nitori_call::IntoReceiverAccess` and
+//! leave an existing access unchanged. Wrap an encodable value with
+//! `nitori_io::KnownLen` in `nitori_call::DirectAccess`, or use
+//! `nitori_codec::payload::Chunks` to stream a source with an exact remaining
+//! length. If the length query fails, the writer is still usable and has
+//! written no part of the frame. To write content in DATA frames of a size the
+//! application chooses without allocating, see
+//! [`data_frame_writer`](RequestStreamWriter::data_frame_writer).
+//!
+//! A HEADERS input implements [`frame::IntoHeaders`]. It provides typed
+//! pseudo-headers and ordinary field lines in order. Names and values can each
+//! use their own segmented storage. The indexing policies apply to
+//! pseudo-headers as well as ordinary lines. A direct HTTP/3 head keeps a Host
+//! line, which must agree with any explicit authority; converting a semantic
+//! head with an authority uses the target and omits Host. The writer consumes
+//! the input once and does not return it on failure. To keep a [`Headers`] value
+//! for a retry, pass `frame::Headers(&head)`. Rejection by the HTTP checks
+//! leaves the writer usable. Abandoning a write in progress can leave it inside
+//! a frame.
+//!
+//! An insertion policy borrows a candidate's name and value through `AsBuf`.
+//! Call `as_buf()` for an independent cursor on each pass; a cursor's first
+//! chunk may cover only part of the name or value. The table copies the name and
+//! value of an entry it inserts into its storage and keeps nothing of the input;
+//! a literal waiting to be written shares its input until it is written or
+//! abandoned. The encoder accesses and drops field storage and calls the
+//! insertion policy while borrowing the shared connection, so byte cursors,
+//! destructors and policy callbacks must not reenter that connection. Eviction
+//! requires both acknowledgment of the insertion and release of every
+//! outstanding field section reference.
+//!
+//! # Protocol parts
+//!
+//! A connection composition pairs its QUIC and QPACK choices with an ordered
+//! list of protocol parts, combined from left to right starting with [`Http`].
+//! The connection uses the same ordered list of wire parts for SETTINGS, stream
+//! starts and frame checks. Parts that add settings only contribute no stream
+//! alternative at run time. A list that includes WebTransport rejects a
+//! misplaced 0x41 immediately, even without a following byte; an ordinary frame
+//! still needs its Length field before the reader reports a misplaced type. A
+//! released request reader keeps the list of its connection.
+//!
+//! Passing the choices directly to [`ConnectionDriver`] selects HTTP alone. It
+//! ignores the extended CONNECT setting and rejects `:protocol` as an unknown
+//! pseudo-header. A host that selects extensions declares its composition with
+//! [`composition!`], which lists the parts by the paths of their types after
+//! `Http` and implements the composition for a local type of the host:
+//! `composition!(impl for Mine: Choices, [Http, hatate_connection_extended_connect::Part]);`
+//! selects extended CONNECT (RFC 9220) for `ConnectionDriver<Mine>`. A part can
+//! bring a driver part of its own, with state and calls on the connection; the
+//! macro composes it after those of HTTP/3.
+//!
+//! Each part fills its own settings. `ConnectionDriver::with_settings` takes the
+//! parameters of the parts as a list with one entry per part of the composition
+//! (`()` for `Http`), such as `list![(), Settings::default()]`, and
+//! `with_config` uses the default of each part. A part with a driver part builds
+//! it from its share of its parameters.
+//!
+//! # Shared stream ends
+//!
+//! The ends a `QuicLayer` hands to HTTP/3 implement [`IsExclusive`]. An
+//! exclusive end has one holder able to operate that direction; transport state
+//! and the other direction may have owners of their own, and the holder can
+//! still share an end later. A shared unidirectional stream from the layer
+//! fails the connection with [`error::ConnectionError::SharedStream`] and
+//! H3_INTERNAL_ERROR before HTTP/3 reads or writes the stream type.
+//!
+//! For a bidirectional stream, HTTP/3 checks both original ends before reading
+//! the first byte or handing the request to the application. If either end is
+//! shared, HTTP/3 requests STOP_SENDING and RESET_STREAM with
+//! H3_INTERNAL_ERROR and releases both ends; other requests continue.
+//! [`open_request`](ConnectionHandle::open_request) reports this failure as
+//! [`OpenRequestError::SharedStream`], whose
+//! [`error::SharedBidirectionalStreamError`] identifies the stream and the
+//! shared direction, reporting the receiving end first if both are shared. On an
+//! incoming stream the dispatcher handles this failure before it can identify a
+//! request or a WebTransport session, and a waiting application keeps waiting
+//! for a stream of its own.
+//!
+//! [RFC 9114]: https://www.rfc-editor.org/rfc/rfc9114.html
+//! [nitori]: https://github.com/opengensokyonet/nitori
 #![feature(associated_type_defaults)]
 #![feature(impl_trait_in_assoc_type)]
 #![no_std]

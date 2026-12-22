@@ -109,6 +109,22 @@
 //! confirmation. The connection driver takes over that wait. A reliable
 //! reset leaves the transport responsible for the required prefix.
 //!
+//! Read metadata, write options, write reports and the supported chunk and
+//! lending operations of a data stream pass through to the underlying ends, and
+//! payload options and write reports are independent of the first write. An
+//! open direction abandoned without a code uses application code zero.
+//! Termination stops or resets the remaining directions with WT_SESSION_GONE;
+//! reliable resets already accepted stay with QUIC. A layer implementing
+//! [`StreamCredit`](hatate_connection::quic::StreamCredit) lets the session ask
+//! whether an open can proceed without consuming stream numbers.
+//!
+//! An early data stream can arrive before its CONNECT request; [`EarlyStreams`]
+//! limits how many are kept, and a refused arrival gets
+//! WT_BUFFERED_STREAM_REJECTED. Establishment releases its places immediately.
+//! A later stream can finish classification while a lower request ID is still
+//! pending; the connection keeps the lower request eligible until it learns its
+//! disposition. HTTP datagrams have separate limits.
+//!
 //! # Running a session
 //!
 //! Choose a [`nitori_sync::Synchronization`] when starting the session.

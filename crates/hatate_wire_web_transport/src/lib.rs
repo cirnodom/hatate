@@ -10,6 +10,12 @@
 //! the encoding and metadata of both fields. Application data follows
 //! the session ID. [`StreamErrorCode`] maps application errors to HTTP/3.
 //!
+//! A unidirectional WebTransport stream starts with its type (0x54). The
+//! initiating direction of a bidirectional stream starts with a signal (0x41)
+//! that occupies a frame type number and has no Length field. Both starts are
+//! followed immediately by the complete CONNECT stream ID, then application
+//! data. The reply direction has no header.
+//!
 //! # Draft versions
 //!
 //! The codepoint of SETTINGS_WT_ENABLED that [`WtEnabled`] has is the one of

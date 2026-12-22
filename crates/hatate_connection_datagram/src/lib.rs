@@ -174,6 +174,14 @@
 //! the request read error. Inspecting the header or the remaining length
 //! does not touch the stream.
 //! Acquiring a new sender or receiver fails with [`NoDatagramSemanticsError`].
+//! An earlier datagram still counts if the application declares only afterwards
+//! that the request has no datagram semantics.
+//!
+//! The complete reader and writer implement `IsExclusive` separately: keeping a
+//! copy of the datagram receiver makes the reader shared but leaves the writer
+//! unaffected. Checking either end does not declare datagram semantics. Once
+//! nobody can receive datagrams on a request, its queued payloads no longer
+//! compete with those of other requests.
 //!
 //! [RFC 9297]: https://www.rfc-editor.org/rfc/rfc9297.html
 //! [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2

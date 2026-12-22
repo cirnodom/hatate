@@ -24,6 +24,18 @@
 //!     list![(), Settings::default()],
 //! );
 //! ```
+//!
+//! The server advertises extended CONNECT by default. Give the extension's
+//! [`Settings`] to omit the setting or explicitly disable it. A client never
+//! sends the setting, whatever it is given. The server accepts an extended
+//! request only after writing its enabling SETTINGS frame.
+//!
+//! A client can query [`ConnectProtocolExt::peer_enable_connect_protocol`] and
+//! `peer_settings_received`. Writing an extended request checks the current
+//! permission before changing the QPACK table or writing any bytes.
+//! `SettingsPending` means the peer's SETTINGS frame has yet to arrive in full.
+//! `ExtendedConnectNotEnabled` means the complete frame omitted the setting or
+//! disabled it. The same open stream can be used for a later attempt.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

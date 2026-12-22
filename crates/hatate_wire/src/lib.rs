@@ -28,6 +28,23 @@
 //! kind and the role of this endpoint. Every variable-length integer keeps
 //! the width it had on the wire.
 //!
+//! The parts of the extensions are in `hatate_wire_datagram` (HTTP Datagrams,
+//! RFC 9297), `hatate_wire_extended_connect` (Extended CONNECT, RFC 9220) and
+//! `hatate_wire_web_transport` (WebTransport over HTTP/3,
+//! draft-ietf-webtrans-http3-17); `hatate_wire_datagram` also reads and writes
+//! the HTTP/3 datagram format in memory. The registrations of QPACK live in
+//! `hatate_wire_qpack`.
+//!
+//! A frame stream that lives in a larger value can also be read through views
+//! that value lends each poll ([`stream::LendFrameStream`],
+//! `next_known_frame_lent`), so a read of the next frame can be kept across
+//! polls while the value is used in between. Control, QPACK encoder and decoder
+//! streams are critical: their end is an error, and the first frame of a control
+//! stream is SETTINGS. SETTINGS are read one at a time into a
+//! [`settings::set::Settings`], which holds one slot for each setting type of
+//! the listed parts: a repeated identifier of such a type is an error, and a
+//! setting that no type claims is returned without being kept.
+//!
 //! A read that is dropped before it completes keeps nothing of what it
 //! read: the bytes the stream handed over stay consumed, and a
 //! [`FramePayload`](frame::payload::FramePayload) counts them, but the
