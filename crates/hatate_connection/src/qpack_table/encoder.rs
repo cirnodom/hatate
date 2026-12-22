@@ -5,6 +5,7 @@
 //! [RFC 9204 §4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.3
 //! [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
 mod entries;
+mod references;
 #[cfg(test)]
 mod tests;
 
@@ -66,7 +67,7 @@ const MIN_USEFUL_CAPACITY: u64 = ENTRY_OVERHEAD;
 /// allow. References resume once an acknowledgment, a cancellation or a
 /// section that was not sent brings the count below the bound.
 ///
-/// The insertion policy cannot raise or bypass the bound. The number is not
+/// The policy cannot raise or bypass the bound. The number is not
 /// based on a measurement of performance.
 ///
 /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
@@ -135,7 +136,7 @@ struct OutstandingSection {
 }
 
 /// The state of this endpoint's encoder dynamic table, outstanding section
-/// ledger, and insertion policy.
+/// ledger, and dynamic table policy.
 ///
 /// The names and values of the entries are copied into `entries`, a record
 /// queue of the host's choosing, so that an entry holds nothing of the

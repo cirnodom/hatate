@@ -20,7 +20,7 @@ use std::{
 use bytes::Bytes;
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, DynamicTablePolicy, Headers,
-    InsertCandidate, LayerChoices, NameListPolicy, PseudoHeaders, QpackConfig,
+    InsertCandidate, LayerChoices, NameListPolicy, PseudoHeaders, QpackConfig, ReferenceCandidate,
     RequestPseudoHeaders, RequestStreamFrame, RequestStreamReader, RequestStreamWriter,
     SharedConnectionDriver,
     error::ConnectionEnd,
@@ -41,14 +41,25 @@ use sakuya_var_int::VarInt;
 type Shared = Rc<RefCell<ConnectionDriver<LayerChoices<MemoryLayer, FuzzPolicy>>>>;
 
 #[derive(Clone, Debug)]
-enum FuzzPolicy {
+struct FuzzPolicy {
+    insert: InsertChoice,
+    /// Whether references to entries with fewer than [`DRAINING`] octets left
+    /// until their eviction are declined.
+    drain: bool,
+}
+
+#[derive(Clone, Debug)]
+enum InsertChoice {
     AllowAll { max_divisor: u64 },
     NameList(NameListPolicy),
 }
 
 impl Default for FuzzPolicy {
     fn default() -> Self {
-        Self::NameList(NameListPolicy::default())
+        Self {
+            insert: InsertChoice::NameList(NameListPolicy::default()),
+            drain: false,
+        }
     }
 }
 
@@ -57,13 +68,21 @@ impl DynamicTablePolicy for FuzzPolicy {
         &mut self,
         candidate: InsertCandidate<'_, N, V>,
     ) -> bool {
-        match self {
-            Self::AllowAll { max_divisor } => {
+        match &mut self.insert {
+            InsertChoice::AllowAll { max_divisor } => {
                 let limit = candidate.table_capacity().get() / *max_divisor;
                 candidate.entry_size().get() <= limit
             }
-            Self::NameList(inner) => inner.should_insert(candidate),
+            InsertChoice::NameList(inner) => inner.should_insert(candidate),
         }
+    }
+
+    fn should_reference<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: ReferenceCandidate<'_, N, V>,
+    ) -> bool {
+        assert!(candidate.outstanding_sections() < candidate.outstanding_limit());
+        !self.drain || candidate.bytes_until_eviction().get() >= DRAINING
     }
 }
 
@@ -160,12 +179,15 @@ const VALUES: [&str; 8] = [
 ];
 const PATHS: [&str; 4] = ["/", "/a", "/b", "/c"];
 
-fn make_policy(mode: u8) -> FuzzPolicy {
-    match mode % 4 {
-        0 => FuzzPolicy::AllowAll { max_divisor: 2 },
-        1 => FuzzPolicy::AllowAll { max_divisor: 4 },
-        2 => FuzzPolicy::NameList(NameListPolicy::default()),
-        _ => FuzzPolicy::NameList(
+/// The octets until eviction below which an entry counts as draining.
+const DRAINING: u64 = 64;
+
+fn make_policy(mode: u8, drain: bool) -> FuzzPolicy {
+    let insert = match mode % 4 {
+        0 => InsertChoice::AllowAll { max_divisor: 2 },
+        1 => InsertChoice::AllowAll { max_divisor: 4 },
+        2 => InsertChoice::NameList(NameListPolicy::default()),
+        _ => InsertChoice::NameList(
             NameListPolicy::new([
                 Bytes::from_static(b"x-alpha"),
                 Bytes::from_static(b"x-beta"),
@@ -174,7 +196,8 @@ fn make_policy(mode: u8) -> FuzzPolicy {
             ])
             .with_max_entry_divisor(NonZeroU64::new(2).unwrap()),
         ),
-    }
+    };
+    FuzzPolicy { insert, drain }
 }
 
 fn take_byte(cursor: &mut &[u8]) -> Option<u8> {
@@ -292,7 +315,7 @@ fuzz_target!(|data: &[u8]| {
             encoder_table_capacity: VarInt::from_u32(
                 CAPACITIES[usize::from(c_cap_sel) % CAPACITIES.len()],
             ),
-            encoder_policy: make_policy(policy_sel),
+            encoder_policy: make_policy(policy_sel, policy_sel & 0x10 != 0),
             decoder_origins: (),
         },
     };
@@ -301,7 +324,7 @@ fuzz_target!(|data: &[u8]| {
             encoder_table_capacity: VarInt::from_u32(
                 CAPACITIES[usize::from(s_cap_sel) % CAPACITIES.len()],
             ),
-            encoder_policy: make_policy(policy_sel >> 2),
+            encoder_policy: make_policy(policy_sel >> 2, policy_sel & 0x20 != 0),
             decoder_origins: (),
         },
     };

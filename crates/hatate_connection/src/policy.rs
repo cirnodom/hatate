@@ -1,10 +1,13 @@
-//! QPACK dynamic table insertion policies ([RFC 9204 §3.2]).
+//! QPACK dynamic table policies ([RFC 9204 §2.1.1], [RFC 9204 §3.2]).
 //!
-//! An encoder decides which fields are worth inserting into its dynamic table
-//! using a [`DynamicTablePolicy`]. The connection calls the policy only for
-//! fields whose indexing allows dynamic table insertion (`FieldIndexing::Allow`
-//! and pseudo-headers); fields marked `NoInsert` or `Never` never consult it.
+//! An encoder decides which fields are worth inserting into its dynamic table,
+//! and which entries of it a field section refers to, using a
+//! [`DynamicTablePolicy`]. It asks about an insertion only for fields whose
+//! indexing allows one (`FieldIndexing::Allow`), never for fields marked
+//! `NoInsert` or `Never`. It asks about a reference for a field of any
+//! indexing that an entry matches and the static table does not serve.
 //!
+//! [RFC 9204 §2.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.1
 //! [RFC 9204 §3.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2
 use alloc::vec::Vec;
 use core::fmt;
@@ -146,17 +149,133 @@ impl<N: AsBuf + ?Sized, V: AsBuf + ?Sized> fmt::Debug for InsertCandidate<'_, N,
     }
 }
 
+/// What a field line takes from the dynamic table entry it refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReferenceKind {
+    /// The name and the value: an indexed field line ([RFC 9204 §4.5.2]).
+    ///
+    /// [RFC 9204 §4.5.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.2
+    Entry,
+    /// The name alone, with the value as a literal: a literal field line with
+    /// name reference ([RFC 9204 §4.5.4]).
+    ///
+    /// [RFC 9204 §4.5.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.4
+    Name,
+}
+
+/// A read-only view of a reference to a dynamic table entry that a field
+/// section could make, offered to a [`DynamicTablePolicy`].
+pub struct ReferenceCandidate<'a, N: AsBuf + ?Sized = [u8], V: AsBuf + ?Sized = [u8]> {
+    pub(crate) name: &'a N,
+    pub(crate) value: &'a V,
+    pub(crate) kind: ReferenceKind,
+    pub(crate) bytes_until_eviction: VarInt,
+    pub(crate) outstanding_sections: usize,
+    pub(crate) outstanding_limit: usize,
+    pub(crate) section_has_references: bool,
+}
+
+impl<'a, N: AsBuf + ?Sized, V: AsBuf + ?Sized> ReferenceCandidate<'a, N, V> {
+    /// The name of the field to write, in wire bytes. The entry has the same
+    /// name.
+    pub const fn name(&self) -> &'a N {
+        self.name
+    }
+
+    /// The value of the field to write, in wire bytes. The entry has the same
+    /// value for [`ReferenceKind::Entry`], and can have another for
+    /// [`ReferenceKind::Name`].
+    ///
+    /// The value of a field marked `Never`, which can be a secret, is given
+    /// too, and the candidate does not say that the field is one: do not log or
+    /// keep the value, and do not let the answer depend on it.
+    pub const fn value(&self) -> &'a V {
+        self.value
+    }
+
+    /// What the field line would take from the entry.
+    pub const fn kind(&self) -> ReferenceKind {
+        self.kind
+    }
+
+    /// The most octets of entries, sized as in [RFC 9204 §3.2.1], that can
+    /// still be inserted before this entry has to be evicted.
+    ///
+    /// While a section that refers to the entry is outstanding the entry
+    /// cannot be evicted, and nothing can be inserted that needs its room. An
+    /// encoder that keeps referring to entries close to eviction stops its own
+    /// insertions ([RFC 9204 §2.1.1.1]).
+    ///
+    /// [RFC 9204 §2.1.1.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.1.1
+    /// [RFC 9204 §3.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.1
+    pub const fn bytes_until_eviction(&self) -> VarInt {
+        self.bytes_until_eviction
+    }
+
+    /// The field sections of the connection that refer to the dynamic table
+    /// and that the peer has not acknowledged, without the section being
+    /// encoded.
+    pub const fn outstanding_sections(&self) -> usize {
+        self.outstanding_sections
+    }
+
+    /// The most [`outstanding_sections`](Self::outstanding_sections) the
+    /// encoder allows. At this number it makes no reference and does not ask
+    /// the policy.
+    pub const fn outstanding_limit(&self) -> usize {
+        self.outstanding_limit
+    }
+
+    /// Whether the section being encoded already refers to the dynamic table.
+    /// If it does, one more reference does not add to the outstanding
+    /// sections.
+    pub const fn section_has_references(&self) -> bool {
+        self.section_has_references
+    }
+}
+
+impl<N: AsBuf + ?Sized, V: AsBuf + ?Sized> Copy for ReferenceCandidate<'_, N, V> {}
+
+impl<N: AsBuf + ?Sized, V: AsBuf + ?Sized> Clone for ReferenceCandidate<'_, N, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<N: AsBuf + ?Sized, V: AsBuf + ?Sized> fmt::Debug for ReferenceCandidate<'_, N, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReferenceCandidate")
+            .field("name", &Octets(self.name))
+            .field("value", &Octets(self.value))
+            .field("kind", &self.kind)
+            .field("bytes_until_eviction", &self.bytes_until_eviction)
+            .field("outstanding_sections", &self.outstanding_sections)
+            .field("outstanding_limit", &self.outstanding_limit)
+            .field("section_has_references", &self.section_has_references)
+            .finish()
+    }
+}
+
 /// Policy deciding which eligible fields the QPACK encoder inserts into its
-/// dynamic table.
+/// dynamic table, and which entries of the table its field sections refer to.
 ///
 /// The encoder consults [`should_insert`](Self::should_insert) only for fields
 /// whose indexing permits dynamic table insertion (`FieldIndexing::Allow`),
 /// and only when the dynamic table and its storage have room for the entry
 /// once the entries to evict are gone. Approval does not guarantee the
 /// insertion: it does not happen if the instruction does not fit the encoder
-/// stream limits, or if the storage fails to take the entry. Fields marked `NoInsert` or
-/// `Never` never call the policy. The callback runs while the encoder
-/// borrows the shared connection and must not reenter that connection.
+/// stream limits, or if the storage fails to take the entry. It is not consulted
+/// for fields marked `NoInsert` or `Never`.
+///
+/// It consults [`should_reference`](Self::should_reference) for fields of any
+/// indexing, `Never` included, when the peer is known to have an entry that
+/// matches. It is then given the value of a `Never` field as well, which it must
+/// not log or keep ([`ReferenceCandidate::value`]). The policy can only decline a
+/// reference. It cannot obtain one that the encoder does not offer, so it does
+/// not raise the bound on outstanding sections.
+///
+/// The callbacks run while the encoder borrows the shared connection and must
+/// not reenter that connection.
 pub trait DynamicTablePolicy {
     /// Returns `true` if `candidate` should be inserted into the dynamic table.
     ///
@@ -168,6 +287,31 @@ pub trait DynamicTablePolicy {
         &mut self,
         candidate: InsertCandidate<'_, N, V>,
     ) -> bool;
+
+    /// Returns `true` if the field section being encoded should make the
+    /// reference `candidate`. The default always does.
+    ///
+    /// For a field that an entry matches whole, the encoder asks about that
+    /// entry first ([`ReferenceKind::Entry`]), unless the field's indexing is
+    /// `Never`. If it makes no such reference, and the static table does not
+    /// have the name either, it asks about the newest entry with the name that
+    /// the peer is known to have ([`ReferenceKind::Name`]), which can be the
+    /// entry just declined. If the policy declines that too, the field is
+    /// written without the dynamic table. A field is not inserted while the table has it, so declining its
+    /// entry does not make a newer copy.
+    ///
+    /// Not called when the static table has the whole field, when the
+    /// outstanding sections are at the
+    /// [limit](ReferenceCandidate::outstanding_limit), or on a stream that
+    /// the encoder remembers as cancelled by the peer's decoder: no reference
+    /// is made then.
+    fn should_reference<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: ReferenceCandidate<'_, N, V>,
+    ) -> bool {
+        let _ = candidate;
+        true
+    }
 }
 
 /// The default [`DynamicTablePolicy`] used by connections unless configured

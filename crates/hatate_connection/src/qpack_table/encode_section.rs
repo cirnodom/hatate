@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     headers::{FlattenedField, Headers, flatten_pseudo},
-    policy::DynamicTablePolicy,
+    policy::{DynamicTablePolicy, ReferenceKind},
     quic::StreamId,
 };
 
@@ -100,7 +100,8 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// acknowledged dynamic table entries, emitting at most one insertion batch
     /// onto the encoder instruction stream for unblocked future sections. The
     /// section refers to no dynamic table entry when the encoder
-    /// [may not reference](EncoderTable::may_reference) one.
+    /// [may not reference](EncoderTable::may_reference) one, and otherwise to
+    /// those the policy [agrees to](DynamicTablePolicy::should_reference).
     ///
     /// On [`Frame::new`] failure (`TooLong`), releases any retained entries
     /// without recording an outstanding section or pushing encoder instructions.
@@ -230,7 +231,14 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         if let Some(pos) = static_exact {
             return PendingLine::StaticIndexed(pos);
         }
-        if may_reference && let Some(abs_idx) = self.encoder.find_known_exact(&name, &value) {
+        if may_reference
+            && let Some(abs_idx) = self.encoder.choose_reference(
+                ReferenceKind::Entry,
+                &name,
+                &value,
+                !referenced.is_empty(),
+            )
+        {
             retain_once(&mut self.encoder, referenced, abs_idx);
             return PendingLine::DynamicIndexed(abs_idx);
         }
@@ -268,7 +276,14 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
                 value,
             };
         }
-        if may_reference && let Some(abs_idx) = self.encoder.find_known_name(name) {
+        if may_reference
+            && let Some(abs_idx) = self.encoder.choose_reference(
+                ReferenceKind::Name,
+                name,
+                &value,
+                !referenced.is_empty(),
+            )
+        {
             retain_once(&mut self.encoder, referenced, abs_idx);
             return PendingLine::LiteralWithDynamicName {
                 never_index,

@@ -30,7 +30,7 @@
 //! The encoder uses the peer's dynamic table without blocking streams: it
 //! references only acknowledged entries, within the Known Received Count. It is
 //! guided by per-line `FieldIndexing` policies and a pluggable
-//! [`DynamicTablePolicy`] (default [`NameListPolicy`], configured through
+//! [`DynamicTablePolicy`], which decides on insertions and references (default [`NameListPolicy`], configured through
 //! [`ConnectionChoices`] and [`ConnectionConfig`]), with a single batch in
 //! flight on its encoder stream as backpressure. It keeps the entries it
 //! inserts in a record queue chosen through
@@ -169,13 +169,13 @@
 //! leaves the writer usable. Abandoning a write in progress can leave it inside
 //! a frame.
 //!
-//! An insertion policy borrows a candidate's name and value through `AsBuf`.
+//! A dynamic table policy borrows a candidate's name and value through `AsBuf`.
 //! Call `as_buf()` for an independent cursor on each pass; a cursor's first
 //! chunk may cover only part of the name or value. The table copies the name and
 //! value of an entry it inserts into its storage and keeps nothing of the input;
 //! a literal waiting to be written shares its input until it is written or
 //! abandoned. The encoder accesses and drops field storage and calls the
-//! insertion policy while borrowing the shared connection, so byte cursors,
+//! dynamic table policy while borrowing the shared connection, so byte cursors,
 //! destructors and policy callbacks must not reenter that connection. Eviction
 //! requires both acknowledgment of the insertion and release of every
 //! outstanding field section reference.
@@ -305,7 +305,10 @@ pub use origins::{
     DecodedField, DecoderOrigins, FieldCapture, FieldRead, Insertion, RangesOnly, ReferencedEntry,
     WithReadSegments,
 };
-pub use policy::{DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy};
+pub use policy::{
+    DefaultDynamicTablePolicy, DynamicTablePolicy, InsertCandidate, NameListPolicy,
+    ReferenceCandidate, ReferenceKind,
+};
 pub use protocol::{ConnectionComposition, PartKeeps};
 pub use qpack_table::EncoderEntryMeta;
 pub use request_reader::{

@@ -16,7 +16,8 @@ use common::{
 };
 use hatate_connection::{
     ConnectionConfig, DynamicTablePolicy, InsertCandidate, LayerChoices, NameListPolicy,
-    QpackConfig, quic::BidirectionalStream, test_support::memory_layers,
+    QpackConfig, ReferenceCandidate, ReferenceKind, quic::BidirectionalStream,
+    test_support::memory_layers,
 };
 use hatate_qpack::{
     encoder_instruction::EncoderInstruction,
@@ -409,4 +410,96 @@ fn stateful_policy_inserts_on_second_occurrence_and_hits_on_third() {
             index: TableIndex::Relative { .. }
         })
     ));
+}
+
+/// Inserts everything, and refers to entries for their names only.
+#[derive(Default)]
+struct NamesOnlyPolicy;
+
+impl DynamicTablePolicy for NamesOnlyPolicy {
+    fn should_insert<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        _candidate: InsertCandidate<'_, N, V>,
+    ) -> bool {
+        true
+    }
+
+    fn should_reference<N: AsBuf + ?Sized, V: AsBuf + ?Sized>(
+        &mut self,
+        candidate: ReferenceCandidate<'_, N, V>,
+    ) -> bool {
+        candidate.kind() == ReferenceKind::Name
+    }
+}
+
+#[test]
+fn a_policy_chosen_by_the_host_declines_references() {
+    let (cl, sl) = memory_layers();
+    let client_spy = SpyLayer::new(cl);
+    let config: ConnectionConfig<LayerChoices<SpyLayer, NamesOnlyPolicy>> =
+        ConnectionConfig::default();
+    let mut client_conn = SpyConn::new(client_spy.clone(), Role::Client, config);
+    let mut server_conn: SpyConn<NameListPolicy> =
+        SpyConn::new(SpyLayer::new(sl), Role::Server, ConnectionConfig::default());
+    let client = client_conn.handle.clone();
+    let server = server_conn.handle.clone();
+
+    let requests =
+        ["/1", "/2"].map(|path| make_req(path, &[("x-kept", "value", FieldIndexing::Allow)]));
+    let mut ids = Vec::new();
+    let mut seen = Vec::new();
+    run_spy(
+        &mut client_conn,
+        &mut server_conn,
+        vec![
+            Box::pin(async {
+                for _ in 0..requests.len() {
+                    let BidirectionalStream {
+                        receive: mut r,
+                        send: mut w,
+                    } = server.accept_request().await.unwrap();
+                    seen.push(read_spy_head(&mut r).await);
+                    read_spy_end(&mut r).await;
+                    w.write_headers(&response_headers(200, &[])).await.unwrap();
+                    w.finish().unwrap();
+                }
+            }),
+            Box::pin(async {
+                // The encoder uses no table before the server's SETTINGS.
+                client.peer_settings(|_| ()).await.unwrap();
+                for request in &requests {
+                    let BidirectionalStream {
+                        receive: mut r,
+                        send: mut w,
+                    } = client.open_request().await.unwrap();
+                    ids.push(w.id());
+                    w.write_headers(request).await.unwrap();
+                    w.finish().unwrap();
+                    let _ = read_spy_head(&mut r).await;
+                    read_spy_end(&mut r).await;
+                    // The insertions are acknowledged before the next request.
+                    for _ in 0..10 {
+                        yield_now().await;
+                    }
+                }
+            }),
+        ],
+    );
+    settle_spy(&mut client_conn, &mut server_conn);
+
+    assert_eq!(seen, requests);
+    let (_, lines) = first_headers_prefix_and_lines(&client_spy.bidi_bytes(ids[1]));
+    assert!(matches!(
+        lines.last(),
+        Some(WireFieldLine::LiteralWithNameReference {
+            name: TableIndex::Relative { .. },
+            ..
+        })
+    ));
+    assert!(!lines.iter().any(|line| matches!(
+        line,
+        WireFieldLine::Indexed {
+            index: TableIndex::Relative { .. }
+        }
+    )));
 }

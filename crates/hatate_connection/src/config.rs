@@ -27,7 +27,7 @@ pub trait ConnectionChoices: 'static {
     /// fields and lends frames while retaining their headers in the stream.
     type Layer: QuicLayer<ReceiveStream: Receiver<Family: Read<Metadata: Combine + Clone + Unpin>>>
         + 'static;
-    /// The QPACK encoder dynamic table insertion policy.
+    /// The QPACK encoder dynamic table policy.
     type EncoderPolicy: DynamicTablePolicy + 'static = NameListPolicy;
     /// Where the QPACK encoder dynamic table keeps its entries.
     ///
@@ -112,7 +112,7 @@ pub struct QpackConfig<P = NameListPolicy, D = ()> {
     /// bounded further by the peer's `SETTINGS_QPACK_MAX_TABLE_CAPACITY`.
     pub encoder_table_capacity: VarInt,
     /// Policy controlling which fields the encoder inserts into its dynamic
-    /// table.
+    /// table and which entries its field sections refer to.
     pub encoder_policy: P,
     /// State for recording the origins of decoded fields. The connection
     /// takes ownership of it when it builds its QPACK tables.

@@ -37,6 +37,7 @@ use crate::{
     test_support::{HeadersOutcome, decode_headers},
 };
 
+mod references;
 mod retention;
 
 fn stream(id: u32) -> StreamId {
