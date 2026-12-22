@@ -23,6 +23,7 @@ use hatate_connection_web_transport::{
     WebTransportConnection,
 };
 use hatate_wire::{Role, error_code::ErrorCode};
+use hatate_wire_web_transport::WtEnabled;
 
 struct DatagramsFirst;
 hatate_connection::composition!(
@@ -298,16 +299,6 @@ fn a_server_checks_what_webtransport_requires_of_the_client() {
     assert_eq!(
         server_finds_missing(
             Locals {
-                web_transport: Settings { wt_enabled: None },
-                ..Locals::default()
-            },
-            |_| {}
-        ),
-        ClientRequirement::WtEnabled
-    );
-    assert_eq!(
-        server_finds_missing(
-            Locals {
                 datagram: DatagramConfig {
                     h3_datagram: None,
                     ..DatagramConfig::default()
@@ -333,6 +324,21 @@ fn a_server_checks_what_webtransport_requires_of_the_client() {
         }),
         ClientRequirement::ResetStreamAt
     );
+}
+
+#[test]
+fn a_server_does_not_require_wt_enabled_of_the_client() {
+    for wt_enabled in [None, Some(WtEnabled::new(false))] {
+        let client = Locals {
+            web_transport: Settings { wt_enabled },
+            ..Locals::default()
+        };
+        let (client, server) = pair(client, Locals::default());
+        let streams = request_streams(&client, &server, connect("/session"));
+        let session = Session::declare(streams.server)
+            .unwrap_or_else(|error| panic!("{wt_enabled:?}: {error:?}"));
+        assert_eq!(session.state(), SessionState::Declared);
+    }
 }
 
 #[test]

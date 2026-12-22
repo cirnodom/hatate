@@ -46,7 +46,10 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
     server.poll_driver();
     let mut settings = CLIENT_CONTROL;
     if result == Outcome::Disabled {
-        *settings.last_mut().unwrap() = 0;
+        // SETTINGS_H3_DATAGRAM = 0, which leaves the client short of what
+        // WebTransport requires.
+        assert_eq!(settings[3..5], [0x33, 0x01]);
+        settings[4] = 0;
     }
     let control = peer.open_unidirectional();
     control.write(&settings[..split]);
@@ -101,7 +104,7 @@ fn arrival(split: usize, data_first: bool, result: Outcome) {
         assert!(matches!(
             attempt,
             Err(DeclareSessionError::ClientRequirementNotMet {
-                requirement: ClientRequirement::WtEnabled
+                requirement: ClientRequirement::H3Datagram
             })
         ));
         assert_eq!(connect.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));

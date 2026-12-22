@@ -168,7 +168,6 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                     }
                     Role::Server => {
                         let missing = [
-                            (wt_enabled, ClientRequirement::WtEnabled),
                             (h3_datagram, ClientRequirement::H3Datagram),
                             (
                                 max_datagram_frame_size,
@@ -318,15 +317,16 @@ pub enum ServerRequirement {
 }
 
 /// What WebTransport requires of a client, which a server checks before it
-/// declares a session ([draft §3.1], [draft §7.1]).
+/// declares a session ([draft §3.1]).
+///
+/// SETTINGS_WT_ENABLED is not among them: the setting "has no meaning when
+/// sent by a client; a server MUST ignore it" ([draft §3.1]). A client of a
+/// draft version still sends it, and a server does not refuse a session over
+/// its value or its absence.
 ///
 /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
-/// [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClientRequirement {
-    /// SETTINGS_WT_ENABLED with the value 1, which a client of a draft
-    /// version sends for the version it uses.
-    WtEnabled,
     /// SETTINGS_H3_DATAGRAM with the value 1.
     H3Datagram,
     /// A `max_datagram_frame_size` transport parameter above 0.
@@ -350,7 +350,6 @@ impl fmt::Display for ServerRequirement {
 impl fmt::Display for ClientRequirement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::WtEnabled => "SETTINGS_WT_ENABLED with the value 1",
             Self::H3Datagram => "SETTINGS_H3_DATAGRAM with the value 1",
             Self::MaxDatagramFrameSize => "a max_datagram_frame_size transport parameter above 0",
             Self::ResetStreamAt => "the reset_stream_at transport parameter",

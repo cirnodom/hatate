@@ -47,9 +47,10 @@
 //! ```
 //!
 //! Both endpoints send SETTINGS_WT_ENABLED with value 1 by default.
-//! The server advertises support ([draft §3.1]) and the client identifies
-//! its draft version ([draft §7.1]). WebTransport flow control is disabled
-//! and the connection admits one session at a time ([draft §5.1]).
+//! The server advertises support ([draft §3.1]), which a client requires of
+//! it, and the client identifies its draft version ([draft §7.1]), which a
+//! server does not require of it ([draft §3.1]). WebTransport flow control
+//! is disabled and the connection admits one session at a time ([draft §5.1]).
 //!
 //! # Handshake
 //!
@@ -377,7 +378,8 @@ where
 pub struct Settings {
     /// SETTINGS_WT_ENABLED, which both endpoints send while WebTransport is
     /// a draft ([draft §7.1]): `None` leaves it out, and a value of 0 says
-    /// that this endpoint does not support it.
+    /// that this endpoint does not support it. A client requires the value 1
+    /// of its server; a server ignores what its client sent.
     ///
     /// [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
     pub wt_enabled: Option<WtEnabled>,
