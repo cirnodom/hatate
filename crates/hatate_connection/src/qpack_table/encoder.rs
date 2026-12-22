@@ -53,6 +53,25 @@ const ENTRY_OVERHEAD: u64 = 32;
 /// [RFC 9204 §3.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.1
 const MIN_USEFUL_CAPACITY: u64 = ENTRY_OVERHEAD;
 
+/// The most field sections that refer to the dynamic table and are not yet
+/// acknowledged, over all the streams of a connection.
+///
+/// A section stays recorded until the peer's decoder acknowledges it or
+/// cancels its stream ([RFC 9204 §4.4]), so without a bound a peer that does
+/// neither makes the record grow with every section this endpoint writes.
+/// With this many outstanding, the sections encoded next refer to no entry of
+/// the dynamic table, neither a whole entry nor a name: they use the static
+/// table and literals, and are not recorded. The connection stays open and
+/// entries are still inserted, as far as the references already recorded
+/// allow. References resume once an acknowledgment, a cancellation or a
+/// section that was not sent brings the count below the bound.
+///
+/// The insertion policy cannot raise or bypass the bound. The number is not
+/// based on a measurement of performance.
+///
+/// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
+const MAX_OUTSTANDING_SECTIONS: usize = 1024;
+
 /// An instruction of the peer's decoder cannot be applied to what this
 /// endpoint's encoder has sent ([RFC 9204 §4.4]).
 ///
@@ -131,6 +150,8 @@ pub(crate) struct EncoderTable<P, S> {
     known_received: InsertCount,
     next_section_token: u64,
     outstanding: BTreeMap<StreamId, VecDeque<OutstandingSection>>,
+    /// The sections in `outstanding`, over all its streams.
+    outstanding_sections: usize,
     policy: P,
 }
 
@@ -150,6 +171,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
             known_received: InsertCount::ZERO,
             next_section_token: 0,
             outstanding: BTreeMap::new(),
+            outstanding_sections: 0,
             policy,
         }
     }
@@ -241,6 +263,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
                 if sections.is_empty() {
                     self.outstanding.remove(&stream);
                 }
+                self.outstanding_sections -= 1;
                 for abs_idx in section.referenced {
                     self.release_entry(abs_idx);
                 }
@@ -250,6 +273,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
             DecoderInstruction::StreamCancellation(cancel) => {
                 let stream = StreamId::new(cancel.stream_id.value.value().get());
                 if let Some(sections) = self.outstanding.remove(&stream) {
+                    self.outstanding_sections -= sections.len();
                     for section in sections {
                         for abs_idx in section.referenced {
                             self.release_entry(abs_idx);
@@ -358,6 +382,12 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
         entry.ref_count = entry.ref_count.saturating_sub(1);
     }
 
+    /// Whether the next field section may refer to entries of the dynamic
+    /// table: not while [`MAX_OUTSTANDING_SECTIONS`] are outstanding.
+    pub(crate) const fn may_reference(&self) -> bool {
+        self.outstanding_sections < MAX_OUTSTANDING_SECTIONS
+    }
+
     /// Records an unacknowledged field section on `stream` whose referenced
     /// entries have already been retained via [`retain_entry`](Self::retain_entry).
     ///
@@ -380,6 +410,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
         }
         let token = SectionToken(self.next_section_token);
         self.next_section_token += 1;
+        self.outstanding_sections += 1;
         self.outstanding
             .entry(stream)
             .or_default()
@@ -402,6 +433,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
             if sections.is_empty() {
                 self.outstanding.remove(&stream);
             }
+            self.outstanding_sections -= 1;
             for abs_idx in section.referenced {
                 self.release_entry(abs_idx);
             }

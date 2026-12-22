@@ -14,6 +14,7 @@ use nitori_buffer::record_queue::{IndexedRecordQueue as _, ring::RingRecordQueue
 use nitori_call::ReceiverAccess;
 use nitori_io::{Read, ReadChunk};
 
+mod outstanding;
 mod storage;
 
 use super::*;

@@ -228,6 +228,7 @@ fn segmented_candidates_reach_the_policy_and_pending_literal_in_wire_order() {
                 indexing: FieldIndexing::Allow,
             },
             true,
+            true,
             &mut batch,
             &mut references,
         )

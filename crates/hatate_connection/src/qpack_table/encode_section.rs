@@ -98,7 +98,9 @@ impl PendingLine {
 impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// Encodes `headers` for `stream` into a HEADERS [`Frame`] using static and
     /// acknowledged dynamic table entries, emitting at most one insertion batch
-    /// onto the encoder instruction stream for unblocked future sections.
+    /// onto the encoder instruction stream for unblocked future sections. The
+    /// section refers to no dynamic table entry when the encoder
+    /// [may not reference](EncoderTable::may_reference) one.
     ///
     /// On [`Frame::new`] failure (`TooLong`), releases any retained entries
     /// without recording an outstanding section or pushing encoder instructions.
@@ -111,6 +113,9 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         >,
     ) -> Result<(HeadersFrame, Option<SectionToken>), u64> {
         let allow_insert = self.encoder_instructions.can_insert();
+        // Asked once: the section is recorded once, however many entries it
+        // refers to.
+        let may_reference = self.encoder.may_reference();
         let mut insert_batch = Vec::new();
         let mut referenced = Vec::new();
         let pseudo = flatten_pseudo(headers.pseudo);
@@ -119,6 +124,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         for field in pseudo {
             pending_lines.push(self.encode_field(
                 field,
+                may_reference,
                 allow_insert,
                 &mut insert_batch,
                 &mut referenced,
@@ -136,6 +142,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
                     value: value.into_bytes(),
                     indexing,
                 },
+                may_reference,
                 allow_insert,
                 &mut insert_batch,
                 &mut referenced,
@@ -199,6 +206,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     fn encode_field<N: AsBuf, V: AsBuf>(
         &mut self,
         field: FlattenedField<N, V>,
+        may_reference: bool,
         allow_insert: bool,
         insert_batch: &mut Vec<u8>,
         referenced: &mut Vec<AbsoluteIndex>,
@@ -215,13 +223,14 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
                 static_name,
                 &name,
                 retain_bytes(&value),
+                may_reference,
                 referenced,
             );
         }
         if let Some(pos) = static_exact {
             return PendingLine::StaticIndexed(pos);
         }
-        if let Some(abs_idx) = self.encoder.find_known_exact(&name, &value) {
+        if may_reference && let Some(abs_idx) = self.encoder.find_known_exact(&name, &value) {
             retain_once(&mut self.encoder, referenced, abs_idx);
             return PendingLine::DynamicIndexed(abs_idx);
         }
@@ -233,7 +242,14 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         {
             insert_batch.extend_from_slice(&inserted.instruction);
         }
-        self.encode_literal_name(false, static_name, &name, retain_bytes(&value), referenced)
+        self.encode_literal_name(
+            false,
+            static_name,
+            &name,
+            retain_bytes(&value),
+            may_reference,
+            referenced,
+        )
     }
 
     fn encode_literal_name(
@@ -242,6 +258,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         static_name: Option<usize>,
         name: &(impl AsBuf + ?Sized),
         value: Bytes,
+        may_reference: bool,
         referenced: &mut Vec<AbsoluteIndex>,
     ) -> PendingLine {
         if let Some(pos) = static_name {
@@ -251,7 +268,7 @@ impl<P: DynamicTablePolicy, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
                 value,
             };
         }
-        if let Some(abs_idx) = self.encoder.find_known_name(name) {
+        if may_reference && let Some(abs_idx) = self.encoder.find_known_name(name) {
             retain_once(&mut self.encoder, referenced, abs_idx);
             return PendingLine::LiteralWithDynamicName {
                 never_index,
