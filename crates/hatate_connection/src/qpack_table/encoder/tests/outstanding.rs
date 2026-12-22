@@ -179,39 +179,25 @@ fn a_cancelled_stream_is_not_referred_for() {
 }
 
 #[test]
-fn a_full_record_of_cancelled_streams_drops_the_lowest_identifier() {
+fn a_full_record_of_cancelled_streams_forgets_the_first_recorded() {
     let mut tables = seeded();
+    // From the highest identifier to the lowest: the order of arrival counts,
+    // not the identifier.
+    let cancelled = |n: u32| 4 * (CANCELLED - n);
     for n in 0..CANCELLED {
-        tables.encoder.apply(&cancel(4 * n)).unwrap();
+        tables.encoder.apply(&cancel(cancelled(n))).unwrap();
     }
-    assert!(!refers(&mut tables, 0, "one", FieldIndexing::Allow));
-    tables.encoder.apply(&cancel(4 * CANCELLED)).unwrap();
-    assert!(refers(&mut tables, 0, "one", FieldIndexing::Allow));
-    for n in 1..=CANCELLED {
-        assert!(
-            !refers(&mut tables, 4 * n, "one", FieldIndexing::Allow),
-            "{n}"
-        );
-    }
+    // A second cancellation of a stream takes no more room.
+    tables.encoder.apply(&cancel(cancelled(1))).unwrap();
+    assert!(!tables.encoder.may_reference(stream(cancelled(0))));
 
-    // Cancellations of high identifiers displace the low ones: the record
-    // does not grow with them.
-    for n in 0..10_000 {
-        tables.encoder.apply(&cancel(1_000_000 + 4 * n)).unwrap();
+    tables.encoder.apply(&cancel(0)).unwrap();
+    assert!(!tables.encoder.may_reference(stream(0)));
+    assert!(tables.encoder.may_reference(stream(cancelled(0))));
+    for n in 1..CANCELLED {
+        assert!(!tables.encoder.may_reference(stream(cancelled(n))), "{n}");
     }
     assert_eq!(tables.encoder.cancelled.len(), CANCELLED as usize);
-    assert!(refers(
-        &mut tables,
-        4 * CANCELLED,
-        "one",
-        FieldIndexing::Allow
-    ));
-    assert!(!refers(
-        &mut tables,
-        1_000_000 + 4 * 9_999,
-        "one",
-        FieldIndexing::Allow
-    ));
 }
 
 #[test]

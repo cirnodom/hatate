@@ -3,7 +3,14 @@
 //! stay in the dynamic table.
 mod common;
 
-use std::task::Poll;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+};
+
+use bytes::BytesMut;
 
 use common::{
     Played, Seen, Writer, fields, marked, played,
@@ -16,6 +23,7 @@ use hatate_connection::{
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use iku_semantics::status::StatusCode;
+use nitori_io::PollReadExt as _;
 
 /// A server whose peer offers a dynamic table and plays its decoder.
 struct Encoding {
@@ -318,4 +326,46 @@ fn no_order_of_cancellation_and_head_leaves_an_entry_held() {
     ] {
         assert_eq!(inserted_after(cancellation), 6, "{cancellation:?}");
     }
+}
+
+/// A waker that unwinds.
+struct Unwinding;
+
+impl Wake for Unwinding {
+    fn wake(self: Arc<Self>) {
+        panic!("the reader's waker unwinds");
+    }
+}
+
+#[test]
+fn a_head_whose_write_unwinds_after_octets_were_taken_keeps_its_references() {
+    let mut server = full_table();
+    let Request {
+        mut receive,
+        mut writer,
+        id,
+    } = server.request_granting(Some(12));
+    // The stream wakes the peer's reader once it has taken octets.
+    let waker = Waker::from(Arc::new(Unwinding));
+    let mut out = BytesMut::with_capacity(64);
+    assert!(
+        Pin::new(&mut receive)
+            .poll_read(&mut Context::from_waker(&waker), &mut out)
+            .is_pending()
+    );
+    let head = referring_head();
+    let mut write = Box::pin(writer.write_headers(&head));
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        write
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }));
+    assert!(unwound.is_err());
+    drop(write);
+    assert!(!receive.read_available().is_empty());
+    assert!(!server.inserts("bb4"), "the oldest entry was evicted");
+
+    server.cancel(id);
+    assert!(server.inserts("bb5"));
 }

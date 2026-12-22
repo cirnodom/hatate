@@ -186,6 +186,6 @@ fn early_stop_sending_and_stream_cancellation_on_failed_write_headers_does_not_l
     assert_eq!(
         inserted_values,
         [b"111111".to_vec(), b"222222".to_vec(), b"333333".to_vec()],
-        "expected x-c insertion after failed write_headers rolled back ref_count: {inserted_values:?}"
+        "expected x-c insertion after a failed write_headers: {inserted_values:?}"
     );
 }

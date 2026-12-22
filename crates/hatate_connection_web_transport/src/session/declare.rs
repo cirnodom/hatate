@@ -322,9 +322,12 @@ pub enum ServerRequirement {
 /// SETTINGS_WT_ENABLED is not among them: the setting "has no meaning when
 /// sent by a client; a server MUST ignore it" ([draft §3.1]). A client of a
 /// draft version still sends it, and a server does not refuse a session over
-/// its value or its absence.
+/// its value or its absence. A server of several draft versions would read
+/// which of them the client offers from the setting's code point
+/// ([draft §7.1]); this crate has one.
 ///
 /// [draft §3.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.1
+/// [draft §7.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-7.1
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClientRequirement {
     /// SETTINGS_H3_DATAGRAM with the value 1.

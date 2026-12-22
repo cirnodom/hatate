@@ -71,3 +71,22 @@ fn a_client_closes_the_connection_over_a_value_other_than_0_or_1() {
         assert_eq!(client.handle.end().is_some(), closes, "{value}");
     }
 }
+
+#[test]
+fn a_server_ignores_a_repeat_of_the_setting() {
+    // SETTINGS_H3_DATAGRAM = 1, then SETTINGS_WT_ENABLED = 2 and = 63.
+    let control = [
+        0x00, 0x04, 0x0c, 0x33, 0x01, 0xa0, 0xb8, 0x93, 0x3b, 0x02, 0xa0, 0xb8, 0x93, 0x3b, 0x3f,
+    ];
+    let (_peer, server) = endpoint(Role::Server, control, 0x3f);
+    server.poll_driver();
+    assert!(server.handle.end().is_none());
+    let kept = complete(
+        &[&server],
+        server
+            .handle
+            .peer_settings(|settings| settings.find::<WtEnabled>()),
+    )
+    .unwrap();
+    assert_eq!(kept, None);
+}

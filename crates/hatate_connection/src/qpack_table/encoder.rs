@@ -9,7 +9,7 @@ mod entries;
 mod tests;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
 
@@ -84,8 +84,9 @@ const MAX_OUTSTANDING_SECTIONS: usize = 1024;
 /// The memory can be bounded because forgetting a stream only risks one such
 /// record that lasts as long as the connection, which
 /// [`MAX_OUTSTANDING_SECTIONS`] bounds. A peer that fills the memory affects
-/// its own connection only. When it is full, the lowest identifier is
-/// forgotten.
+/// its own connection only. When it is full, the stream recorded first is
+/// forgotten: the section that races with a cancellation is encoded soon after
+/// it, if at all.
 ///
 /// [RFC 9204 §4.4.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.2
 const MAX_CANCELLED_STREAMS: usize = 256;
@@ -171,8 +172,8 @@ pub(crate) struct EncoderTable<P, S> {
     /// The sections in `outstanding`, over all its streams.
     outstanding_sections: usize,
     /// The streams the peer's decoder cancelled last, at most
-    /// [`MAX_CANCELLED_STREAMS`].
-    cancelled: BTreeSet<StreamId>,
+    /// [`MAX_CANCELLED_STREAMS`], in the order they were recorded.
+    cancelled: VecDeque<StreamId>,
     policy: P,
 }
 
@@ -193,7 +194,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
             next_section_token: 0,
             outstanding: BTreeMap::new(),
             outstanding_sections: 0,
-            cancelled: BTreeSet::new(),
+            cancelled: VecDeque::new(),
             policy,
         }
     }
@@ -305,11 +306,13 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
                 // Once the peer's settings leave no table, there is nothing a
                 // section could refer to. Before they arrive there may still
                 // be one: the settings come on another stream.
-                if self.peer_max_capacity.is_none() || self.capacity != VarInt::ZERO {
-                    self.cancelled.insert(stream);
-                    if self.cancelled.len() > MAX_CANCELLED_STREAMS {
-                        self.cancelled.pop_first();
+                if (self.peer_max_capacity.is_none() || self.capacity != VarInt::ZERO)
+                    && !self.cancelled.contains(&stream)
+                {
+                    if self.cancelled.len() == MAX_CANCELLED_STREAMS {
+                        self.cancelled.pop_front();
                     }
+                    self.cancelled.push_back(stream);
                 }
                 Ok(())
             }
