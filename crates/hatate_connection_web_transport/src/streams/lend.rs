@@ -155,19 +155,32 @@ impl<S: WebTransportConnection> Send<S> {
     pub(super) fn with_write<R, E>(
         &mut self,
         cx: &mut Context<'_>,
+        empty: bool,
         operation: impl FnOnce(&mut Writer<S>, &mut Context<'_>) -> Poll<Result<R, E>>,
     ) -> Poll<Result<R, StreamError<E>>>
     where
         Layer<S>: PeerStopCode<E>,
     {
         let stream = self.id();
-        let held = self
-            .streams
-            .on(|b| b.live.writes.get_mut(&stream).and_then(Option::take));
-        let Ok(held) = held else {
-            return Poll::Ready(Err(StreamError::Ended {
-                source: StreamsEndedError,
-            }));
+        let held = self.streams.on(|b| {
+            let heading = b.live.headings.get_mut(stream).is_some();
+            let Some(slot) = b.live.writes.get_mut(&stream) else {
+                return Poll::Ready(None);
+            };
+            // Nothing is written before the header. An empty write is no
+            // exception, but it does not wait either.
+            if heading
+                && !empty
+                && let Some(Sending { end, .. }) = slot
+            {
+                return end.observe(cx, Poll::Pending, &mut b.live.wakes);
+            }
+            Poll::Ready(slot.take())
+        });
+        let held = match held {
+            Ok(Poll::Ready(held)) => held,
+            Ok(Poll::Pending) => return Poll::Pending,
+            Err(source) => return Poll::Ready(Err(StreamError::Ended { source })),
         };
         let mut lent = Writing {
             session: &self.streams,
@@ -208,14 +221,16 @@ where
         Self: 'v,
         F: for<'l> FnOnce(&mut LentBuffer<Self::Buffer<'l>>) -> Result<Filled<T, O>, A>,
     {
-        host.get_pin_mut().get_mut().with_write(cx, |io, cx| {
-            let view = Pin::new(io).view();
-            <WriteFamily<S> as WriteLent<O>>::poll_write_lent(
-                core::pin::pin!(view),
-                cx,
-                wanted,
-                fill,
-            )
-        })
+        host.get_pin_mut()
+            .get_mut()
+            .with_write(cx, false, |io, cx| {
+                let view = Pin::new(io).view();
+                <WriteFamily<S> as WriteLent<O>>::poll_write_lent(
+                    core::pin::pin!(view),
+                    cx,
+                    wanted,
+                    fill,
+                )
+            })
     }
 }

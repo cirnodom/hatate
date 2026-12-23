@@ -1,26 +1,59 @@
 //! Ownership is checked before a WT data stream gets its first write.
 use super::super::*;
-use hatate_connection::{protocol::StreamSide, quic::WriteReliablePrefix};
+use hatate_connection::{
+    protocol::StreamSide, quic::RequirePrefix, test_support::MemoryPrefixError,
+};
 use hatate_connection_web_transport::OpenError;
 
 #[derive(Default)]
 pub(crate) struct Held {
     pub(crate) read: bool,
     pub(crate) write: bool,
+    /// The sending direction ends before the header can be required.
+    pub(crate) ended: bool,
     pub(crate) receive: Option<MemoryReceiveStream>,
     pub(crate) send: Option<MemorySendStream>,
 }
 
-impl WriteReliablePrefix for LimitedSend {
-    type Options = ();
-    type PrefixError = <MemorySendStream as WriteReliablePrefix>::PrefixError;
-    fn write_reliable_prefix(
-        &mut self,
-        bytes: &[u8],
-        options: (),
-    ) -> Result<(), Self::PrefixError> {
-        self.inner.write_reliable_prefix(bytes, options)
+impl RequirePrefix for LimitedSend {
+    type PrefixOptions = ();
+    type PrefixError = <MemorySendStream as RequirePrefix>::PrefixError;
+    fn require_prefix(&mut self, end: sakuya_var_int::VarInt) -> Result<(), Self::PrefixError> {
+        self.inner.require_prefix(end)
     }
+}
+
+#[test]
+fn a_stream_that_cannot_keep_its_header_in_a_reset_is_not_handed_over() {
+    let mut rig = Rig::declared();
+    rig.window.borrow_mut().remaining = SUCCESS.len();
+    complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
+    let streams = rig.session.share();
+    while rig.peer.accept_unidirectional().is_some() {}
+    rig.window.borrow_mut().opened.ended = true;
+    assert!(matches!(
+        complete(&rig.driver, streams.open_unidirectional()),
+        Err(OpenError::Prefix {
+            source: MemoryPrefixError::Ended
+        })
+    ));
+    assert!(matches!(
+        complete(&rig.driver, streams.open_bidirectional()),
+        Err(OpenError::Prefix {
+            source: MemoryPrefixError::Ended
+        })
+    ));
+    let pair = rig.peer.accept_bidirectional().unwrap();
+    assert_eq!(pair.send.stopped(), Some(ErrorCode::H3_INTERNAL_ERROR));
+    for peer in [rig.peer.accept_unidirectional().unwrap(), pair.receive] {
+        assert_eq!(peer.reset_code(), Some(ErrorCode::H3_INTERNAL_ERROR));
+        assert!(peer.read_available().is_empty());
+        assert_eq!(peer.sending_handles(), 0);
+    }
+    // Only these streams failed.
+    rig.window.borrow_mut().opened = Held::default();
+    complete(&rig.driver, streams.open_bidirectional()).unwrap();
+    assert_eq!(rig.peer.closed(), None);
 }
 
 #[test]

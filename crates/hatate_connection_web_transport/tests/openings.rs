@@ -119,9 +119,12 @@ fn a_cancelled_open_leaves_the_first_number_and_write_budget_unused() {
         };
         assert_eq!(sent.id().get().get(), 14);
         let raw = pair.server.layer.accept_unidirectional().unwrap();
-        assert!(raw.read_available().is_empty());
+        let mut seen = raw.read_available();
+        assert_eq!(seen.len(), cut);
         raw.grant_write(3 - cut);
-        assert_eq!(raw.read_available(), [0x40, 0x54, 0]);
+        pair.client.poll_driver();
+        seen.extend(raw.read_available());
+        assert_eq!(seen, [0x40, 0x54, 0]);
         assert!(pair.server.layer.accept_unidirectional().is_none());
     }
 }
@@ -149,10 +152,13 @@ fn a_rejected_application_write_can_never_overtake_a_pending_header() {
             .unwrap();
         assert!(signal.count() > before);
         assert!(matches!(poll(write), Poll::Ready(Err(_))));
-        assert!(peer.receive.read_available().is_empty());
+        let mut seen = peer.receive.read_available();
+        assert_eq!(seen.len(), cut);
         assert_eq!(peer.receive.reset_code(), None);
         peer.receive.grant_write(3 - cut);
-        assert_eq!(peer.receive.read_available(), [0x40, 0x41, 0]);
+        pair.client.poll_driver();
+        seen.extend(peer.receive.read_available());
+        assert_eq!(seen, [0x40, 0x41, 0]);
         assert_eq!(peer.receive.reset_code(), Some(WT_SESSION_GONE));
         assert_eq!(peer.receive.reliable_size(), Some(VarInt::from_u32(3)));
         assert_eq!(peer.send.stopped(), Some(WT_SESSION_GONE));
@@ -181,10 +187,11 @@ fn opening_in_the_other_order_assigns_a_write_budget_to_the_stream_that_opened_f
     let quick = pair.client.layer.accept_bidirectional().unwrap();
     assert_eq!(slow.receive.stream_id(), second.receive.id());
     assert_eq!(quick.receive.stream_id(), first.receive.id());
-    assert!(slow.receive.read_available().is_empty());
+    assert_eq!(slow.receive.read_available(), [0x40]);
     assert_eq!(quick.receive.read_available(), [0x40, 0x41, 0]);
     slow.receive.grant_write(2);
-    assert_eq!(slow.receive.read_available(), [0x40, 0x41, 0]);
+    pair.server.poll_driver();
+    assert_eq!(slow.receive.read_available(), [0x41, 0]);
 }
 
 #[test]
@@ -220,7 +227,6 @@ fn reset_preserves_the_header_and_only_the_requested_payload_after_delayed_admis
         panic!("stream credit is available");
     };
     let raw = pair.server.layer.accept_unidirectional().unwrap();
-    assert!(raw.read_available().is_empty());
     raw.grant_write(16);
     assert_eq!(app.id(), raw.stream_id());
     complete(

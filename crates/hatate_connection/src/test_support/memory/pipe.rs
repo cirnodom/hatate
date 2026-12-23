@@ -54,8 +54,6 @@ pub enum MemoryResetError {
     CodeChanged,
     /// A prior reset kept fewer bytes.
     Increased,
-    /// The reset would discard part of the mandatory opening prefix.
-    BelowPrefix,
     /// The reliable prefix exceeds the bytes sent.
     PastFinalSize,
     /// The stream length exceeds the QUIC offset range.
@@ -108,18 +106,8 @@ pub(super) struct Pipe {
 
 impl Pipe {
     pub(super) fn stop(&mut self, code: ErrorCode) {
-        if let Some(floor) = self
-            .prefix
-            .floor()
-            .or_else(|| self.reset_reply_on_stop.then_some(VarInt::ZERO))
-        {
-            let first = *self.stopped.get_or_insert(code);
-            if !self.acknowledged && matches!(self.end, End::Open | End::Finished) {
-                let _ = self.reset_at(first, floor);
-            }
-        } else {
-            self.stopped.get_or_insert(code);
-        }
+        self.stopped.get_or_insert(code);
+        self.answer_stop();
         self.wake_writers();
     }
 
@@ -137,7 +125,7 @@ impl Pipe {
         }
         self.abandoned.get_or_insert(code);
         self.take(self.data.len());
-        self.wake_all_readers();
+        self.wake_reader();
     }
 
     /// Whether the reader is at the end of a finished stream, which the
@@ -159,9 +147,6 @@ impl Pipe {
             .min(usize::try_from(available).unwrap_or(usize::MAX))
     }
     fn visible_end(&self) -> End {
-        if self.prefix.pending() {
-            return End::Open;
-        }
         if let (Some(limit), Some(size)) = (self.delivery_limit, self.final_size())
             && size > limit
         {
@@ -210,10 +195,6 @@ impl Pipe {
             return;
         }
         self.rejected = true;
-        if self.prefix.pending() {
-            self.layer_closed = true;
-            self.wake_reader();
-        }
         self.wake_writers();
     }
 
@@ -233,7 +214,9 @@ impl Pipe {
         if self.write_layer_ended() {
             return Err(MemoryWriteError::LayerClosed);
         }
-        if let Some(code) = self.stopped {
+        if let Some(code) = self.stopped
+            && !self.lacks_prefix()
+        {
             return Err(MemoryWriteError::Stopped { code });
         }
         match self.end {
@@ -262,12 +245,7 @@ impl Pipe {
         }
     }
 
-    // The sender has committed the entire submitted prefix to this stream
-    // even when the transport cannot put any of it in the send queue yet.
     fn submitted(&self) -> Option<VarInt> {
-        if self.prefix.pending() {
-            return self.prefix.floor();
-        }
         self.consumed
             .checked_add(self.data.len() as u64)
             .and_then(|n| VarInt::new(n).ok())
@@ -310,14 +288,9 @@ impl Pipe {
                 final_size
             }
         };
-        if self.prefix.floor().is_some_and(|floor| size < floor) {
-            return Err(MemoryResetError::BelowPrefix);
-        }
         if size > final_size {
             return Err(MemoryResetError::PastFinalSize);
         }
-        // An unsent opening prefix is kept separately. The floor check
-        // above means the reset can truncate only the ordinary queue.
         let keep = size.get().saturating_sub(self.consumed);
         self.data
             .truncate(usize::try_from(keep).expect("remaining prefix fits the queue"));
@@ -332,13 +305,6 @@ impl Pipe {
     }
 
     pub(super) fn wake_reader(&mut self) {
-        if self.prefix.pending() && !self.layer_closed && self.transport_failure.is_none() {
-            return;
-        }
-        self.wake_all_readers();
-    }
-
-    fn wake_all_readers(&mut self) {
         let readers = self.readers.drain(..);
         self.woken.extend(readers.map(|(_, waker)| waker));
     }
@@ -598,27 +564,16 @@ where
 }
 
 impl MemoryReceiveStream {
-    /// Grant more writes to this stream's sender. Once the entire pending
-    /// prefix fits, it enters the queue before any further payload write.
-    /// An unlimited stream remains unlimited.
+    /// Grant more writes to this stream's sender. An unlimited stream
+    /// remains unlimited.
     pub fn grant_write(&self, extra: usize) {
         let mut pipe = lock(&self.pipe);
         if let Some(budget) = &mut pipe.budget
             && extra != 0
         {
             budget.left = budget.left.saturating_add(extra);
-            let readers = pipe.flush_prefix();
-            let writers = if pipe.prefix.pending() {
-                Vec::new()
-            } else {
-                pipe.budget
-                    .as_mut()
-                    .filter(|b| b.left != 0)
-                    .map(|b| core::mem::take(&mut b.waiting))
-                    .unwrap_or_default()
-            };
+            let writers = core::mem::take(&mut budget.waiting);
             drop(pipe);
-            wake_all(readers);
             wake_all(writers);
         }
     }
@@ -759,6 +714,7 @@ impl Write<()> for MemorySendStream {
             left -= length;
         }
         pipe.wake_reader();
+        pipe.answer_stop();
         let count = NonZeroUsize::new(count).expect("nonempty write with available credit");
         Poll::Ready(Ok(Some(WriteSegment { count, report: () })))
     }
@@ -784,10 +740,6 @@ impl SendStream for MemorySendStream {
             return;
         }
         if !matches!(pipe.end, End::Open | End::Finished) {
-            return;
-        }
-        if let Some(floor) = pipe.prefix.floor() {
-            let _ = pipe.reset_at(code, floor);
             return;
         }
         pipe.end = End::Reset(code);
@@ -837,11 +789,12 @@ impl MemorySendStream {
     /// a test.
     pub fn write(&self, bytes: &[u8]) {
         let mut pipe = lock(&self.pipe);
-        if pipe.end != End::Open || pipe.prefix.pending() {
+        if pipe.end != End::Open {
             return;
         }
         pipe.data.extend(bytes);
-        pipe.wake_all_readers();
+        pipe.wake_reader();
+        pipe.answer_stop();
     }
 
     /// Has the transport fail the reading end of the stream with `code`:
@@ -923,6 +876,7 @@ impl MemorySendStream {
                     }
                     pipe.data.extend(&storage[..count.get()]);
                     pipe.wake_reader();
+                    pipe.answer_stop();
                     LentOutcome::Kept(LentSegment {
                         count,
                         report: (),

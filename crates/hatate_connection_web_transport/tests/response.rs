@@ -140,8 +140,11 @@ impl QuicLayer for LimitedLayer {
 
     fn open_unidirectional(&self) -> Self::OpenUnidirectional<'_> {
         async {
-            let stream = QuicLayer::open_unidirectional(&self.inner).await?;
+            let mut stream = QuicLayer::open_unidirectional(&self.inner).await?;
             let held = &mut self.window.borrow_mut().opened;
+            if held.ended {
+                stream.finish().expect("a new stream");
+            }
             held.send = held.write.then(|| stream.clone());
             Ok(self.wrap(stream))
         }
@@ -159,8 +162,11 @@ impl QuicLayer for LimitedLayer {
 
     fn open_bidirectional(&self) -> Self::OpenBidirectional<'_> {
         async {
-            let stream = QuicLayer::open_bidirectional(&self.inner).await?;
+            let mut stream = QuicLayer::open_bidirectional(&self.inner).await?;
             let held = &mut self.window.borrow_mut().opened;
+            if held.ended {
+                stream.send.finish().expect("a new stream");
+            }
             held.receive = held.read.then(|| stream.receive.clone());
             held.send = held.write.then(|| stream.send.clone());
             Ok(Bidi {

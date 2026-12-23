@@ -2,13 +2,13 @@
 //! data uses the HTTP/3 connection, including before the session driver starts.
 use super::{
     Layer, Receive, Send, SessionAddress, StreamsEndedError, WebTransportConnection,
-    opening::{Access, Failure, Options, RawSend, SharedUnidirectionalStreamError},
+    opening::{Access, Failure, Options, SharedUnidirectionalStreamError},
 };
 use crate::Session;
 use hatate_connection::{
     RequestStreamRole,
     error::SharedBidirectionalStreamError,
-    quic::{BidirectionalStream, StreamCredit, StreamDirection, StreamId, WriteReliablePrefix},
+    quic::{BidirectionalStream, StreamCredit, StreamDirection, StreamId},
 };
 use hatate_connection_datagram::{DatagramReceiver, DatagramSender};
 
@@ -77,10 +77,7 @@ macro_rules! data_streams {
         /// As for [`open_unidirectional_with`](Self::open_unidirectional_with).
         pub async fn open_unidirectional(
             &self,
-        ) -> Result<Send<S>, Failure<S, SharedUnidirectionalStreamError>>
-        where
-            RawSend<S>: WriteReliablePrefix,
-        {
+        ) -> Result<Send<S>, Failure<S, SharedUnidirectionalStreamError>> {
             self.open_unidirectional_with(Options::<S>::default()).await
         }
 
@@ -95,10 +92,7 @@ macro_rules! data_streams {
         pub async fn open_unidirectional_with(
             &self,
             options: Options<S>,
-        ) -> Result<Send<S>, Failure<S, SharedUnidirectionalStreamError>>
-        where
-            RawSend<S>: WriteReliablePrefix,
-        {
+        ) -> Result<Send<S>, Failure<S, SharedUnidirectionalStreamError>> {
             self.address().open_unidirectional_with(options).await
         }
 
@@ -112,10 +106,7 @@ macro_rules! data_streams {
         ) -> Result<
             BidirectionalStream<Receive<S>, Send<S>>,
             Failure<S, SharedBidirectionalStreamError>,
-        >
-        where
-            RawSend<S>: WriteReliablePrefix,
-        {
+        > {
             self.open_bidirectional_with(Options::<S>::default()).await
         }
 
@@ -133,10 +124,7 @@ macro_rules! data_streams {
         ) -> Result<
             BidirectionalStream<Receive<S>, Send<S>>,
             Failure<S, SharedBidirectionalStreamError>,
-        >
-        where
-            RawSend<S>: WriteReliablePrefix,
-        {
+        > {
             self.address().open_bidirectional_with(options).await
         }
 

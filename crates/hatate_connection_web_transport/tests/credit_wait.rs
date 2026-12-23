@@ -115,7 +115,7 @@ fn a_head_waiting_to_be_written_has_already_used_one_stream_number() {
     };
     let raw = pair.server.layer.accept_unidirectional().unwrap();
     assert_eq!(first.id(), raw.stream_id());
-    assert!(raw.read_available().is_empty());
+    assert_eq!(raw.read_available(), [0x40]);
     assert!(streams.can_open(Uni).unwrap());
     assert!(matches!(
         poll(pin!(streams.wait_for_credit(Uni))),
@@ -124,7 +124,8 @@ fn a_head_waiting_to_be_written_has_already_used_one_stream_number() {
     let _write = complete(&[&pair.client], streams.open_unidirectional()).unwrap();
     assert!(!streams.can_open(Uni).unwrap());
     raw.grant_write(2);
-    assert_eq!(raw.read_available(), [0x40, 0x54, 0]);
+    pair.client.poll_driver();
+    assert_eq!(raw.read_available(), [0x54, 0]);
     assert!(!streams.can_open(Uni).unwrap());
 }
 

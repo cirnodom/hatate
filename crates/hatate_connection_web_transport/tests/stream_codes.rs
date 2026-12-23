@@ -210,13 +210,18 @@ fn a_nonzero_session_id_with_a_wider_encoding_survives_every_split() {
             panic!("the wider header must not delay the open");
         };
         let remote = s.layer.accept_unidirectional().unwrap();
-        assert!(remote.read_available().is_empty());
+        let mut seen = remote.read_available();
+        assert_eq!(seen.len(), cut);
         for _ in cut..3 {
             remote.grant_write(1);
-            assert!(remote.read_available().is_empty());
+            c.poll_driver();
+            let next = remote.read_available();
+            assert_eq!(next.len(), 1);
+            seen.extend(next);
         }
         remote.grant_write(9);
-        let mut seen = remote.read_available();
+        c.poll_driver();
+        seen.extend(remote.read_available());
         assert_eq!(seen, [0x40, 0x54, 0x40, 0x40]);
         assert!(
             app.reset_at(

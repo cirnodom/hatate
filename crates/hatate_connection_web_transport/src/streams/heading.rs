@@ -1,0 +1,149 @@
+//! The stream header while the transport has yet to take all of it. The
+//! stream is open for the application then; what the application asks for
+//! waits here, and the connection driver goes on with the header.
+use super::{confirmed::Duty, *};
+
+/// The encoded header of a data stream: two QUIC variable-length integers,
+/// which take at most sixteen bytes.
+pub(super) struct Header {
+    bytes: [u8; 16],
+    length: u8,
+}
+
+use hatate_wire_web_transport::StreamStart;
+use nitori_codec::host::EncodeHostExt as _;
+use nitori_io::KnownLen as _;
+
+pub(super) type EncodingError = hatate_wire_web_transport::WriteStreamHeaderError<
+    <nitori_call::Direct<&'static mut [u8]> as Write<()>>::Error,
+>;
+
+impl Header {
+    pub(super) fn new(start: StreamStart, stream: StreamId) -> Result<Self, EncodingError> {
+        // Only a checked CONNECT stream can own a session.
+        let session =
+            SessionId::try_from(stream.get()).expect("a CONNECT stream identifies its session");
+        let header = StreamHeader::new(start, session);
+        let length = header.known_len();
+        let mut bytes = [0; 16];
+        (&mut bytes[..length]).sync_encode_unpin(header)?;
+        Ok(Self {
+            bytes,
+            length: u8::try_from(length)
+                .expect("two variable-length integers fit in sixteen bytes"),
+        })
+    }
+
+    /// The size of the header.
+    pub(super) fn size(&self) -> VarInt {
+        VarInt::from_u32(u32::from(self.length))
+    }
+}
+
+/// What follows the header.
+#[derive(Clone, Copy)]
+enum Next {
+    /// What the application writes.
+    Data,
+    /// FIN. The driver observes it if the application let go of the writer.
+    Fin { let_go: bool },
+    /// A reset with this code, which keeps the header.
+    Reset(ErrorCode),
+}
+
+/// A header that the transport did not take whole at once.
+pub(super) struct Heading<W, O> {
+    writer: W,
+    options: O,
+    header: Header,
+    /// How many bytes of the header the transport took.
+    written: u8,
+    next: Next,
+}
+
+impl<W, O> Heading<W, O> {
+    pub(super) fn new(writer: W, header: Header, options: O) -> Self {
+        Self {
+            writer,
+            options,
+            header,
+            written: 0,
+            next: Next::Data,
+        }
+    }
+
+    /// The application ends the stream. A reset it asked for stays.
+    pub(super) fn finish(&mut self) {
+        if let Next::Data = self.next {
+            self.next = Next::Fin { let_go: false };
+        }
+    }
+
+    /// The header is followed by a reset, whatever was asked for before.
+    pub(super) fn reset(&mut self, code: ErrorCode) {
+        self.next = Next::Reset(code);
+    }
+
+    /// The application no longer holds the writer.
+    pub(super) fn let_go(&mut self) {
+        match &mut self.next {
+            Next::Data => self.reset(StreamErrorCode::new(0).http_code()),
+            Next::Fin { let_go } => *let_go = true,
+            Next::Reset(_) => {}
+        }
+    }
+}
+
+impl<W: Committed + ResetStreamAt + Clone, O> Heading<W, O> {
+    /// The observer of the FIN, for a finished heading whose writer the
+    /// application let go of.
+    pub(super) fn observer(&self) -> Option<confirmed::Observer<W>> {
+        matches!(self.next, Next::Fin { let_go: true })
+            .then(|| confirmed::Observer::new(self.writer.clone(), self.header.size()))
+    }
+}
+
+impl<W, O> Duty for Heading<W, O>
+where
+    W: ResetStreamAt<Family: Write<O>>,
+{
+    /// Writes the rest of the header, and then does what follows it. It is
+    /// done too once the transport takes no more: the operations of the
+    /// application then find out why from the transport.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        while self.written < self.header.length {
+            let mut rest = &self.header.bytes[self.written.into()..self.header.length.into()];
+            let view = Pin::new(&mut self.writer).view();
+            let polled = <W::Family as Write<O>>::poll_write(
+                core::pin::pin!(view),
+                cx,
+                &mut rest,
+                &self.options,
+            );
+            let left = u8::try_from(rest.len()).expect("a part of the header");
+            match polled {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(Some(_))) => self.written = self.header.length - left,
+                Poll::Ready(Ok(None)) => {
+                    // A sink that takes no byte. Nothing may go out in place
+                    // of the header.
+                    self.writer.reset(ErrorCode::H3_INTERNAL_ERROR);
+                    return Poll::Ready(());
+                }
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+            }
+        }
+        // The transport refuses either if a STOP_SENDING came before the
+        // header was whole, and has reset the stream itself then.
+        match self.next {
+            Next::Data => {}
+            Next::Fin { .. } => {
+                let _ = self.writer.finish();
+            }
+            Next::Reset(code) => {
+                let _ = self.writer.reset_stream_at(code, self.header.size());
+            }
+        }
+        Poll::Ready(())
+    }
+}

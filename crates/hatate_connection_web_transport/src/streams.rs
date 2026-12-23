@@ -13,8 +13,8 @@ use hatate_connection::{
     driver_declarations::Wakes,
     quic::{
         self, AbortReading, BidirectionalStream, Committed, Metadata, PeerResetCode, PeerStopCode,
-        QuicLayer, ReceiveStream, ResetStreamAt, SendStream, SharedRead, SharedWrite, StreamId,
-        WtLayer,
+        PrefixOptions, QuicLayer, ReceiveStream, ResetStreamAt, SendStream, SharedRead,
+        SharedWrite, StreamId, WtLayer,
     },
 };
 use hatate_wire::error_code::ErrorCode;
@@ -33,6 +33,7 @@ use crate::{
 };
 mod confirmed;
 pub(crate) mod given_up;
+mod heading;
 mod lend;
 use given_up::GivenUp;
 pub(crate) mod opening;
@@ -156,8 +157,8 @@ struct Sending<W> {
 
 /// The session's copies of the live QUIC ends. A copy interrupts a
 /// blocked application on termination without reading or writing data.
-/// Confirmations of previously finished writers are polled by the
-/// connection driver.
+/// The connection driver writes what is left of the stream headers, and polls
+/// the confirmations of previously finished writers.
 pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
     reads: BTreeMap<StreamId, Option<End<SharedRead<Y, R>>>>,
     // A registered direction with a loan in progress leaves its slot empty
@@ -168,8 +169,12 @@ pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
     // Only the driver part can request closure of the entire connection.
     shared_send: Option<StreamId>,
     driver: Option<Waker>,
-    detached: confirmed::Detached<SharedWrite<Y, R>>,
     given_up: GivenUp<Y, R>,
+    detached: confirmed::Duties<confirmed::Observer<SharedWrite<Y, R>>>,
+    /// The headers that are not written yet. They outlive the session. While
+    /// the application holds the writer of such a stream, its entry in
+    /// `writes` stays, and what waits for the header waits there.
+    headings: confirmed::Duties<heading::Heading<SharedWrite<Y, R>, PrefixOptions<Y>>>,
     wakes: Wakes,
 }
 
@@ -184,6 +189,7 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             shared_send: None,
             driver: None,
             detached: Default::default(),
+            headings: Default::default(),
         }
     }
     fn shared_unidirectional(&mut self, stream: StreamId) {
@@ -231,8 +237,26 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         } else {
             self.driver = Some(cx.waker().clone())
         }
-        self.detached.poll(cx);
+        self.headings.poll(cx, |id, heading| {
+            if let Some(Sending { end, .. }) = self.writes.get_mut(&id).and_then(Option::as_mut) {
+                end.wake(&mut self.wakes);
+            }
+            if let Some(observer) = heading.observer() {
+                self.detached.push(id, observer);
+            }
+        });
+        self.detached.poll(cx, |_, _| {});
         None
+    }
+
+    /// Leaves the rest of the header of a new stream to the driver.
+    fn keep_heading(
+        &mut self,
+        id: StreamId,
+        heading: heading::Heading<SharedWrite<Y, R>, PrefixOptions<Y>>,
+    ) {
+        self.headings.keep(id, heading);
+        self.wake_driver();
     }
     pub(crate) fn established(&mut self) {
         // Until establishment only locally opened bidirectional streams
@@ -342,7 +366,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                         let header = stream.receive.header;
                         BidirectionalStream {
                             receive: self.receive(b, stream.receive.io, Some(header)),
-                            send: self.send(b, stream.send, VarInt::ZERO),
+                            send: self.send(b, stream.send.into_shared(), VarInt::ZERO),
                         }
                     })
             })?;
@@ -369,10 +393,9 @@ impl<S: WebTransportConnection> SessionAddress<S> {
     fn send(
         &self,
         b: &mut SessionStreams<Layer<S>, Share<S>>,
-        io: <Layer<S> as QuicLayer>::SendStream,
+        io: Writer<S>,
         head: VarInt,
     ) -> Send<S> {
-        let io = io.into_shared();
         let id = io.stream_id();
         b.live.writes.insert(
             id,

@@ -16,6 +16,10 @@ pub enum ResetError<E> {
     /// in a QUIC variable-length integer.
     #[snafu(display("the offset and header length exceed the QUIC limit"))]
     Offset,
+    /// The offset is past the application data written so far, which is none:
+    /// the transport has yet to take the whole stream header.
+    #[snafu(display("no application data was written yet"))]
+    Unwritten,
     /// QUIC could not honor the requested code or reliable prefix.
     #[snafu(display("the reliable reset was rejected"))]
     Stream {
@@ -137,8 +141,29 @@ impl<S: WebTransportConnection> Send<S> {
             key: Registration::new(&mut ticket),
         };
         let observed = poll_fn(|cx| {
+            // The driver ends a direction whose header is not whole while the
+            // connection is borrowed, also after the session. The transport
+            // must not have this task to wake then.
+            let after_header = self.streams.on(|b| {
+                if b.live.headings.get_mut(id).is_none() {
+                    return false;
+                }
+                if let Some(Sending { end, .. }) =
+                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
+                {
+                    let _ = end.observe(cx, Poll::<()>::Pending, &mut b.live.wakes);
+                    waiting.key.arm();
+                }
+                true
+            });
             // Outside the connection: a waker can be dropped at once.
-            let status = self.io.poll_committed(cx);
+            let status = match after_header {
+                Ok(true) => return Poll::Pending,
+                Ok(false) => self.io.poll_committed(cx),
+                Err(_) => self
+                    .io
+                    .poll_committed(&mut Context::from_waker(Waker::noop())),
+            };
             self.awaited = status.is_pending();
             let ready = if status.is_ready() {
                 Poll::Ready(())
@@ -197,12 +222,34 @@ impl<S: WebTransportConnection> Send<S> {
     /// Ask QUIC to finish the sending direction. The driver can keep
     /// observing this FIN if the application drops the writer.
     ///
+    /// The FIN follows the stream header if QUIC has yet to take all of it.
+    /// Until then a repeated call, or one after [`reset_at`](Self::reset_at),
+    /// has no effect.
+    ///
     /// # Errors
     ///
     /// [`StreamError`] if the session ended or the stream could not finish.
     pub fn finish(&mut self) -> Result<(), StreamError<quic::SendError<Layer<S>>>> {
         let id = self.id();
-        self.streams.on(|_| ())?;
+        let after_header = self.streams.on(|b| {
+            let Some(heading) = b.live.headings.get_mut(id) else {
+                return false;
+            };
+            heading.finish();
+            if self.phase == SendPhase::Open
+                && let Some(Sending { end, .. }) =
+                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
+            {
+                end.waits_no_more(&mut b.live.wakes);
+            }
+            true
+        })?;
+        if after_header {
+            if self.phase == SendPhase::Open {
+                self.phase = SendPhase::Finished;
+            }
+            return Ok(());
+        }
         // Outside the connection: the layer can wake a task at once.
         let finished = self.io.finish();
         let live = self.streams.on(|b| {
@@ -225,10 +272,13 @@ impl<S: WebTransportConnection> Send<S> {
     /// `offset` application bytes. The writer adds the size of any
     /// WebTransport header sent in this direction.
     ///
+    /// The reset follows the stream header if QUIC has yet to take all of it.
+    /// Until then it replaces an end asked for before.
+    ///
     /// # Errors
     ///
     /// [`ResetError`] if the session ended, the resulting reliable size
-    /// overflows, or QUIC refuses the reset.
+    /// overflows or is past what was written, or QUIC refuses the reset.
     pub fn reset_at(
         &mut self,
         code: StreamErrorCode,
@@ -237,7 +287,20 @@ impl<S: WebTransportConnection> Send<S> {
         let reliable =
             VarInt::new(self.head.get() + offset.get()).map_err(|_| ResetError::Offset)?;
         let id = self.id();
-        self.streams.on(|_| ())?;
+        let after_header = self.streams.on(|b| {
+            let Some(heading) = b.live.headings.get_mut(id) else {
+                return Ok(false);
+            };
+            if offset > VarInt::ZERO {
+                return Err(ResetError::Unwritten);
+            }
+            heading.reset(code.http_code());
+            Ok(true)
+        })??;
+        if after_header {
+            self.phase = SendPhase::Reset;
+            return Ok(());
+        }
         // Outside the connection: the layer can wake a task at once.
         let reset = self.io.reset_stream_at(code.http_code(), reliable);
         let live = self.streams.on(|b| {
@@ -273,20 +336,35 @@ where
     where
         Self: 'v,
     {
-        host.get_pin_mut().get_mut().with_write(cx, |io, cx| {
-            let view = Pin::new(io).view();
-            <WriteFamily<S> as Write<O>>::poll_write(core::pin::pin!(view), cx, input, options)
-        })
+        let empty = !input.has_remaining();
+        host.get_pin_mut()
+            .get_mut()
+            .with_write(cx, empty, |io, cx| {
+                let view = Pin::new(io).view();
+                <WriteFamily<S> as Write<O>>::poll_write(core::pin::pin!(view), cx, input, options)
+            })
     }
 }
 
 impl<S: WebTransportConnection> Drop for Send<S> {
     fn drop(&mut self) {
+        let id = self.id();
+        let after_header = self.streams.on(|b| {
+            let Some(heading) = b.live.headings.get_mut(id) else {
+                return false;
+            };
+            heading.let_go();
+            b.live.remove_write(id);
+            true
+        });
+        if !matches!(after_header, Ok(false)) {
+            // The driver does the rest, or the end of the session did.
+            return;
+        }
         match self.phase {
             SendPhase::Open => {
                 // A STOP can have caused QUIC to reset already, including
                 // with a different code. Either way the app has let go.
-                let id = self.id();
                 if let Ok(Some(Sending {
                     mut end,
                     header_len: head,
@@ -298,7 +376,6 @@ impl<S: WebTransportConnection> Drop for Send<S> {
                 }
             }
             SendPhase::Finished => {
-                let id = self.id();
                 if self.awaited {
                     // Has the layer drop the waker now. It would do so when
                     // the driver takes over, inside the connection.
@@ -311,12 +388,17 @@ impl<S: WebTransportConnection> Drop for Send<S> {
                         header_len: head,
                     }) = b.live.remove_write(id)
                     {
-                        b.live.detached.push(id, end.quic, head);
+                        b.live
+                            .detached
+                            .push(id, confirmed::Observer::new(end.quic, head));
                         b.live.wake_driver();
                     }
                 });
             }
-            SendPhase::Reset => {}
+            SendPhase::Reset => {
+                // It is still there if the driver reset it after its header.
+                let _ = self.streams.on(|b| drop(b.live.remove_write(id)));
+            }
         }
     }
 }

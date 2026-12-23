@@ -1,5 +1,5 @@
-//! Opening waits for a stream number only. The initial reliable write
-//! advances independently of the application and its data.
+//! Opening waits for a stream number only. The connection driver writes the
+//! header independently of the application and its data.
 mod common;
 use common::{EstablishedPair, complete, poll};
 use hatate_connection::quic::{ReceiveStream, SendStream};
@@ -37,6 +37,7 @@ fn opening_uses_one_number_even_when_none_of_the_header_fits() {
     assert!(raw.read_available().is_empty());
     assert!(pair.server.layer.accept_unidirectional().is_none());
     raw.grant_write(3);
+    pair.client.poll_driver();
     assert_eq!(raw.read_available(), [0x40, 0x54, 0]);
 }
 
@@ -53,9 +54,11 @@ fn a_bidirectional_stream_can_wait_for_the_first_reply_without_writing_a_payload
         let mut waiting = pin!(Pin::new(&mut opened.receive).read_to_end(&mut reply));
         assert!(poll(waiting.as_mut()).is_pending());
         peer.receive.grant_write(2);
-        assert!(peer.receive.read_available().is_empty());
+        pair.server.poll_driver();
+        assert_eq!(peer.receive.read_available(), [0x40, 0x41]);
         peer.receive.grant_write(1);
-        assert_eq!(peer.receive.read_available(), [0x40, 0x41, 0]);
+        pair.server.poll_driver();
+        assert_eq!(peer.receive.read_available(), [0]);
         peer.send.write(b"hello");
         peer.send.end();
         complete(&[&pair.server], waiting).unwrap();
@@ -75,6 +78,7 @@ fn a_pending_header_survives_fin_and_cancelling_an_acknowledgement_wait() {
     assert!(!peer.acknowledge_fin());
     assert!(!peer.finished());
     peer.grant_write(2);
+    pair.client.poll_driver();
     assert_eq!(peer.read_available(), [0x40, 0x54, 0]);
     assert!(peer.finished());
     assert!(peer.acknowledge_fin());
@@ -113,10 +117,12 @@ fn all_terminal_operations_wait_for_the_complete_stream_header() {
         };
         drop(send);
         peer.grant_write(2);
+        pair.client.poll_driver();
         assert_eq!(peer.reset_code(), None);
-        assert!(peer.read_available().is_empty());
+        assert_eq!(peer.read_available(), [0x40, 0x54]);
         peer.grant_write(1);
-        assert_eq!(peer.read_available(), [0x40, 0x54, 0]);
+        pair.client.poll_driver();
+        assert_eq!(peer.read_available(), [0]);
         assert_eq!(peer.reset_code(), Some(code.http_code()));
         assert_eq!(peer.reliable_size(), Some(VarInt::from_u32(3)));
     }

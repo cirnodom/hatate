@@ -1,13 +1,13 @@
 //! Stream credit, write credit and the peer's delivery limit are independent.
 use super::*;
-use crate::quic::{Committed, CommittedEnd, ResetStreamAt, WriteReliablePrefix};
+use crate::quic::{Committed, CommittedEnd, RequirePrefix, ResetStreamAt};
 
 const PREFIX: &[u8] = b"head";
 const SIZE: VarInt = VarInt::from_u32(4);
 const CODE: ErrorCode = ErrorCode::H3_REQUEST_CANCELLED;
 
 #[test]
-fn opening_needs_no_write_credit_and_the_prefix_advances_without_a_writer_poll() {
+fn opening_needs_no_write_credit_and_the_prefix_is_written_as_it_fits() {
     let (client, server) = memory_layers();
     client.limit_next_write(0);
     let Poll::Ready(Ok(mut local)) =
@@ -15,126 +15,71 @@ fn opening_needs_no_write_credit_and_the_prefix_advances_without_a_writer_poll()
     else {
         panic!("the stream has opening credit")
     };
-    let mut peer = server.accept_bidirectional().unwrap();
-    let mut header = *b"head";
-    local.send.write_reliable_prefix(&header, ()).unwrap();
-    header.fill(0);
-    let (reader, rx) = counting();
+    let peer = server.accept_bidirectional().unwrap();
+    local.send.require_prefix(SIZE).unwrap();
     let (writer, tx) = counting();
-    let mut out = Vec::new();
-    assert!(
-        Pin::new(&mut peer.receive)
-            .poll_read(&mut Context::from_waker(&rx), &mut out)
-            .is_pending()
-    );
-    let mut body = Bytes::from_static(b"xy");
     let mut cx = Context::from_waker(&tx);
-    peer.receive.grant_write(PREFIX.len() - 1);
-    assert!(peer.receive.read_available().is_empty());
-    assert_eq!(reader.0.load(Ordering::SeqCst), 0);
+    let mut data = Bytes::from_static(b"headxy");
     assert!(
         Pin::new(&mut local.send)
-            .poll_write(&mut cx, &mut body, &())
+            .poll_write(&mut cx, &mut data, &())
             .is_pending()
     );
-    assert_eq!(&body[..], b"xy");
-    peer.receive.grant_write(1);
-    assert_eq!(reader.0.load(Ordering::SeqCst), 1);
-    assert_eq!(peer.receive.read_available(), PREFIX);
-    assert_eq!(writer.0.load(Ordering::SeqCst), 0);
-    peer.receive.grant_write(1);
-    assert_eq!(writer.0.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        Pin::new(&mut local.send).poll_write(&mut cx, &mut body, &()),
-        Poll::Ready(Ok(Some(segment))) if segment.count.get() == 1
-    ));
-    assert_eq!(peer.receive.read_available(), b"x");
-    assert_eq!(&body[..], b"y");
-}
-
-#[test]
-fn a_pending_prefix_precedes_fin_even_after_the_sender_is_dropped() {
-    let (client, server) = memory_layers();
-    client.limit_next_write(0);
-    let mut send = client.open_unidirectional();
-    let mut peer = server.accept_unidirectional().unwrap();
-    send.write_reliable_prefix(PREFIX, ()).unwrap();
-    send.finish().unwrap();
-    assert_eq!(send.final_size(), Some(SIZE));
-    assert!(!peer.acknowledge_fin());
-    assert!(!peer.finished());
-    assert_eq!(peer.final_size(), None);
-    assert!(read(&mut peer).is_pending());
-    drop(send);
-    peer.allow_delivery_to(VarInt::from_u32(2));
-    peer.grant_write(PREFIX.len());
-    assert_eq!(peer.read_available(), b"he");
-    assert!(!peer.acknowledge_fin());
-    peer.allow_delivery_to(SIZE);
-    assert!(peer.acknowledge_fin());
-    assert_eq!(peer.read_available(), b"ad");
-    assert_eq!(read(&mut peer), Poll::Ready(None));
-}
-
-#[test]
-fn neither_reset_nor_stop_can_overtake_the_prefix() {
-    enum Cause {
-        Reliable,
-        Reset,
-        Stop,
-        EarlyStop,
+    for (granted, expected) in [(3, &b"hea"[..]), (2, b"dx")] {
+        let before = writer.0.load(Ordering::SeqCst);
+        peer.receive.grant_write(granted);
+        assert_eq!(writer.0.load(Ordering::SeqCst), before + 1);
+        assert!(matches!(
+            Pin::new(&mut local.send).poll_write(&mut cx, &mut data, &()),
+            Poll::Ready(Ok(Some(segment))) if segment.count.get() == granted
+        ));
+        assert_eq!(peer.receive.read_available(), expected);
+        assert!(
+            Pin::new(&mut local.send)
+                .poll_write(&mut cx, &mut data, &())
+                .is_pending()
+        );
     }
-    for cause in [Cause::Reliable, Cause::Reset, Cause::Stop, Cause::EarlyStop] {
+    assert_eq!(&data[..], b"y");
+}
+
+#[test]
+fn a_stop_waits_for_the_whole_prefix_and_keeps_it() {
+    enum When {
+        BeforeAnyByte,
+        Within,
+        After,
+    }
+    for when in [When::BeforeAnyByte, When::Within, When::After] {
         let (client, server) = memory_layers();
-        client.limit_next_write(1);
-        let mut send = client.open_unidirectional();
-        let mut peer = server.accept_unidirectional().unwrap();
-        if matches!(cause, Cause::EarlyStop) {
+        if matches!(when, When::BeforeAnyByte) {
+            client.stop_streams_opened_from(0, CODE);
+        }
+        let mut send = client.open_bidirectional().send;
+        let mut peer = server.accept_bidirectional().unwrap().receive;
+        send.require_prefix(SIZE).unwrap();
+        write(&mut send, b"he").unwrap();
+        if matches!(when, When::Within) {
             peer.stop_sending(CODE);
             peer.stop_sending(ErrorCode::H3_NO_ERROR);
         }
-        send.write_reliable_prefix(PREFIX, ()).unwrap();
-        match cause {
-            Cause::Reliable => {
-                assert_eq!(
-                    send.reset_stream_at(CODE, VarInt::from_u32(5)),
-                    Err(MemoryResetError::PastFinalSize)
-                );
-                send.reset_stream_at(CODE, SIZE).unwrap();
-            }
-            Cause::Reset => send.reset(CODE),
-            Cause::Stop => peer.stop_sending(CODE),
-            Cause::EarlyStop => {}
-        }
-        assert_eq!(send.reset_code(), Some(CODE));
-        assert_eq!(send.reliable_size(), Some(SIZE));
-        assert_eq!(send.final_size(), Some(SIZE));
-        assert_eq!(
-            send.reset_stream_at(CODE, VarInt::ZERO),
-            Err(MemoryResetError::BelowPrefix)
-        );
-        assert_eq!(
-            send.reset_stream_at(ErrorCode::H3_NO_ERROR, SIZE),
-            Err(MemoryResetError::CodeChanged)
-        );
         assert_eq!(peer.reset_code(), None);
-        assert_eq!(peer.reliable_size(), None);
-        assert_eq!(peer.final_size(), None);
-        assert!(!peer.acknowledge_reset(SIZE));
-        assert!(read(&mut peer).is_pending());
-        let (observer, waker) = counting();
-        let mut cx = Context::from_waker(&waker);
-        assert!(send.poll_committed(&mut cx).is_pending());
-        peer.grant_write(PREFIX.len() - 1);
+        write(&mut send, b"ad+").unwrap();
+        if matches!(when, When::After) {
+            assert_eq!(peer.reset_code(), None);
+            peer.stop_sending(CODE);
+        }
         assert_eq!(peer.reset_code(), Some(CODE));
         assert_eq!(peer.reliable_size(), Some(SIZE));
-        assert_eq!(peer.final_size(), Some(SIZE));
+        assert_eq!(peer.final_size(), Some(VarInt::from_u32(5)));
         assert_eq!(peer.read_available(), PREFIX);
-        assert!(send.poll_committed(&mut cx).is_pending());
-        assert!(peer.acknowledge_reset(SIZE));
-        assert_eq!(observer.0.load(Ordering::SeqCst), 1);
         assert_eq!(
-            send.poll_committed(&mut cx),
+            write(&mut send, b"more"),
+            Err(MemoryWriteError::Stopped { code: CODE })
+        );
+        assert!(peer.acknowledge_reset(SIZE));
+        assert_eq!(
+            send.poll_committed(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(CommittedEnd::Reset {
                 code: CODE,
                 reliable_size: SIZE
@@ -144,26 +89,79 @@ fn neither_reset_nor_stop_can_overtake_the_prefix() {
 }
 
 #[test]
-fn connection_loss_wakes_a_write_blocked_behind_the_prefix() {
-    for reject in [false, true] {
+fn a_stop_after_the_end_keeps_only_a_prefix_that_was_written() {
+    for (written, reliable) in [(PREFIX, Some(SIZE)), (&PREFIX[..2], None)] {
         let (client, server) = memory_layers();
-        client.limit_next_write(0);
         let mut send = client.open_unidirectional();
         let mut peer = server.accept_unidirectional().unwrap();
-        send.write_reliable_prefix(PREFIX, ()).unwrap();
+        send.require_prefix(SIZE).unwrap();
+        write(&mut send, written).unwrap();
+        send.finish().unwrap();
+        peer.stop_sending(CODE);
+        assert_eq!(peer.reset_code(), Some(CODE));
+        assert_eq!(peer.reliable_size(), reliable);
+    }
+}
+
+#[test]
+fn what_the_holder_asks_for_is_done_as_asked() {
+    for reliable in [None, Some(VarInt::from_u32(2))] {
+        let (client, server) = memory_layers();
+        let mut send = client.open_unidirectional();
+        let peer = server.accept_unidirectional().unwrap();
+        send.require_prefix(SIZE).unwrap();
+        write(&mut send, PREFIX).unwrap();
+        match reliable {
+            Some(size) => send.reset_stream_at(CODE, size).unwrap(),
+            None => send.reset(CODE),
+        }
+        assert_eq!(peer.reset_code(), Some(CODE));
+        assert_eq!(peer.reliable_size(), reliable);
+    }
+}
+
+#[test]
+fn a_prefix_is_refused_once_the_direction_ended_and_grows_until_then() {
+    let (client, server) = memory_layers();
+    let mut finished = client.open_unidirectional();
+    finished.finish().unwrap();
+    let mut reset = client.open_unidirectional();
+    reset.reset(CODE);
+    let mut stopped = client.open_unidirectional();
+    while let Some(mut peer) = server.accept_unidirectional() {
+        if peer.stream_id() == stopped.stream_id() {
+            peer.stop_sending(CODE);
+        }
+    }
+    for send in [&mut finished, &mut reset, &mut stopped] {
+        assert_eq!(send.require_prefix(SIZE), Err(MemoryPrefixError::Ended));
+    }
+    let mut open = client.open_unidirectional();
+    let mut peer = server.accept_unidirectional().unwrap();
+    open.require_prefix(SIZE).unwrap();
+    open.require_prefix(VarInt::from_u32(1)).unwrap();
+    write(&mut open, b"he").unwrap();
+    peer.stop_sending(CODE);
+    assert_eq!(peer.reset_code(), None);
+    client.close(CODE);
+    assert_eq!(open.require_prefix(SIZE), Err(MemoryPrefixError::Closed));
+}
+
+#[test]
+fn connection_loss_wakes_a_write_that_lacks_the_prefix() {
+    for reject in [false, true] {
+        let (client, server) = memory_layers();
+        client.limit_next_write(1);
+        let mut send = client.open_unidirectional();
+        let peer = server.accept_unidirectional().unwrap();
+        send.require_prefix(SIZE).unwrap();
+        write(&mut send, PREFIX).unwrap();
         let (writer, tx) = counting();
-        let (reader, rx) = counting();
-        let mut data = Bytes::from_static(b"blocked");
-        let mut out = Vec::new();
+        let mut data = Bytes::from_static(b"ead");
         let mut cx = Context::from_waker(&tx);
         assert!(
             Pin::new(&mut send)
                 .poll_write(&mut cx, &mut data, &())
-                .is_pending()
-        );
-        assert!(
-            Pin::new(&mut peer)
-                .poll_read(&mut Context::from_waker(&rx), &mut out)
                 .is_pending()
         );
         if reject {
@@ -172,44 +170,13 @@ fn connection_loss_wakes_a_write_blocked_behind_the_prefix() {
             client.close(CODE);
         }
         assert_eq!(writer.0.load(Ordering::SeqCst), 1);
-        assert_eq!(reader.0.load(Ordering::SeqCst), 1);
+        peer.grant_write(PREFIX.len());
         assert!(matches!(
             Pin::new(&mut send).poll_write(&mut cx, &mut data, &()),
             Poll::Ready(Err(MemoryWriteError::LayerClosed))
         ));
-        assert_eq!(&data[..], b"blocked");
-        peer.grant_write(PREFIX.len());
-        assert!(peer.read_available().is_empty());
+        assert_eq!(&data[..], b"ead");
     }
-}
-
-#[test]
-fn only_the_first_write_can_install_a_prefix() {
-    let (client, server) = memory_layers();
-    client.stop_streams_opened_from(0, CODE);
-    let mut ordinary = client.open_bidirectional();
-    let peer = server.accept_bidirectional().unwrap();
-    write(&mut ordinary.send, b"data").unwrap();
-    assert_eq!(peer.receive.read_available(), b"data");
-    assert_eq!(
-        ordinary.send.write_reliable_prefix(PREFIX, ()),
-        Err(MemoryPrefixError::Started)
-    );
-
-    let mut prefixed = client.open_bidirectional();
-    let peer = server.accept_bidirectional().unwrap();
-    assert_eq!(
-        prefixed.send.write_reliable_prefix(&[0; 17], ()),
-        Err(MemoryPrefixError::TooLong)
-    );
-    prefixed.send.write_reliable_prefix(&[1; 16], ()).unwrap();
-    assert_eq!(peer.receive.read_available(), [1; 16]);
-    assert_eq!(peer.receive.reset_code(), Some(CODE));
-    assert_eq!(peer.receive.reliable_size(), Some(VarInt::from_u32(16)));
-    assert_eq!(
-        write(&mut prefixed.send, b"blocked"),
-        Err(MemoryWriteError::Stopped { code: CODE })
-    );
 }
 
 #[test]
@@ -264,7 +231,7 @@ fn rejection_preserves_an_acknowledged_reliable_reset() {
     let (client, server) = memory_layers();
     let mut send = client.open_unidirectional();
     let peer = server.accept_unidirectional().unwrap();
-    send.write_reliable_prefix(PREFIX, ()).unwrap();
+    write(&mut send, PREFIX).unwrap();
     send.reset_stream_at(CODE, SIZE).unwrap();
     assert!(peer.acknowledge_reset(SIZE));
     client.reject_zero_rtt();

@@ -78,11 +78,13 @@
 //! for the local endpoint to establish the session. Advance the handshake
 //! concurrently or before waiting for any of them.
 //!
-//! Opening uses stream credit. The transport's
-//! [`WriteReliablePrefix`](hatate_connection::quic::WriteReliablePrefix)
-//! operation handles the initial write independently of application data.
-//! Use [`SharedSession::open_bidirectional_with`] or
-//! [`SharedSession::open_unidirectional_with`] to supply its options.
+//! Opening uses stream credit only. The stream header goes before the
+//! application data: if QUIC does not take it whole at once, the connection
+//! driver writes the rest, and what the application asks of the stream
+//! waits for it. Every reset keeps the header, for which the transport has
+//! [`RequirePrefix`](hatate_connection::quic::RequirePrefix). Use [`SharedSession::open_bidirectional_with`] or
+//! [`SharedSession::open_unidirectional_with`] to supply the options of the
+//! header.
 //! The peer's initiating direction has a [`Receive::header`]. The reply
 //! direction starts at the first application byte.
 //!

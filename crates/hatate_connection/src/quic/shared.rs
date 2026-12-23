@@ -131,39 +131,50 @@ pub trait StreamCredit: QuicLayer {
     fn wait_for_credit(&self, direction: StreamDirection) -> Self::WaitForCredit<'_>;
 }
 
-/// Put one indivisible write before all application bytes on a fresh
-/// sending direction. Opening the stream itself only waits for stream credit.
+/// Keep the start of a sending direction reliable in every reset that the
+/// transport chooses itself, such as its answer to a STOP_SENDING.
 ///
-/// Accepting this request does not reserve byte credit. The transport owns
-/// the pending operation and retains no borrow of the caller's bytes. It
-/// admits the entire prefix when the write can make that much progress,
-/// even if the caller is only waiting on the opposite direction.
+/// WebTransport needs it: the header of a data stream names the session, and
+/// a reset must not lose it ([draft-ietf-webtrans-http3-17 §4.4]).
 ///
-/// A FIN, reset or peer stop during that wait cannot overtake the prefix.
-/// A reliable reset includes at least these bytes. When a peer stop has
-/// already reached the fresh stream, honor it after installing the prefix.
-/// This operation and the other write operations share the same cursor.
-pub trait WriteReliablePrefix: SendStream {
-    /// Options for the opening write. No other write inherits them.
-    type Options: Default;
-    /// A permanent refusal to install the prefix.
+/// # Resets
+///
+/// Once the prefix is written, a STOP_SENDING, and letting go of every handle
+/// of a direction that was not ended, reset it with the whole prefix as the
+/// reliable size. A STOP_SENDING that arrives before is answered by the write
+/// that completes the prefix, with the code of the first one. Until then the
+/// direction stays open and takes writes as if it had not arrived.
+///
+/// What the holder asks for is done as asked: [`reset`](SendStream::reset)
+/// keeps no prefix, and
+/// [`reset_stream_at`](ResetStreamAt::reset_stream_at) the size it names.
+///
+/// # Writing the prefix
+///
+/// The transport keeps no byte of the prefix. Its writes are ordinary ones,
+/// which take what fits and wait for more; the options of
+/// [`PrefixOptions`](Self::PrefixOptions) are for them.
+///
+/// [draft-ietf-webtrans-http3-17 §4.4]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-4.4
+pub trait RequirePrefix: SendStream {
+    /// Options for the writes of the prefix. No other write inherits them.
+    type PrefixOptions: Default + 'static;
+    /// Why the transport cannot keep a prefix.
     type PrefixError: core::error::Error + 'static;
 
-    /// Submit an initial reliable write. All copies see the same request.
-    /// The caller supplies a complete encoded prefix and owns this end
-    /// exclusively. The operation does not wait for a writable buffer.
+    /// Keeps the first `end` octets of the stream, whether they are written
+    /// yet or not, from now on and for every handle. A second call keeps the
+    /// longer prefix.
     ///
     /// # Errors
     ///
-    /// Returns a permanent refusal, for instance if this direction has
-    /// already accepted data. Temporary write pressure keeps the operation
-    /// pending in the transport after this method succeeds.
-    fn write_reliable_prefix(
-        &mut self,
-        bytes: &[u8],
-        options: Self::Options,
-    ) -> Result<(), Self::PrefixError>;
+    /// The direction has ended, also by a STOP_SENDING that arrived before,
+    /// or the transport cannot send a reliable reset. Nothing changes then.
+    fn require_prefix(&mut self, end: VarInt) -> Result<(), Self::PrefixError>;
 }
+
+/// The options with which the layer `Y` writes the prefix of a stream.
+pub type PrefixOptions<Y> = <<Y as QuicLayer>::SendStream as RequirePrefix>::PrefixOptions;
 
 /// The layer capabilities used by WebTransport sessions, which share the ends
 /// of data streams with the application as `R` requires
@@ -182,10 +193,12 @@ pub trait WtLayer<R>:
                 Family: Read<Error = ReceiveError<Self>, Metadata = Metadata<Self>>,
             >,
         >,
-        SendStream: IntoShared<
+        SendStream: RequirePrefix
+                        + IntoShared<
             R,
             Shared: SendStream<
-                Family: Write<(), Error = SendError<Self>, Report = SendReport<Self>>,
+                Family: Write<(), Error = SendError<Self>, Report = SendReport<Self>>
+                            + Write<PrefixOptions<Self>>,
             > + Committed
                         + ResetStreamAt<ResetError = ResetError<Self>>,
         >,
@@ -202,10 +215,12 @@ impl<Y, R> WtLayer<R> for Y where
                 R,
                 Shared: AbortReading<Family: Read<Error = ReceiveError<Y>, Metadata = Metadata<Y>>>,
             >,
-            SendStream: IntoShared<
+            SendStream: RequirePrefix
+                            + IntoShared<
                 R,
                 Shared: SendStream<
-                    Family: Write<(), Error = SendError<Y>, Report = SendReport<Y>>,
+                    Family: Write<(), Error = SendError<Y>, Report = SendReport<Y>>
+                                + Write<PrefixOptions<Y>>,
                 > + Committed
                             + ResetStreamAt<ResetError = ResetError<Y>>,
             >,

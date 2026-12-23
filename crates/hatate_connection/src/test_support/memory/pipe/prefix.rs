@@ -1,88 +1,79 @@
-//! A pending reliable prefix belongs to the pipe, even after the last
-//! sender is gone. Only the whole prefix can enter the byte queue.
-use super::{
-    End, MemorySendStream, Pipe, lock,
-    waiting::{Copied, Waiting, register, wake_all},
-};
-use crate::quic::WriteReliablePrefix;
-use alloc::vec::Vec;
+//! A prefix that the resets the transport chooses keep, once it is written.
+use super::{End, MemorySendStream, Pipe, lock, waiting::Copied, waiting::register};
+use crate::quic::RequirePrefix;
 use core::task::Context;
 use hatate_wire::error_code::ErrorCode;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-/// Why the memory layer could not take an opening prefix.
+/// Why the memory layer does not keep a prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(module)]
 pub enum MemoryPrefixError {
     /// The layer already ended.
     Closed,
-    /// This direction already has a prefix, data or an end.
-    Started,
-    /// The prefix exceeds the space for two maximum-width QUIC integers.
-    TooLong,
+    /// This direction was finished or reset, or the peer stopped it.
+    Ended,
 }
 
-const CAPACITY: usize = 16;
-
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) enum Prefix {
     #[default]
     None,
     // Simulated STOP on prefixed bidirectional streams only. A normal
     // request on the same layer must still open and write normally.
-    StopOnInstall(ErrorCode),
-    Pending {
-        bytes: [u8; CAPACITY],
-        len: u8,
-    },
-    Sent(VarInt),
-}
-
-impl Prefix {
-    pub(super) fn pending(&self) -> bool {
-        matches!(self, Self::Pending { .. })
-    }
-
-    pub(super) fn floor(&self) -> Option<VarInt> {
-        match self {
-            Self::None | Self::StopOnInstall(_) => None,
-            Self::Pending { len, .. } => Some(VarInt::from_u32(u32::from(*len))),
-            Self::Sent(size) => Some(*size),
-        }
-    }
+    StopOnRequire(ErrorCode),
+    Required(VarInt),
 }
 
 impl Pipe {
     pub(in crate::test_support::memory) fn stop_on_prefix(&mut self, code: ErrorCode) {
-        self.prefix = Prefix::StopOnInstall(code);
+        self.prefix = Prefix::StopOnRequire(code);
     }
 
-    pub(super) fn flush_prefix(&mut self) -> Waiting {
-        if self.write_layer_ended() {
-            return Vec::new();
+    pub(super) fn required_prefix(&self) -> Option<VarInt> {
+        match self.prefix {
+            Prefix::Required(end) => Some(end),
+            Prefix::None | Prefix::StopOnRequire(_) => None,
         }
-        let Prefix::Pending { bytes, len } = &self.prefix else {
-            return Vec::new();
+    }
+
+    /// Whether an open direction lacks a part of its required prefix, so
+    /// that a stop waits for the write that completes it.
+    pub(super) fn lacks_prefix(&self) -> bool {
+        self.end == End::Open
+            && self
+                .required_prefix()
+                .is_some_and(|end| self.submitted().is_some_and(|written| written < end))
+    }
+
+    /// Resets the direction as the peer's stop asks, unless it still lacks
+    /// its prefix.
+    pub(super) fn answer_stop(&mut self) {
+        let Some(code) = self.stopped else { return };
+        if self.acknowledged || self.lacks_prefix() {
+            return;
+        }
+        if !matches!(self.end, End::Open | End::Finished) {
+            return;
+        }
+        let reliable = match self.required_prefix() {
+            Some(end) => end,
+            None if self.reset_reply_on_stop => VarInt::ZERO,
+            None => return,
         };
-        let count = usize::from(*len);
-        if let Some(budget) = &mut self.budget {
-            if budget.left < count {
-                return Vec::new();
-            }
-            budget.left -= count;
-        }
-        self.data.extend(&bytes[..count]);
-        self.prefix = Prefix::Sent(VarInt::from_u32(u32::from(*len)));
-        if self.deliverable() != 0 || self.visible_end() != End::Open {
-            core::mem::take(&mut self.readers)
+        if self.submitted().is_some_and(|written| written < reliable) {
+            // It was finished before its prefix was written.
+            self.end = End::Reset(code);
+            self.wake_reader();
+            self.wake_writers();
         } else {
-            Vec::new()
+            let _ = self.reset_at(code, reliable);
         }
     }
 
-    // Both ordinary and lent writes must leave the caller's bytes alone
-    // while the prefix is waiting for credit.
+    /// How much of `wanted` a write takes now. Both ordinary and lent writes
+    /// leave the caller's bytes alone while there is no room.
     pub(super) fn write_allowance(
         &mut self,
         copy: &Copied,
@@ -92,7 +83,7 @@ impl Pipe {
         let Some(budget) = &mut self.budget else {
             return Some(wanted);
         };
-        if self.prefix.pending() || budget.left == 0 {
+        if budget.left == 0 {
             register(&mut budget.waiting, copy, cx);
             return None;
         }
@@ -100,41 +91,26 @@ impl Pipe {
     }
 }
 
-impl WriteReliablePrefix for MemorySendStream {
-    type Options = ();
+impl RequirePrefix for MemorySendStream {
+    type PrefixOptions = ();
     type PrefixError = MemoryPrefixError;
 
-    fn write_reliable_prefix(&mut self, bytes: &[u8], (): ()) -> Result<(), MemoryPrefixError> {
+    fn require_prefix(&mut self, end: VarInt) -> Result<(), MemoryPrefixError> {
         let mut pipe = lock(&self.pipe);
         if pipe.write_layer_ended() {
             return Err(MemoryPrefixError::Closed);
         }
-        if pipe.prefix.floor().is_some()
-            || pipe.end != End::Open
-            || pipe.consumed != 0
-            || !pipe.data.is_empty()
-        {
-            return Err(MemoryPrefixError::Started);
+        if pipe.writable().is_err() {
+            return Err(MemoryPrefixError::Ended);
         }
-        let mut storage = [0; CAPACITY];
-        storage
-            .get_mut(..bytes.len())
-            .ok_or(MemoryPrefixError::TooLong)?
-            .copy_from_slice(bytes);
-        let stopped = match pipe.prefix {
-            Prefix::StopOnInstall(code) => Some(code),
-            _ => pipe.stopped,
-        };
-        pipe.prefix = Prefix::Pending {
-            bytes: storage,
-            len: bytes.len() as u8,
-        };
-        if let Some(code) = stopped {
+        let before = pipe.prefix;
+        pipe.prefix = Prefix::Required(match before {
+            Prefix::Required(earlier) => earlier.max(end),
+            Prefix::None | Prefix::StopOnRequire(_) => end,
+        });
+        if let Prefix::StopOnRequire(code) = before {
             pipe.stop(code);
         }
-        let readers = pipe.flush_prefix();
-        drop(pipe);
-        wake_all(readers);
         Ok(())
     }
 }

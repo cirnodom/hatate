@@ -1,9 +1,13 @@
-//! Open an ordinary QUIC stream, then submit the first reliable write.
+//! Open an ordinary QUIC stream, then write its header.
 //! Stream credit and admission of data into the send buffer are independent.
-use super::*;
+use super::{
+    confirmed::Duty as _,
+    heading::{EncodingError, Header, Heading},
+    *,
+};
 use hatate_connection::{
     error::SharedBidirectionalStreamError,
-    quic::{StreamCredit, StreamDirection, WriteReliablePrefix},
+    quic::{RequirePrefix, StreamCredit, StreamDirection},
 };
 use hatate_wire_web_transport::StreamStart;
 use nitori_sync::IsExclusive;
@@ -37,7 +41,7 @@ pub struct SharedUnidirectionalStreamError {
 
 /// A data stream could not be opened. `L` describes a transport error and
 /// `H` a failure to take exclusive ownership of this kind of stream.
-/// `P` reports a permanent refusal of the reliable initial write.
+/// `P` says why the transport cannot keep the stream header in a reset.
 #[derive(Debug, Snafu)]
 #[snafu(module)]
 pub enum OpenError<L, H, P> {
@@ -53,11 +57,11 @@ pub enum OpenError<L, H, P> {
         /// Failure from the WebTransport header encoder.
         source: EncodingError,
     },
-    /// The fresh sending end refused the initial reliable write.
-    #[snafu(display("the transport refused the WebTransport stream header"))]
+    /// The transport cannot keep the stream header in every reset, for
+    /// instance since the peer already stopped the stream.
+    #[snafu(display("the transport cannot keep the WebTransport stream header in a reset"))]
     Prefix {
-        /// The permanent write failure. Temporary backpressure leaves the
-        /// prefix with the transport and permits the open to complete.
+        /// The transport's refusal.
         source: P,
     },
     /// The transport published the stream with another holder of a local end.
@@ -69,9 +73,9 @@ pub enum OpenError<L, H, P> {
 }
 pub(super) type Access<S> = StreamAccessError<<Layer<S> as QuicLayer>::Error>;
 pub(super) type RawSend<S> = <Layer<S> as QuicLayer>::SendStream;
-pub(super) type Options<S> = <RawSend<S> as WriteReliablePrefix>::Options;
-pub(super) type Failure<S, H> =
-    OpenError<<Layer<S> as QuicLayer>::Error, H, <RawSend<S> as WriteReliablePrefix>::PrefixError>;
+pub(super) type Options<S> = PrefixOptions<Layer<S>>;
+type PrefixError<S> = <RawSend<S> as RequirePrefix>::PrefixError;
+pub(super) type Failure<S, H> = OpenError<<Layer<S> as QuicLayer>::Error, H, PrefixError<S>>;
 
 impl<S: WebTransportConnection> SessionAddress<S> {
     fn with_layer<R>(&self, f: impl FnOnce(&Layer<S>) -> R) -> Option<R> {
@@ -110,20 +114,77 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         })
     }
 
-    /// Has the session keep the ends of `opened`, whose header was submitted.
-    fn keep<T, V>(
+    /// Has the session keep a new sending direction. If the session ended
+    /// meanwhile, the direction is reset with its header.
+    fn keep<V>(
         &self,
-        opened: T,
-        keep: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, T) -> V,
-        give_up: impl FnOnce(T),
+        begun: Begun<S>,
+        keep: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, Send<S>) -> V,
     ) -> Result<V, Access<S>> {
-        let mut opened = Some(opened);
-        let kept = self.on(|b| opened.take().map(|opened| keep(b, opened)));
-        if let Some(opened) = opened {
-            give_up(opened);
+        let Begun {
+            mut writer,
+            size,
+            rest,
+        } = begun;
+        let whole = rest.is_none();
+        let kept = lend_sessions(&self.connection, |loan| {
+            let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan else {
+                return None;
+            };
+            let live = sessions.state(self.session) != SessionState::Rejected;
+            let book = &mut sessions.streams;
+            if let Some(mut heading) = rest {
+                if !live {
+                    heading.reset(WT_SESSION_GONE);
+                }
+                book.live.keep_heading(writer.stream_id(), heading);
+            }
+            live.then(|| {
+                let send = self.send(book, writer.clone(), size);
+                keep(book, send)
+            })
+        });
+        if kept.is_none() && whole {
+            let _ = writer.reset_stream_at(WT_SESSION_GONE, size);
         }
-        kept?.ok_or(StreamAccessError::Ended {
+        kept.ok_or(StreamAccessError::Ended {
             source: StreamsEndedError,
+        })
+    }
+}
+
+/// A new sending direction, of whose header the transport took what it had
+/// room for.
+struct Begun<S: WebTransportConnection> {
+    writer: Writer<S>,
+    size: VarInt,
+    /// The header, if a part of it is left.
+    rest: Option<Heading<Writer<S>, Options<S>>>,
+}
+
+impl<S: WebTransportConnection> Begun<S> {
+    /// Not inside the connection: a write can wake a task at once, which may
+    /// be the one that reads the stream.
+    fn new(
+        mut writer: RawSend<S>,
+        header: Header,
+        options: Options<S>,
+    ) -> Result<Self, PrefixError<S>> {
+        let size = header.size();
+        if let Err(source) = writer.require_prefix(size) {
+            writer.reset(ErrorCode::H3_INTERNAL_ERROR);
+            return Err(source);
+        }
+        let writer = writer.into_shared();
+        let mut heading = Heading::new(writer.clone(), header, options);
+        // The driver polls it again, with a waker of its own.
+        let waits = heading
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending();
+        Ok(Self {
+            writer,
+            size,
+            rest: waits.then_some(heading),
         })
     }
 }
@@ -162,63 +223,25 @@ where
     }
 }
 
-use nitori_codec::host::EncodeHostExt as _;
-use nitori_io::KnownLen as _;
-type EncodingError = hatate_wire_web_transport::WriteStreamHeaderError<
-    <nitori_call::Direct<&'static mut [u8]> as Write<()>>::Error,
->;
-
-/// Two QUIC variable-length integers take at most sixteen bytes. The
-/// encoding lives on the stack only for the submission of the write.
-struct Prefix {
-    bytes: [u8; 16],
-    length: usize,
-}
-
-impl Prefix {
-    fn new(start: StreamStart, stream: StreamId) -> Result<Self, EncodingError> {
-        // Only a checked CONNECT stream can own a session.
-        let session =
-            SessionId::try_from(stream.get()).expect("a CONNECT stream identifies its session");
-        let header = StreamHeader::new(start, session);
-        let length = header.known_len();
-        let mut bytes = [0; 16];
-        (&mut bytes[..length]).sync_encode_unpin(header)?;
-        Ok(Self { bytes, length })
-    }
-
-    fn submit<W: WriteReliablePrefix>(
-        &self,
-        writer: &mut W,
-        options: W::Options,
-    ) -> Result<VarInt, W::PrefixError> {
-        writer.write_reliable_prefix(&self.bytes[..self.length], options)?;
-        Ok(VarInt::from_u32(u32::try_from(self.length).expect(
-            "two variable-length integers fit in sixteen bytes",
-        )))
-    }
-}
-
-impl<S: WebTransportConnection> SessionAddress<S>
-where
-    RawSend<S>: WriteReliablePrefix,
-{
-    /// Obtain a sending direction and submit the mandatory stream header
+impl<S: WebTransportConnection> SessionAddress<S> {
+    /// Obtain a sending direction and write the mandatory stream header
     /// with these options. Only the peer's stream limit can delay the open.
-    /// A pending header precedes every subsequent write, FIN or reset.
+    /// The connection driver writes what the transport does not take at once,
+    /// before every subsequent write, FIN or reset.
     ///
     /// # Errors
     ///
     /// [`OpenError`] if the session ends, the layer fails to open a stream,
-    /// the initial write fails permanently or the local end is shared.
+    /// the transport cannot keep the header in a reset or the local end is
+    /// shared.
     pub async fn open_unidirectional_with(
         &self,
         options: Options<S>,
     ) -> Result<Send<S>, Failure<S, SharedUnidirectionalStreamError>> {
         let layer = self.layer()?;
-        let header = Prefix::new(StreamStart::Unidirectional, self.session)
+        let header = Header::new(StreamStart::Unidirectional, self.session)
             .map_err(|source| OpenError::Header { source })?;
-        let mut writer = self
+        let writer = self
             .wait_layer(
                 &mut Ticket::default(),
                 core::pin::pin!(layer.open_unidirectional()),
@@ -231,15 +254,9 @@ where
                 source: SharedUnidirectionalStreamError { stream },
             });
         }
-        let length = header.submit(&mut writer, options).map_err(|source| {
-            writer.reset(ErrorCode::H3_INTERNAL_ERROR);
-            OpenError::Prefix { source }
-        })?;
-        Ok(self.keep(
-            writer,
-            |b, writer| self.send(b, writer, length),
-            |mut writer| drop(writer.reset_stream_at(WT_SESSION_GONE, length)),
-        )?)
+        let begun = Begun::<S>::new(writer, header, options)
+            .map_err(|source| OpenError::Prefix { source })?;
+        Ok(self.keep(begun, |_, send| send)?)
     }
 
     /// Open both directions using these options for the initiating header.
@@ -249,14 +266,15 @@ where
     /// # Errors
     ///
     /// [`OpenError`] if the session ends, the layer fails to open a stream,
-    /// the initial write fails permanently or a local end is shared.
+    /// the transport cannot keep the header in a reset or a local end is
+    /// shared.
     pub async fn open_bidirectional_with(
         &self,
         options: Options<S>,
     ) -> Result<BidirectionalStream<Receive<S>, Send<S>>, Failure<S, SharedBidirectionalStreamError>>
     {
         let layer = self.layer()?;
-        let header = Prefix::new(StreamStart::Bidirectional, self.session)
+        let header = Header::new(StreamStart::Bidirectional, self.session)
             .map_err(|source| OpenError::Header { source })?;
         let pair = self
             .wait_layer(
@@ -264,23 +282,32 @@ where
                 core::pin::pin!(layer.open_bidirectional()),
             )
             .await?;
-        let mut pair = hatate_connection::protocol::take_bidirectional(pair)
-            .map_err(|source| OpenError::Shared { source })?;
-        let length = header.submit(&mut pair.send, options).map_err(|source| {
-            pair.receive.stop_sending(ErrorCode::H3_INTERNAL_ERROR);
-            pair.send.reset(ErrorCode::H3_INTERNAL_ERROR);
-            OpenError::Prefix { source }
-        })?;
-        Ok(self.keep(
-            pair,
-            |b, pair| BidirectionalStream {
-                receive: self.receive(b, pair.receive, None),
-                send: self.send(b, pair.send, length),
-            },
-            |mut pair| {
-                pair.receive.stop_sending(WT_SESSION_GONE);
-                let _ = pair.send.reset_stream_at(WT_SESSION_GONE, length);
-            },
-        )?)
+        let BidirectionalStream { mut receive, send } =
+            hatate_connection::protocol::take_bidirectional(pair)
+                .map_err(|source| OpenError::Shared { source })?;
+        let begun = match Begun::<S>::new(send, header, options) {
+            Ok(begun) => begun,
+            Err(source) => {
+                receive.stop_sending(ErrorCode::H3_INTERNAL_ERROR);
+                return Err(OpenError::Prefix { source });
+            }
+        };
+        let mut receive = Some(receive);
+        let kept = self.keep(begun, |b, send| {
+            let receive = receive.take()?;
+            Some(BidirectionalStream {
+                receive: self.receive(b, receive, None),
+                send,
+            })
+        });
+        if let Some(mut receive) = receive {
+            receive.stop_sending(WT_SESSION_GONE);
+        }
+        kept?.ok_or_else(|| {
+            StreamAccessError::Ended {
+                source: StreamsEndedError,
+            }
+            .into()
+        })
     }
 }

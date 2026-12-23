@@ -352,29 +352,44 @@ impl StreamCredit for MarkedLayer {
         self.0.wait_for_credit(direction)
     }
 }
-use hatate_connection::quic::WriteReliablePrefix;
+use hatate_connection::quic::RequirePrefix;
 
-// The first write need not use the options or report type of the payload.
+// The header need not use the options or report type of the payload.
 // This option deliberately does not implement Clone.
 #[derive(Default)]
 struct HeaderOptions {
     accepted: Option<Rc<RefCell<Vec<Vec<u8>>>>>,
 }
 
-impl WriteReliablePrefix for Tracked {
-    type Options = HeaderOptions;
-    type PrefixError = <MemorySendStream as WriteReliablePrefix>::PrefixError;
+impl RequirePrefix for Tracked {
+    type PrefixOptions = HeaderOptions;
+    type PrefixError = <MemorySendStream as RequirePrefix>::PrefixError;
 
-    fn write_reliable_prefix(
-        &mut self,
-        bytes: &[u8],
-        options: Self::Options,
-    ) -> Result<(), Self::PrefixError> {
-        self.0.write_reliable_prefix(bytes, ())?;
-        if let Some(accepted) = options.accepted {
-            accepted.borrow_mut().push(bytes.to_vec());
+    fn require_prefix(&mut self, end: VarInt) -> Result<(), Self::PrefixError> {
+        self.0.require_prefix(end)
+    }
+}
+impl<K> Write<HeaderOptions> for Tracked<K> {
+    type Error = MemoryWriteError;
+    type Report = ();
+    fn poll_write<'v, B: bytes::Buf + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        input: &mut B,
+        options: &HeaderOptions,
+    ) -> Poll<WriteResult<Self, HeaderOptions>>
+    where
+        Self: 'v,
+    {
+        let first = input.chunk().to_vec();
+        let mut view = Pin::new(&mut host.get_pin_mut().get_mut().0).view();
+        let polled = MemorySendStream::poll_write(Pin::new(&mut view), cx, input, &());
+        if let (Poll::Ready(Ok(Some(segment))), Some(accepted)) = (&polled, &options.accepted) {
+            accepted
+                .borrow_mut()
+                .push(first[..segment.count.get()].to_vec());
         }
-        Ok(())
+        polled
     }
 }
 impl DatagramLayer for MarkedLayer {
@@ -506,7 +521,10 @@ fn opening_takes_one_option_per_header_and_uses_defaults_otherwise() {
     let _both = complete(&rig.driver, h.open_bidirectional_with(options())).unwrap();
     let bi = rig.peer.accept_bidirectional().unwrap();
     assert_eq!(bi.receive.read_available(), [0x40, 0x41, 0]);
-    uni.grant_write(3);
+    uni.grant_write(2);
+    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
+    uni.grant_write(1);
+    assert!(poll(Pin::new(&mut *rig.driver.borrow_mut())).is_pending());
     assert_eq!(uni.read_available(), [0x40, 0x54, 0]);
     let _default_send = complete(&rig.driver, h.open_unidirectional()).unwrap();
     let _default_pair = complete(&rig.driver, h.open_bidirectional()).unwrap();
@@ -524,7 +542,7 @@ fn opening_takes_one_option_per_header_and_uses_defaults_otherwise() {
     );
     assert_eq!(
         accepted.borrow().as_slice(),
-        &[vec![0x40, 0x54, 0], vec![0x40, 0x41, 0]]
+        &[vec![0x40, 0x41, 0], vec![0x40, 0x54], vec![0]]
     );
 }
 

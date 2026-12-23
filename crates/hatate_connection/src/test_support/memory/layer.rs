@@ -275,7 +275,7 @@ impl MemoryLayer {
     /// Has the peer stop, with `code`, the unidirectional streams this end
     /// opens from the one that is number `first` on, counting from 0: a
     /// write to such a stream fails. The same threshold applies separately
-    /// to bidirectional streams when the opener supplies a reliable prefix.
+    /// to bidirectional streams when the opener requires a reliable prefix.
     pub fn stop_streams_opened_from(&self, first: u64, code: ErrorCode) {
         lock(&self.world).stopping[self.end] = Some((first, code));
     }

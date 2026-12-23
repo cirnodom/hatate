@@ -104,13 +104,23 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             end.wake(&mut self.wakes);
             self.given_up.read(end.quic);
         }
-        for Sending {
-            mut end,
-            header_len: head,
-        } in core::mem::take(&mut self.writes).into_values().flatten()
-        {
+        // A reset before the header is whole could not name the session. The
+        // driver does it after the header.
+        for heading in self.headings.parked_mut() {
+            heading.reset(WT_SESSION_GONE);
+        }
+        for (id, sending) in core::mem::take(&mut self.writes) {
+            let Some(Sending {
+                mut end,
+                header_len: head,
+            }) = sending
+            else {
+                continue;
+            };
             end.wake(&mut self.wakes);
-            self.given_up.write(end.quic, head);
+            if self.headings.get_mut(id).is_none() {
+                self.given_up.write(end.quic, head);
+            }
         }
         self.until_end.wake();
         self.wakes.note_later();

@@ -28,8 +28,9 @@ use nitori_sync::IsExclusive;
 
 mod shared;
 pub use shared::{
-    AbortReading, Committed, CommittedEnd, PeerResetCode, PeerStopCode, ResetError, ResetStreamAt,
-    SharedRead, SharedWrite, StreamCredit, StreamDirection, WriteReliablePrefix, WtLayer,
+    AbortReading, Committed, CommittedEnd, PeerResetCode, PeerStopCode, PrefixOptions,
+    RequirePrefix, ResetError, ResetStreamAt, SharedRead, SharedWrite, StreamCredit,
+    StreamDirection, WtLayer,
 };
 
 /// The identifier of a QUIC stream ([RFC 9000 §2.1]).
