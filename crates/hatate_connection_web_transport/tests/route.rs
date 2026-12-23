@@ -457,9 +457,7 @@ mod silent {
         type Output = P;
     }
 
-    impl<T: ConnectionComposition, F> TrackRequestStreams<T> for Marker<F> {
-        type Later = ();
-    }
+    impl<T: ConnectionComposition, F> TrackRequestStreams<T> for Marker<F> {}
     impl<T: ConnectionComposition, F> PartKeeps<T> for Marker<F> {}
 
     impl<F> PartStart for Marker<F> {

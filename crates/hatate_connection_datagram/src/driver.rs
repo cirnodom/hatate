@@ -194,7 +194,6 @@ where
     T::Protocol: FindPartKept<T, crate::Part>,
 {
     const TRACKS: bool = true;
-    type Later = ();
 
     fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
         // A missing stream record cannot establish exclusive ownership.

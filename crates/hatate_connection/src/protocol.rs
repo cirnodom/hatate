@@ -416,7 +416,7 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// besides wakers: dropping it does that. Such as resetting a stream, for
     /// the QUIC layer may wake the tasks that wait on the stream there and
     /// then.
-    type Later: Default;
+    type Later: Default = ();
 
     /// Whether this part leaves the complete end of `stream` as the only
     /// holder of the right to operate `side`. A part that can give out
@@ -506,9 +506,7 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
 }
 
 /// HTTP/3 itself keeps nothing of the request streams beyond the core.
-impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {
-    type Later = ();
-}
+impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
 
 // HTTP/3 checked the original QUIC ends before taking them over. Only
 // the parts can share additional rights while the application holds a
@@ -529,9 +527,7 @@ pub use kept::{FindPartKept, PartKeeps, PartListKeeps};
 
 macro_rules! track_request_streams {
     (empty $empty:path) => {
-        impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {
-            type Later = ();
-        }
+        impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {}
     };
     (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
      ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
