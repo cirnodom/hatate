@@ -1,5 +1,6 @@
 use bytes::Buf;
 use core::{
+    future::poll_fn,
     marker::PhantomData,
     pin::{Pin, pin},
     task::{Context, Poll},
@@ -15,8 +16,8 @@ use nitori_codec::host::EncodeOperation;
 use nitori_io::{Write, WriteResult};
 
 use super::{
-    Headers, PseudoHeaders, RequestStreamWriter, Stage, WriteAllError, WriteRequestStreamError,
-    frame, method_class, var_int_failure,
+    Headers, MessageWriter, PseudoHeaders, RequestStreamWriter, Stage, WriteAllError,
+    WriteRequestStreamError, frame, method_class, var_int_failure,
 };
 use crate::{
     ConnectionDriver, LayerOf, RequestStreamRole, Server, SharedConnection,
@@ -28,6 +29,7 @@ use crate::{
     qpack_table::{HeadersFrame, SectionToken},
     quic::{QuicLayer, SendError},
     request_role::{Head, Message as _},
+    waiting::Waiting,
 };
 
 /// What a HEADERS frame being written leaves behind when the write ends,
@@ -189,7 +191,11 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         Selected<S::Composition>: SendRequest<H::Request>,
     {
         let checked = self.prepare_headers(headers)?.accept()?;
-        checked.encode()?.await.into_result()
+        let mut waiting = Waiting::new();
+        let mut write = pin!(checked.encode()?);
+        poll_fn(|cx| write.as_mut().poll_unless_aborted(&mut waiting, cx))
+            .await
+            .into_result()
     }
 
     fn prepare_headers<H: frame::IntoHeaders>(
@@ -398,6 +404,39 @@ pin_project_lite::pin_project! {
     }
 }
 
+impl<'a, S: SharedConnection> EncodedHeaders<'a, S> {
+    /// Writes on as [`poll`](Future::poll) does, unless a protocol part
+    /// aborts the request, which wakes a write that waits. It borrows the
+    /// connection, which the caller must not hold.
+    fn poll_unless_aborted(
+        mut self: Pin<&mut Self>,
+        waiting: &mut Waiting<S>,
+        cx: &mut Context<'_>,
+    ) -> Poll<HeadersWritten<'a, S>> {
+        if self.as_mut().writer().aborted().is_none() {
+            if let Poll::Ready(written) = self.as_mut().poll(cx) {
+                return Poll::Ready(written);
+            }
+            if self.as_mut().writer().waits(waiting, cx).is_none() {
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(HeadersWritten {
+            write: self
+                .project()
+                .write
+                .take()
+                .expect("the write is returned once"),
+            result: Err(SendFailure::Abandoned),
+        })
+    }
+
+    fn writer(self: Pin<&mut Self>) -> &mut MessageWriter<S> {
+        let write = self.project().write.as_mut();
+        &mut *write.expect("polled after completion").writer
+    }
+}
+
 impl<'a, S: SharedConnection> Future for EncodedHeaders<'a, S> {
     type Output = HeadersWritten<'a, S>;
 
@@ -455,7 +494,12 @@ impl<S: SharedConnection> HeadersWritten<'_, S> {
     }
 
     pub fn into_result(self) -> Result<(), ErrorOf<S>> {
-        self.result
-            .map_err(|failure| failure.into_error(self.write.writer.connection.shared()))
+        self.result.map_err(|failure| {
+            let writer = &self.write.writer;
+            match (failure, writer.send.aborted()) {
+                (SendFailure::Abandoned, Some(reason)) => WriteRequestStreamError::aborted(reason),
+                (failure, _) => failure.into_error(writer.connection.shared()),
+            }
+        })
     }
 }

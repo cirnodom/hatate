@@ -24,3 +24,5 @@ hatate_connection_extended_connect.workspace = true
 iku_semantics.workspace = true
 iku_uri.workspace = true
 hatate_wire_extended_connect.workspace = true
+nitori_codec.workspace = true
+nitori_io = { workspace = true, features = ["std"] }

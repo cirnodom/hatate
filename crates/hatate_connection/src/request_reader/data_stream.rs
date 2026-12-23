@@ -20,12 +20,10 @@ use bytes::BufMut;
 use hatate_wire::{
     error_code::ErrorCode,
     frame::payload::{PayloadError, PayloadSource},
-    stream::{LendFrameStream, NextFrameError, kind::RequestStreamKind, next_known_frame_lent},
 };
 use nitori_call::{
-    AccessOperation, AccessPlan, CallSlot, Emitter, Lent, Operation, ProvideAccess, Receiver,
-    ReceiverAccess, ReceiverFamily, ReceiverSlot, Segmented, Start, ViewLoan, ViewProjection,
-    project_access,
+    CallSlot, Emitter, Operation, Receiver, ReceiverAccess, ReceiverFamily, ReceiverSlot,
+    Segmented, Start,
 };
 use nitori_io::{
     AtEnd, ChunkResult, Min, Read, ReadChunk, ReadResult, Skip, adapters::SegmentJoin,
@@ -33,18 +31,18 @@ use nitori_io::{
 
 use super::{
     BuildHeaders, DataPayload, Head, Input, MessageReader, ReaderError, ReceiveFrame,
-    ReceivedLineOf, RequestStreamReader, Stage, StartOf, fault::Fault, frame::Payload,
+    ReceivedLineOf, RequestStreamReader, Stage, StartOf,
+    advance::{Aborts, NextError, advance_lent},
+    fault::Fault,
+    frame::Payload,
     input::known_head,
 };
 use crate::{
     Client, ConnectionDriver, ConnectionHandle, HeadersKind, LayerOf, ReadRequestStreamError,
     RequestStreamRole, SharedConnection,
     error::StreamReadError,
-    protocol::{
-        ConnectionComposition, ReadRequest, RequestAbort, Selected, TrackRequestStreams,
-        streams::Wires,
-    },
-    quic::{Metadata, ReceiveError, StreamId},
+    protocol::{ConnectionComposition, ReadRequest, Selected, TrackRequestStreams},
+    quic::{ReceiveError, StreamId},
     state::RequestFrames,
 };
 
@@ -292,7 +290,7 @@ pub struct DataFramesSource<S>(PhantomData<fn(S) -> S>);
 
 /// The view of [`DataFramesSource`]: the reader, borrowed.
 pub struct DataFramesView<'v, S: SharedConnection> {
-    reader: &'v mut MessageReader<S>,
+    pub(super) reader: &'v mut MessageReader<S>,
     /// The read of the next frame was taken over by
     /// [`next_frame`](DataStreamReader::next_frame), which gives the DATA
     /// frame it reads.
@@ -363,34 +361,22 @@ impl<'s, S: SharedConnection> Start<'s, ReceiverSlot<'s, DataFramesSource<S>>> f
     }
 }
 
-/// The failure of a read of the next frame through the view of a reader of
-/// the connection `S`.
-type NextError<S> =
-    NextFrameError<StreamReadError<ReceiveError<LayerOf<<S as SharedConnection>::Choices>>>>;
-
 /// Reads the next frame for the data stream, through the views of `io`.
 async fn next_data_frame<S, A>(io: &mut A) -> Result<(), ReaderError<S>>
 where
     S: SharedConnection,
     A: ReceiverAccess<Family = DataFramesSource<S>>,
 {
-    if !with_view(io, |view| {
-        view.reader.content_frames().map(|frames| frames.is_some())
-    })
-    .await?
-    {
+    let started = with_view(io, |view| {
+        let within = view.reader.content_frames().map(|frames| frames.is_some());
+        within.map(|within| within.then(|| Aborts::of(view.reader)))
+    });
+    let Some(aborts) = started.await? else {
         return Ok(());
-    }
-    let mut abort = None;
-    let advanced = Advance::<S>(PhantomData)
-        .run_on(ReaderFramesAccess {
-            io,
-            abort: &mut abort,
-        })
-        .await;
-    if let Some(reason) = abort {
-        return Err(ReadRequestStreamError::aborted(reason));
-    }
+    };
+    let advanced = advance_lent(io, aborts)
+        .await
+        .map_err(ReadRequestStreamError::aborted)?;
     with_view(io, |view| {
         view.reader.after_data_frame(advanced, view.taken_over)
     })
@@ -413,131 +399,6 @@ where
         })
     })
     .await
-}
-
-/// The access through which the read of the next frame reaches the frames
-/// of the reader: the views of `io`, projected to what the reader has of
-/// its stream ([`ReaderFrames`]).
-struct ReaderFramesAccess<'a, A> {
-    io: &'a mut A,
-    abort: &'a mut Option<RequestAbort>,
-}
-
-impl<S, A> ProvideAccess for ReaderFramesAccess<'_, A>
-where
-    S: SharedConnection,
-    A: ReceiverAccess<Family = DataFramesSource<S>>,
-{
-    type AccessFamily = ReaderFrames<S>;
-    type Lentness = A::Lentness;
-
-    fn access_plan<'b>(
-        &'b mut self,
-    ) -> impl AccessPlan<'b, Family = Self::AccessFamily, Lentness = Self::Lentness> {
-        project_access::<_, ToReaderFrames>(&mut *self.io, self.abort)
-    }
-}
-
-/// The receiver family whose views lend the frames of a reader of `S` to the
-/// read of the next frame. It is private, so that the frame stream of a
-/// reader is not lent to the application.
-struct ReaderFrames<S>(PhantomData<fn(S) -> S>);
-
-/// The view of [`ReaderFrames`]: what the reader has of its stream.
-struct ReaderFramesView<'v, S: SharedConnection> {
-    input: &'v mut Input<S::Composition>,
-}
-
-impl<S: SharedConnection> ReceiverFamily for ReaderFrames<S> {
-    type ReceiverView<'v>
-        = ReaderFramesView<'v, S>
-    where
-        Self: 'v;
-}
-
-// A frame-by-frame read holds the reader directly. Lend its input to
-// the same operation that advances the data stream through projected views.
-impl<S: SharedConnection> Receiver for ReaderFramesView<'_, S> {
-    type Family = ReaderFrames<S>;
-
-    fn view<'v>(self: Pin<&'v mut Self>) -> ReaderFramesView<'v, S>
-    where
-        Self::Family: 'v,
-    {
-        ReaderFramesView {
-            input: self.get_mut().input,
-        }
-    }
-}
-
-struct Advance<S>(PhantomData<fn(S) -> S>);
-
-impl<S, A> AccessOperation<A> for Advance<S>
-where
-    S: SharedConnection,
-    A: ReceiverAccess<Family = ReaderFrames<S>>,
-{
-    type Output = Option<Result<bool, NextError<S>>>;
-    type RunningOn = impl Future<Output = Self::Output>;
-
-    fn run_on(self, mut io: A) -> Self::RunningOn {
-        async move { next_known_frame_lent(&mut io).await }
-    }
-}
-
-pub(super) async fn advance<S: SharedConnection>(
-    input: &mut Input<S::Composition>,
-) -> Option<Result<bool, NextError<S>>> {
-    Advance::<S>(PhantomData)
-        .run_on(&mut ReaderFramesView::<S> { input })
-        .await
-}
-
-/// Projects a view of [`DataFramesSource`] to a view of [`ReaderFrames`].
-struct ToReaderFrames;
-
-impl<S: SharedConnection> ViewProjection<Lent<DataFramesSource<S>>> for ToReaderFrames {
-    type State = Option<RequestAbort>;
-    type Family = ReaderFrames<S>;
-
-    fn project<'v>(
-        view: ViewLoan<'v, DataFramesSource<S>>,
-        abort: &'v mut Self::State,
-    ) -> ReaderFramesView<'v, S>
-    where
-        Lent<DataFramesSource<S>>: 'v,
-        Self::Family: 'v,
-    {
-        let input = view.project(|access| {
-            let reader = &mut *access.into_pin().get_mut().reader;
-            // A new operation can resume an earlier call in mid-header.
-            // Stop before lending it any more bytes and retain the cause.
-            if let Some(reason) = reader.aborted() {
-                *abort = Some(reason);
-            }
-            Pin::new(&mut reader.input)
-        });
-        ReaderFramesView {
-            input: input.get_mut(),
-        }
-    }
-}
-
-/// The reader lends its frames to the read of the next one.
-impl<S: SharedConnection> LendFrameStream for ReaderFrames<S> {
-    type Parts = Wires<S::Composition>;
-    type Kind = RequestStreamKind;
-    type Io = crate::state::RequestIo<S::Composition>;
-    type Metadata = Metadata<LayerOf<S::Choices>>;
-
-    fn frame_stream<'a, 'v>(
-        view: Pin<&'a mut ReaderFramesView<'v, S>>,
-    ) -> Option<&'a mut RequestFrames<S::Composition>>
-    where
-        Self: 'v,
-    {
-        view.get_mut().input.frames_mut()
-    }
 }
 
 impl<S: SharedConnection> MessageReader<S> {
@@ -639,21 +500,31 @@ impl<S: SharedConnection> MessageReader<S> {
 
     /// Runs `poll` on the payload of the DATA frame the data stream is in,
     /// or answers `end` where it reads as an end. A failure is the reader's,
-    /// as one found by [`RequestStreamReader::next_frame`].
+    /// as one found by [`RequestStreamReader::next_frame`]. An abort wakes a
+    /// read that waits.
     fn poll_data_payload<T>(
         &mut self,
+        cx: &mut Context<'_>,
         end: T,
         poll: impl FnOnce(
             &mut Payload<'_, S>,
+            &mut Context<'_>,
         ) -> Poll<
             Result<T, PayloadError<StreamReadError<ReceiveError<LayerOf<S::Choices>>>>>,
         >,
     ) -> Poll<Result<T, ReaderError<S>>> {
         let result = match self.data_payload() {
-            Ok(Some(mut payload)) => ready!(poll(&mut payload)),
+            Ok(Some(mut payload)) => poll(&mut payload, cx),
             Ok(None) => return Poll::Ready(Ok(end)),
             Err(error) => return Poll::Ready(Err(error)),
         };
+        let Poll::Ready(result) = result else {
+            return match self.cancellation.payload_waits(&self.request, cx) {
+                Some(reason) => Poll::Ready(Err(self.abort(reason))),
+                None => Poll::Pending,
+            };
+        };
+        self.cancellation.payload_read();
         Poll::Ready(result.map_err(|error| self.read_failed(Fault::from(error))))
     }
 }
@@ -681,7 +552,7 @@ impl<S: SharedConnection> Read for DataFramesSource<S> {
     where
         Self: 'v,
     {
-        reader_of(view).poll_data_payload(None, |payload| {
+        reader_of(view).poll_data_payload(cx, None, |payload, cx| {
             <PayloadFamily<S> as Read>::poll_read(pin!(Pin::new(payload).view()), cx, destination)
         })
     }
@@ -699,7 +570,7 @@ impl<S: SharedConnection> ReadChunk for DataFramesSource<S> {
     where
         Self: 'v,
     {
-        reader_of(view).poll_data_payload(None, |payload| {
+        reader_of(view).poll_data_payload(cx, None, |payload, cx| {
             <PayloadFamily<S> as ReadChunk>::poll_read_chunk(
                 pin!(Pin::new(payload).view()),
                 cx,
@@ -722,7 +593,7 @@ impl<S: SharedConnection> Skip for DataFramesSource<S> {
         Self: 'v,
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
-        reader_of(view).poll_data_payload(None, |payload| {
+        reader_of(view).poll_data_payload(cx, None, |payload, cx| {
             <PayloadFamily<S> as Skip>::poll_skip(pin!(Pin::new(payload).view()), cx, maximum)
         })
     }

@@ -31,6 +31,8 @@ mod headers;
 #[cfg(test)]
 mod tests;
 
+use core::task::Context;
+
 use hatate_wire::{
     error_code::ErrorCode,
     frame::codec::length_check::{FramePayloadSink, PayloadWriteLimit},
@@ -51,6 +53,7 @@ use crate::{
     protocol::StreamSide,
     quic::{QuicLayer, SendError, SendStream, StreamId},
     request_record::{MethodClass, RequestRecord},
+    waiting::Waiting,
 };
 
 /// Why writing an integer failed, as a failure of writing to the sending end.
@@ -517,6 +520,17 @@ impl<S: SharedConnection> MessageWriter<S> {
             .pending_abort(self.connection.shared(), StreamSide::Send)?;
         self.send.abort(reason);
         Some(reason)
+    }
+
+    /// A write waits: an abort wakes its task. This is the abort, carried
+    /// out, if one came before.
+    fn waits(
+        &mut self,
+        waiting: &mut Waiting<S>,
+        cx: &Context<'_>,
+    ) -> Option<crate::protocol::RequestAbort> {
+        waiting.on(self.connection.shared(), self.id, StreamSide::Send, cx);
+        self.aborted()
     }
 
     async fn send_data<P, O, E>(

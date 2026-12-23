@@ -1,0 +1,433 @@
+//! A datagram that aborts a request wakes the reads and writes that wait on
+//! its stream: each fails with the abort, though the peer sends nothing more
+//! and grants no more room.
+use std::{
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+use bytes::BufMut;
+use hatate_connection::{Data, Server};
+use hatate_wire::frame::payload::PayloadError;
+use nitori_call::{
+    AccessPlan, AtHand, BorrowedReceiver, Direct, DirectAccess, Lent, ProvideAccess, ViewLoan,
+    ViewProjection, project_access,
+};
+use nitori_codec::payload::Chunks;
+use nitori_io::{
+    AtEnd, ChunkResult, ExactLen, Read, ReadChunk, ReadResult, adapters::UnitWriteBuffer,
+    prelude::*,
+};
+
+use super::*;
+
+mod registered;
+
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What `operation` gives, which waits until a datagram aborts the first
+/// request of `case`.
+fn aborted<F: Future>(case: &mut Case, operation: F) -> F::Output {
+    let (first, last) = (Arc::new(Wakes::default()), Arc::new(Wakes::default()));
+    let mut operation = pin!(operation);
+    for wakes in [&first, &last] {
+        let waker = Waker::from(wakes.clone());
+        let polled = operation.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending(), "the operation waits");
+    }
+    case.receive_datagram();
+    // The task that waited last is the one to wake.
+    assert_ne!(last.0.load(Ordering::Relaxed), 0, "the operation is woken");
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    match poll(operation) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("the operation still waits"),
+    }
+}
+
+/// A client whose request has no datagram semantics, and has the response
+/// `bytes` so far.
+fn requesting(bytes: &[u8]) -> (Case, Stream<Client>, MemoryBidirectionalStream) {
+    let mut case = Case::new(Role::Client);
+    let shared = case.shared.clone();
+    let (stream, peer) = requesting_on(&mut case, shared, bytes);
+    (case, stream, peer)
+}
+
+fn requesting_on<S>(
+    case: &mut Case,
+    shared: S,
+    bytes: &[u8],
+) -> (Stream<Client, S>, MemoryBidirectionalStream)
+where
+    S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+{
+    let (stream, peer) = case.open(shared);
+    without_semantics(&stream);
+    peer.send.write(bytes);
+    (stream, peer)
+}
+
+/// A server that has read the head of a request without datagram semantics,
+/// and has room for `room` octets of the response.
+fn responding(room: usize) -> (Case, Stream<Server>, MemoryBidirectionalStream) {
+    let mut case = Case::new(Role::Server);
+    let shared = case.shared.clone();
+    let (stream, peer) = responding_on(&mut case, shared, room);
+    (case, stream, peer)
+}
+
+fn responding_on<S>(
+    case: &mut Case,
+    shared: S,
+    room: usize,
+) -> (Stream<Server, S>, MemoryBidirectionalStream)
+where
+    S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+{
+    let (stream, peer) = accept(case, shared);
+    peer.receive.limit_new_response(room);
+    without_semantics(&stream);
+    (stream, peer)
+}
+
+fn accept<S>(case: &mut Case, shared: S) -> (Stream<Server, S>, MemoryBidirectionalStream)
+where
+    S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+{
+    let peer = case.peer.open_bidirectional();
+    // HEADERS with a static QPACK section for GET https://x/.
+    peer.send
+        .write(&[1, 8, 0, 0, 0xd1, 0xd7, 0xc1, 0x50, 1, b'x']);
+    let handle = ConnectionHandle::new(shared);
+    let mut stream = complete(&mut case.driver, handle.accept_request()).unwrap();
+    read_head(case, &mut stream);
+    (stream, peer)
+}
+
+fn without_semantics<R, S>(stream: &Stream<R, S>)
+where
+    R: RequestStreamRole,
+    S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+{
+    let receiver = stream.receive.datagram_receiver().unwrap();
+    receiver
+        .declare(DatagramDeclaration::WithoutSemantics)
+        .unwrap();
+}
+
+fn ok() -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Response(field(StatusCode::new(200).unwrap())),
+        fields: FieldSection::new(),
+    }
+}
+
+/// The reading direction was stopped, and the writing direction waits for
+/// its own end.
+fn assert_stopped(peer: &MemoryBidirectionalStream) {
+    assert_eq!(peer.send.stopped(), Some(H3_DATAGRAM_ERROR));
+    assert_eq!(peer.receive.reset_code(), None);
+}
+
+fn assert_reset(peer: &MemoryBidirectionalStream) {
+    assert_eq!(peer.send.stopped(), None);
+    assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
+}
+
+const MOST: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+#[test]
+fn a_read_that_waits_for_a_frame_is_woken() {
+    // Before the response, in the head of its first frame, in the field
+    // section, after the response, and in the head of a DATA frame.
+    for (bytes, heads) in [
+        (&[][..], 0),
+        (&OK[..1], 0),
+        (&OK[..4], 0),
+        (OK, 1),
+        (&[1, 3, 0, 0, 0xd9, 0][..], 1),
+    ] {
+        let (mut case, mut stream, peer) = requesting(bytes);
+        for _ in 0..heads {
+            read_head(&mut case, &mut stream);
+        }
+        let read = aborted(
+            &mut case,
+            stream.receive.next_frame::<RequestStreamFrame<_>>(),
+        );
+        assert!(
+            matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
+            "{bytes:?}"
+        );
+        assert_stopped(&peer);
+        assert!(matches!(
+            poll(stream.receive.next_frame::<RequestStreamFrame<_>>()),
+            Poll::Ready(Err(ReadRequestStreamError::Failed))
+        ));
+    }
+}
+
+#[test]
+fn a_read_or_a_skip_that_waits_in_a_payload_is_woken() {
+    for operation in 0..3 {
+        let (mut case, mut stream, peer) = requesting(&[1, 3, 0, 0, 0xd9, 0, 5, b'h']);
+        read_head(&mut case, &mut stream);
+        let frame = complete(
+            &mut case.driver,
+            stream.receive.next_frame::<RequestStreamFrame<_>>(),
+        );
+        let Ok(Some(RequestStreamFrame::Data(Data(mut payload)))) = frame else {
+            panic!("expected DATA");
+        };
+        let Poll::Ready(Ok(Some(_))) = poll(payload.read_chunk_unpin(MOST)) else {
+            panic!("expected an octet");
+        };
+        let failure = match operation {
+            0 => aborted(&mut case, payload.read_chunk_unpin(MOST)).map(drop),
+            1 => {
+                let mut room = Vec::with_capacity(8);
+                aborted(&mut case, payload.read_unpin(&mut room)).map(drop)
+            }
+            _ => aborted(&mut case, payload.skip_unpin(8_u64)).map(drop),
+        };
+        assert!(matches!(
+            failure,
+            Err(PayloadError::Host {
+                source: ReadRequestStreamError::DatagramWithoutSemantics
+            })
+        ));
+        assert_stopped(&peer);
+        // The payload still says what it read.
+        assert_eq!((payload.frame_length(), payload.remaining()), (5, 4));
+    }
+}
+
+#[test]
+fn a_read_of_the_data_stream_that_waits_is_woken() {
+    // At the head of the next frame, inside it, and in the payload.
+    for more in [&[][..], &[0], &[0, 5]] {
+        let bytes = [&[1, 3, 0, 0, 0xd9, 0, 1, b'a'][..], more].concat();
+        let (mut case, mut stream, peer) = requesting(&bytes);
+        read_head(&mut case, &mut stream);
+        let mut reader = pin!(stream.receive.into_data_stream_reader());
+        let frame = complete(
+            &mut case.driver,
+            reader.as_mut().next_frame::<RequestStreamFrame<_>>(),
+        );
+        assert!(matches!(frame, Ok(Some(RequestStreamFrame::Data(_)))));
+        let mut data = pin!(reader.as_mut().data_stream());
+        let Poll::Ready(Ok(Some(_))) = poll(data.as_mut().read_chunk(MOST)) else {
+            panic!("expected an octet");
+        };
+        let read = aborted(&mut case, data.as_mut().read_chunk(MOST));
+        assert!(
+            matches!(read, Err(ReadRequestStreamError::DatagramWithoutSemantics)),
+            "{more:?}"
+        );
+        assert_stopped(&peer);
+    }
+}
+
+#[test]
+fn a_write_that_waits_for_room_is_woken() {
+    // Part of the HEADERS frame of the response fits.
+    for room in [0, 2] {
+        let (mut case, mut stream, peer) = responding(room);
+        let written = aborted(&mut case, stream.send.write_headers(ok()));
+        assert!(matches!(
+            written,
+            Err(WriteRequestStreamError::DatagramWithoutSemantics)
+        ));
+        assert_reset(&peer);
+        assert!(matches!(
+            poll(stream.send.write_headers(ok())),
+            Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+        ));
+    }
+    // All of it, and part of the DATA frame.
+    for room in [OK.len(), OK.len() + 1, OK.len() + 3] {
+        for buffered in [false, true] {
+            let (mut case, mut stream, peer) = responding(room);
+            complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+            if buffered {
+                let sink = stream.send.data_frame_writer();
+                let mut buffer = pin!(UnitWriteBuffer::new(sink, [0_u8; 5]).unwrap());
+                let written = aborted(
+                    &mut case,
+                    buffer.as_mut().write_all(&b"hello world"[..], ()),
+                );
+                assert!(written.is_err());
+            } else {
+                let written = aborted(&mut case, stream.send.write_data(*b"hello"));
+                assert!(matches!(
+                    written,
+                    Err(WriteRequestStreamError::DatagramWithoutSemantics)
+                ));
+            }
+            assert_reset(&peer);
+            assert!(matches!(
+                poll(stream.send.write_data(*b"x")),
+                Poll::Ready(Err(WriteRequestStreamError::DatagramWithoutSemantics))
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_write_that_waits_for_its_payload_is_woken() {
+    // For its octets, or for its length, before the frame begins.
+    for length in [Some(5), None] {
+        let (mut case, mut stream, peer) = responding(64);
+        complete(&mut case.driver, stream.send.write_headers(ok())).unwrap();
+        let written = aborted(&mut case, stream.send.write_data(silent(length)));
+        assert!(matches!(
+            written,
+            Err(WriteRequestStreamError::DatagramWithoutSemantics)
+        ));
+        assert_reset(&peer);
+    }
+}
+
+/// A payload whose octets never come, nor its length without `length`.
+fn silent(length: Option<usize>) -> Chunks<Silent> {
+    Chunks {
+        source: Silent {
+            gate: DirectAccess(()),
+            source: Source { length },
+        },
+        chunk_maximum: MOST,
+    }
+}
+
+/// A source whose octets never come, nor its length unless it has one.
+struct Source {
+    length: Option<usize>,
+}
+
+nitori_call::family_receiver!(impl [] for Source);
+
+impl AtEnd for Source {
+    type RemainderError = !;
+
+    fn poll_at_end<'v>(
+        _: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<bool, !>>
+    where
+        Self: 'v,
+    {
+        Poll::Ready(Ok(false))
+    }
+}
+
+impl ExactLen for Source {
+    type Length = usize;
+
+    fn poll_remaining_len<'v>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<usize, !>>
+    where
+        Self: 'v,
+    {
+        host.get_pin_mut()
+            .length
+            .map_or(Poll::Pending, |length| Poll::Ready(Ok(length)))
+    }
+}
+
+impl Read for Source {
+    type Error = !;
+    type Metadata = ();
+
+    fn poll_read<'v, B: BufMut + ?Sized>(
+        _: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+        _: &mut B,
+    ) -> Poll<ReadResult<Self>>
+    where
+        Self: 'v,
+    {
+        Poll::Pending
+    }
+}
+
+impl ReadChunk for Source {
+    type Chunk = Bytes;
+
+    fn poll_read_chunk<'v>(
+        _: Pin<&mut Self::ReceiverView<'v>>,
+        _: &mut Context<'_>,
+        _: NonZeroUsize,
+    ) -> Poll<ChunkResult<Self>>
+    where
+        Self: 'v,
+    {
+        Poll::Pending
+    }
+}
+
+/// The access of a [`Source`], which nothing else holds.
+struct Silent {
+    gate: DirectAccess<()>,
+    source: Source,
+}
+
+struct AsSource;
+
+impl ViewProjection<Lent<Direct<()>>> for AsSource {
+    type State = Source;
+    type Family = Source;
+
+    fn project<'v>(
+        _: ViewLoan<'v, Direct<()>>,
+        source: &'v mut Source,
+    ) -> BorrowedReceiver<'v, Source>
+    where
+        Lent<Direct<()>>: 'v,
+        Source: 'v,
+    {
+        BorrowedReceiver(Pin::new(source))
+    }
+}
+
+impl ProvideAccess for Silent {
+    type AccessFamily = Source;
+    type Lentness = AtHand;
+
+    fn access_plan<'a>(&'a mut self) -> impl AccessPlan<'a, Family = Source, Lentness = AtHand> {
+        project_access::<_, AsSource>(&mut self.gate, &mut self.source)
+    }
+}
+
+#[test]
+fn a_waiting_end_of_a_request_with_semantics_is_not_disturbed() {
+    let mut case = Case::new(Role::Client);
+    let (mut stream, peer) = case.open(case.shared.clone());
+    let receiver = stream.receive.datagram_receiver().unwrap();
+    receiver.declare(DatagramDeclaration::Use).unwrap();
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    {
+        let mut read = pin!(stream.receive.next_frame::<RequestStreamFrame<_>>());
+        let mut cx = Context::from_waker(&waker);
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        case.receive_datagram();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(peer.send.stopped(), None);
+}

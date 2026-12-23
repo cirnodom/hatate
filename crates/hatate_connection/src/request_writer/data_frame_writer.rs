@@ -28,6 +28,7 @@ use crate::{
     LayerOf, SharedConnection,
     message::SendFailure,
     quic::{QuicLayer, SendError},
+    waiting::Waiting,
 };
 
 /// The failure of writing to the sending end of the layer of the connection
@@ -191,14 +192,17 @@ where
         })
     })
     .await?;
+    let mut waiting = Waiting::new();
     poll_fn(|cx| {
         io.poll_access(cx, |access, cx| {
             let view = access.into_pin();
             let payload = view.as_ref().get_ref().payload();
-            view.get_pin_mut()
-                .get_mut()
-                .writer
-                .poll_data_frame(cx, &mut frame, payload)
+            view.get_pin_mut().get_mut().writer.poll_data_frame(
+                cx,
+                &mut waiting,
+                &mut frame,
+                payload,
+            )
         })
     })
     .await
@@ -271,9 +275,13 @@ impl<S: SharedConnection> MessageWriter<S> {
     fn poll_data_frame(
         &mut self,
         cx: &mut Context<'_>,
+        waiting: &mut Waiting<S>,
         frame: &mut DataFrameProgress,
         payload: &[u8],
     ) -> Poll<Result<(), DataFrameError<S>>> {
+        if let Some(reason) = self.aborted() {
+            return Poll::Ready(Err(WriteRequestStreamError::aborted(reason)));
+        }
         let stopped = loop {
             let (mut rest, written) = if frame.head_written < frame.head_len {
                 (
@@ -292,9 +300,15 @@ impl<S: SharedConnection> MessageWriter<S> {
                 self.send.complete();
                 return Poll::Ready(Ok(()));
             };
-            match ready!(self.poll_send(cx, &mut rest)) {
-                Ok(count) => *written += count,
-                Err(stopped) => break stopped,
+            match self.poll_send(cx, &mut rest) {
+                Poll::Ready(Ok(count)) => *written += count,
+                Poll::Ready(Err(stopped)) => break stopped,
+                Poll::Pending => {
+                    return match self.waits(waiting, cx) {
+                        Some(reason) => Poll::Ready(Err(WriteRequestStreamError::aborted(reason))),
+                        None => Poll::Pending,
+                    };
+                }
             }
         };
         Poll::Ready(Err(match stopped {

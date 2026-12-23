@@ -203,7 +203,11 @@ impl Case {
     }
 }
 
-fn read_head<R: RequestStreamRole>(case: &mut Case, stream: &mut Stream<R>) {
+fn read_head<R, S>(case: &mut Case, stream: &mut Stream<R, S>)
+where
+    R: RequestStreamRole,
+    S: SharedConnection<Choices = LayerChoices<MemoryLayer>, Composition = Datagrams>,
+{
     assert!(matches!(
         complete(
             &mut case.driver,
@@ -260,6 +264,9 @@ fn each_end_applies_its_pending_abort_on_release() {
     drop(stream.send);
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
+
+#[path = "abort_order/waiting.rs"]
+mod waiting;
 
 // Return the connection after the builder finished a response, then let
 // another owner drop its driver before the reader can borrow it again.

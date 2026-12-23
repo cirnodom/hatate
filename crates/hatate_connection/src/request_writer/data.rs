@@ -7,11 +7,12 @@ use super::{
 use crate::{
     Data, LayerOf, SharedConnection,
     quic::{QuicLayer, SendError},
+    waiting::Waiting,
 };
 use core::{
     future::poll_fn,
     pin::{Pin, pin},
-    task::{Poll, ready},
+    task::Poll,
 };
 use hatate_wire::frame::{Frame, Http3FrameType, NewFrameError, codec::EncodeFrameError};
 use nitori_call::{
@@ -99,22 +100,36 @@ where
         }
         checks::data(writer.stage)
     })?;
-    let frame = Frame::new_async(Http3FrameType::Data, payload)
-        .await
-        .map_err(|error| match error {
-            NewFrameError::Length { source } => {
-                WriteRequestStreamError::PayloadLengthUnknown { source }
-            }
-            NewFrameError::TooLong { length } => WriteRequestStreamError::PayloadTooLong { length },
-            // invariant: DATA is a type of HTTP/3, not of HTTP/2.
-            NewFrameError::Http2Type { .. } => {
-                unreachable!("DATA is not a frame type of HTTP/2")
-            }
-        })?;
+    let mut waiting = Waiting::new();
+    let frame = {
+        // The payload may wait for its own length.
+        let mut frame = pin!(Frame::new_async(Http3FrameType::Data, payload));
+        poll_fn(|cx| match frame.as_mut().poll(cx) {
+            Poll::Ready(frame) => Poll::Ready(Ok(frame)),
+            Poll::Pending => match target.with_writer(|writer| writer.waits(&mut waiting, cx)) {
+                Some(reason) => Poll::Ready(Err(WriteRequestStreamError::aborted(reason))),
+                None => Poll::Pending,
+            },
+        })
+        .await?
+    }
+    .map_err(|error| match error {
+        NewFrameError::Length { source } => {
+            WriteRequestStreamError::PayloadLengthUnknown { source }
+        }
+        NewFrameError::TooLong { length } => WriteRequestStreamError::PayloadTooLong { length },
+        // invariant: DATA is a type of HTTP/3, not of HTTP/2.
+        NewFrameError::Http2Type { .. } => {
+            unreachable!("DATA is not a frame type of HTTP/2")
+        }
+    })?;
     let mut op = Some(EncodeOperation::new(frame));
     let mut call = pin!(CallSlot::<SendFamily<S>, _>::new());
     poll_fn(|cx| {
         target.with_writer(|writer| {
+            if let Some(reason) = writer.aborted() {
+                return Poll::Ready(Err(WriteRequestStreamError::aborted(reason)));
+            }
             let stream = if op.is_some() {
                 writer.send.begin().map_err(|failure| {
                     failure.into_error::<_, WriteRequestStreamError<_, _, E>>(
@@ -127,11 +142,15 @@ where
                     .begun()
                     .ok_or(WriteRequestStreamError::Interrupted)?
             };
-            let outcome = ready!(call.as_mut().poll_with(
-                pin!(Pin::new(stream).view()),
-                cx,
-                |_| op.take()
-            ));
+            let polled = call
+                .as_mut()
+                .poll_with(pin!(Pin::new(stream).view()), cx, |_| op.take());
+            let Poll::Ready(outcome) = polled else {
+                return match writer.waits(&mut waiting, cx) {
+                    Some(reason) => Poll::Ready(Err(WriteRequestStreamError::aborted(reason))),
+                    None => Poll::Pending,
+                };
+            };
             // A poll starts the encoding or resumes it. Nothing can remove
             // the operation while the DATA frame is in progress.
             Poll::Ready(

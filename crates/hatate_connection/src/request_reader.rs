@@ -13,6 +13,7 @@
 //! - [`error`]: why a frame could not be read.
 //! - `fault`: what a read of the stream found wrong, before the reader decides.
 //! - [`frame`]: the frames, and the payload of a DATA frame.
+//! - `advance`: reading up to the head of the next frame.
 //! - `content`: what the content of a message is, as its head says.
 //! - `data_input`: reading a borrowed DATA frame on behalf of the request.
 //! - `data_stream`: the DATA frames of a reader read as one stream
@@ -28,6 +29,7 @@
 //! [RFC 9114 §4.1.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
 //! [RFC 9114 §9]: https://www.rfc-editor.org/rfc/rfc9114.html#section-9
 //! [RFC 9204 §4.4.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.1
+mod advance;
 mod content;
 mod data_input;
 mod data_stream;
@@ -569,6 +571,12 @@ impl<S: SharedConnection> MessageReader<S> {
         let reason = self.cancellation.pending_abort(&self.request)?;
         self.stop(reason.code());
         Some(reason)
+    }
+
+    /// Carries out `reason`, taken while a read waited.
+    fn abort(&mut self, reason: crate::protocol::RequestAbort) -> ReaderError<S> {
+        self.stop(reason.code());
+        ReadRequestStreamError::aborted(reason)
     }
 
     /// An earlier read was dropped before it completed: the stream is given

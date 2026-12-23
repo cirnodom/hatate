@@ -130,6 +130,25 @@ struct TrackedStream<D> {
     queue: Queue<D>,
     /// The tasks of the application waiting for a datagram of the stream.
     waiting: Vec<Waker>,
+    /// The tasks whose reads and writes of the stream wait, while its sides
+    /// are open: an abort wakes them.
+    ends: Ends,
+}
+
+/// The last task that waited with each end of a request stream.
+#[derive(Default)]
+struct Ends {
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+}
+
+impl Ends {
+    const fn end_mut(&mut self, side: StreamSide) -> &mut Option<Waker> {
+        match side {
+            StreamSide::Receive => &mut self.reader,
+            StreamSide::Send => &mut self.writer,
+        }
+    }
 }
 
 /// What became of one side of a request stream.
@@ -270,6 +289,7 @@ impl<D> TrackedStream<D> {
             send: Side::Open,
             queue: Queue::new(),
             waiting: Vec::new(),
+            ends: Ends::default(),
         }
     }
 
@@ -282,6 +302,7 @@ impl<D> TrackedStream<D> {
 
     fn close(&mut self, side: StreamSide) {
         *self.side_mut(side) = Side::Closed;
+        *self.ends.end_mut(side) = None;
         if side == StreamSide::Receive {
             // An application negotiation can still be resolved by a
             // datagram handle after the HTTP reader goes away. Closing
@@ -295,7 +316,7 @@ impl<D> TrackedStream<D> {
 
     /// Aborts the stream, for a datagram without semantics: the datagrams
     /// that came are dropped, and the reader and writer that still use their
-    /// sides carry the abort out.
+    /// sides carry the abort out, those that wait as soon as they are woken.
     fn abort(&mut self) {
         self.queue.clear();
         let Semantics::Without(signal) = &self.semantics else {
@@ -308,6 +329,9 @@ impl<D> TrackedStream<D> {
             if *state == Side::Open {
                 *state = Side::Closed;
                 signal.abort(side, RequestAbort::DatagramWithoutSemantics);
+                if let Some(waker) = self.ends.end_mut(side).take() {
+                    waker.wake();
+                }
             }
         }
         self.wake_receivers();
@@ -483,6 +507,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let first = !tracked.semantics.has_semantics();
         tracked.semantics.declare()?;
         if first {
+            tracked.ends = Ends::default();
             self.unclaimed
                 .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
             if !tracked.queue.is_empty() {
@@ -526,6 +551,32 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             tracked.waiting.push(waker.clone());
         }
         Poll::Pending
+    }
+
+    /// A read or a write of the application waits on the `side` of the
+    /// request stream `stream`: `waker` is woken when the side is aborted.
+    /// Returns whether it is kept, which it is not when nothing can abort the
+    /// side any more.
+    pub(crate) fn end_waits(&mut self, stream: StreamId, side: StreamSide, waker: &Waker) -> bool {
+        let Some(tracked) = self.streams.get_mut(&stream) else {
+            return false;
+        };
+        // A request with datagram semantics is not aborted.
+        if *tracked.side_mut(side) != Side::Open || tracked.semantics.has_semantics() {
+            return false;
+        }
+        match tracked.ends.end_mut(side) {
+            Some(kept) => kept.clone_from(waker),
+            kept => *kept = Some(waker.clone()),
+        }
+        true
+    }
+
+    /// The read or write that waited on the `side` of `stream` is over.
+    pub(crate) fn end_waits_no_more(&mut self, stream: StreamId, side: StreamSide) {
+        if let Some(tracked) = self.streams.get_mut(&stream) {
+            *tracked.ends.end_mut(side) = None;
+        }
     }
 
     /// Whether the sending side of the request stream `stream` is open: the

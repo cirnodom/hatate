@@ -18,6 +18,7 @@ use crate::{
     codeless::Codeless,
     error::StreamReadError,
     message::CancelOnDrop,
+    protocol::RequestAbort,
     quic::{QuicLayer, ReceiveError},
     request_record::RequestRecord,
     state::{PositionOf, RequestIo},
@@ -71,14 +72,18 @@ impl<S: SharedConnection> DataInput<'_, S> {
             return Err(ReaderError::<S>::Failed);
         }
         if let Some(reason) = self.cancellation.pending_abort(self.request) {
-            // The frame still borrows the input. Stop it in place and
-            // prevent release of its remaining bytes as a raw stream.
-            *self.stage = Stage::Failed;
-            self.stream.stop_borrowed(reason.code());
-            self.cancellation.cancel_now();
-            return Err(ReaderError::<S>::aborted(reason));
+            return Err(self.abort(reason));
         }
         Ok(Pin::new(&mut *self.stream).view())
+    }
+
+    /// The frame still borrows the input. Stop it in place and prevent
+    /// release of its remaining bytes as a raw stream.
+    fn abort(&mut self, reason: RequestAbort) -> ReaderError<S> {
+        *self.stage = Stage::Failed;
+        self.stream.stop_borrowed(reason.code());
+        self.cancellation.cancel_now();
+        ReaderError::<S>::aborted(reason)
     }
 
     /// What `polled`, a read of the stream with room for an octet, says to
@@ -86,17 +91,27 @@ impl<S: SharedConnection> DataInput<'_, S> {
     /// frame are left, so an end of the stream cuts the frame short, which
     /// fails the connection now ([RFC 9114 §7.1]): the application may keep
     /// the payload, and read no more. The payload reports it as truncated.
+    /// An abort wakes a read that waits, which fails with it.
     ///
     /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
     fn read<T>(
         &mut self,
+        cx: &Context<'_>,
         polled: Poll<StreamResult<S, T>>,
     ) -> Poll<Result<Option<T>, ReaderError<S>>> {
-        if let Poll::Ready(Ok(None)) = polled {
-            *self.stage = Stage::Failed;
-            self.stream.done_borrowed();
-            self.cancellation
-                .fail_connection(Breach::Truncated.connection_error());
+        match polled {
+            Poll::Ready(Ok(None)) => {
+                *self.stage = Stage::Failed;
+                self.stream.done_borrowed();
+                self.cancellation
+                    .fail_connection(Breach::Truncated.connection_error());
+            }
+            Poll::Ready(_) => self.cancellation.payload_read(),
+            Poll::Pending => {
+                if let Some(reason) = self.cancellation.payload_waits(self.request, cx) {
+                    return Poll::Ready(Err(self.abort(reason)));
+                }
+            }
         }
         polled.map_err(Into::into)
     }
@@ -122,7 +137,7 @@ impl<S: SharedConnection> Read for DataSource<S> {
         let room = destination.remaining_mut() > 0;
         let polled = <Source<S> as Read>::poll_read(pin!(this.source()?), cx, destination);
         if room {
-            this.read(polled)
+            this.read(cx, polled)
         } else {
             polled.map_err(Into::into)
         }
@@ -142,7 +157,7 @@ impl<S: SharedConnection> ReadChunk for DataSource<S> {
     {
         let this = view.get_mut();
         let polled = <Source<S> as ReadChunk>::poll_read_chunk(pin!(this.source()?), cx, maximum);
-        this.read(polled)
+        this.read(cx, polled)
     }
 }
 
@@ -160,6 +175,6 @@ impl<S: SharedConnection> Skip for DataSource<S> {
     {
         let this = view.get_mut();
         let polled = <Source<S> as Skip>::poll_skip(pin!(this.source()?), cx, maximum);
-        this.read(polled)
+        this.read(cx, polled)
     }
 }

@@ -6,7 +6,7 @@ use hatate_wire::{
     poisonable::Poisonable,
 };
 
-use super::{MessageReader, ReaderError, data_stream::advance};
+use super::{MessageReader, ReaderError, advance::advance};
 use crate::{
     ConnectionComposition, SharedConnection,
     state::{RequestFrames, RequestIo},
@@ -90,7 +90,14 @@ pub(super) async fn next_head<S: SharedConnection>(
         reader.input.looked_at();
         return Ok(head);
     }
-    let advanced = advance::<S>(&mut reader.input).await;
+    let advanced = reader
+        .cancellation
+        .unless_aborted(&reader.request, advance::<S>(&mut reader.input))
+        .await;
+    let advanced = match advanced {
+        Ok(advanced) => advanced,
+        Err(reason) => return Err(reader.abort(reason)),
+    };
     reader.input.looked_at();
     reader.advanced_head(advanced)
 }

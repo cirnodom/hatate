@@ -87,8 +87,8 @@ pub enum WriteRequestStreamError<W, L = !, E = !> {
     /// semantics, but a datagram arrived while its receiving direction was
     /// open ([RFC 9297 §2]). Either the declaration or a later arrival
     /// can trigger the abort. The writer resets the sending direction
-    /// with H3_DATAGRAM_ERROR on its next operation or on drop. The
-    /// opposite direction handles its own abort.
+    /// with H3_DATAGRAM_ERROR when a waiting write is woken, on its next
+    /// operation or on drop. The opposite direction handles its own abort.
     ///
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     #[snafu(display("an HTTP datagram came for a request without datagram semantics"))]

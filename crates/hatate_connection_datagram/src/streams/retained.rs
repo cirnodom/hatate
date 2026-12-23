@@ -1,7 +1,7 @@
 //! What remains available to receivers and held request ends when
 //! the driver has returned or lost ownership of the connection.
 use super::{
-    Attached, DatagramAuthority, DatagramLayer, ExternalAuthority, KeptStream,
+    Attached, DatagramAuthority, DatagramLayer, Ends, ExternalAuthority, KeptStream,
     NoDatagramSemanticsError, Queue, QueueBounds, StreamDatagrams, StreamDatagramsRemains,
     StreamId, StreamSide,
 };
@@ -134,6 +134,8 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let mut streams = BTreeMap::new();
         for (stream, mut tracked) in core::mem::take(&mut self.streams) {
             self.ended_wakers.append(&mut tracked.waiting);
+            let Ends { reader, writer } = core::mem::take(&mut tracked.ends);
+            self.ended_wakers.extend(reader.into_iter().chain(writer));
             let keep_queue = !tracked.semantics.waiting()
                 && tracked.attached.can_receive()
                 && !tracked.queue.is_empty();

@@ -10,6 +10,7 @@
 pub mod streams;
 use crate::{ConnectionChoices, ConnectionDriver, Http, quic::StreamId};
 use alloc::vec::Vec;
+use core::task::Waker;
 use hatate_wire::{
     Role,
     settings::{
@@ -445,6 +446,26 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// while the application still holds its reader or writer.
     fn released(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
 
+    /// An operation of the reader or the writer of the request stream
+    /// `stream`, as `side` names it, waits, and its task is woken with
+    /// `waker`. A part that aborts that side later
+    /// ([`RequestAbortHandle::abort`]) wakes the last one it was given, so
+    /// that the operation does not wait on for the peer. Returns whether the
+    /// part keeps the waker: it is then told once the operation is over
+    /// ([`waits_no_more`](Self::waits_no_more)).
+    fn waits(
+        _driver: &mut ConnectionDriver<T>,
+        _stream: StreamId,
+        _side: StreamSide,
+        _waker: &Waker,
+    ) -> bool {
+        false
+    }
+
+    /// The operation whose waker a part kept in [`waits`](Self::waits)
+    /// completed or was dropped: the part drops the waker.
+    fn waits_no_more(_driver: &mut ConnectionDriver<T>, _stream: StreamId, _side: StreamSide) {}
+
     /// Each part sees the final response. Return the reason for an
     /// immediate abort of the side handling it. A part that may later
     /// stop an end keeps a [`RequestAbortHandle`] for that purpose.
@@ -518,6 +539,17 @@ macro_rules! track_request_streams {
                 $head::released(driver, stream, side);
                 $($ty::released(driver, stream, side);)*
                 $r::released(driver, stream, side);
+            }
+            fn waits(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide, waker: &Waker) -> bool {
+                // Every part gets the waker, whichever of them keep it.
+                $head::waits(driver, stream, side, waker)
+                    $(| $ty::waits(driver, stream, side, waker))*
+                    | $r::waits(driver, stream, side, waker)
+            }
+            fn waits_no_more(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) {
+                $head::waits_no_more(driver, stream, side);
+                $($ty::waits_no_more(driver, stream, side);)*
+                $r::waits_no_more(driver, stream, side);
             }
             fn final_response(
                 driver: &mut ConnectionDriver<T>,

@@ -2,7 +2,11 @@
 //! frames to the sending end, reading a field section out of a HEADERS frame,
 //! and what a head written to the peer may hold.
 use bytes::BytesMut;
-use core::future::poll_fn;
+use core::{
+    future::poll_fn,
+    pin::pin,
+    task::{Context, Poll},
+};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::ReceiverAccess;
 use nitori_codec::DecodeOn;
@@ -16,6 +20,7 @@ use crate::{
     protocol::StreamSide,
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendError, SendStream, StreamId},
+    waiting::Waiting,
 };
 
 /// Why writing to a sending end failed: `W` is the failure of the layer's
@@ -389,6 +394,10 @@ pub(crate) struct CancelOnDrop<S: SharedConnection> {
     stream: StreamId,
     /// Whether dropping it tells the encoder.
     armed: bool,
+    /// The last read of a DATA payload that waited. The payload is polled
+    /// through views, which do not tell when a read is dropped: its waker is
+    /// taken back when the next read is over or begins, or with this.
+    payload: Waiting<S>,
 }
 
 impl<S: SharedConnection> CancelOnDrop<S> {
@@ -398,6 +407,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
             shared,
             stream,
             armed: true,
+            payload: Waiting::new(),
         }
     }
 
@@ -407,6 +417,49 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         request: &crate::request_record::RequestRecord,
     ) -> Option<crate::protocol::RequestAbort> {
         request.pending_abort(&self.shared, StreamSide::Receive)
+    }
+
+    /// A read of the DATA payload waits: an abort wakes its task. This is
+    /// the abort, if one came before.
+    pub(crate) fn payload_waits(
+        &mut self,
+        request: &crate::request_record::RequestRecord,
+        cx: &Context<'_>,
+    ) -> Option<crate::protocol::RequestAbort> {
+        self.payload
+            .on(&self.shared, self.stream, StreamSide::Receive, cx);
+        self.pending_abort(request)
+    }
+
+    /// The last read of the DATA payload does not wait any more.
+    pub(crate) fn payload_read(&mut self) {
+        self.payload.over();
+    }
+
+    /// Runs `read`, which reads the stream for this reader, until an abort
+    /// interrupts it: the abort, which the reader carries out.
+    pub(crate) async fn unless_aborted<F: Future>(
+        &mut self,
+        request: &crate::request_record::RequestRecord,
+        read: F,
+    ) -> Result<F::Output, crate::protocol::RequestAbort> {
+        self.payload_read();
+        let mut waiting = Waiting::new();
+        let mut read = pin!(read);
+        poll_fn(|cx| {
+            if let Some(reason) = self.pending_abort(request) {
+                return Poll::Ready(Err(reason));
+            }
+            if let Poll::Ready(output) = read.as_mut().poll(cx) {
+                return Poll::Ready(Ok(output));
+            }
+            waiting.on(&self.shared, self.stream, StreamSide::Receive, cx);
+            match self.pending_abort(request) {
+                Some(reason) => Poll::Ready(Err(reason)),
+                None => Poll::Pending,
+            }
+        })
+        .await
     }
 
     /// Fails the connection with `error`: dropping this tells the encoder

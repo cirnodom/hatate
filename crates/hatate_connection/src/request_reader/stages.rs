@@ -70,10 +70,21 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// follow: one dropped before the first byte of the frame leaves it as it
     /// was, and one dropped after it leaves the stream refusing the next read.
     async fn read_first_frame(&mut self) -> Result<bool, ReaderError<S>> {
-        let Input::Unread(io) = &mut self.stream.input else {
+        let MessageReader {
+            input,
+            request,
+            cancellation,
+            ..
+        } = &mut self.stream;
+        let Input::Unread(io) = input else {
             return Ok(true);
         };
-        match RequestFrames::<S::Composition>::read::<OnReceiver, _>(io, R::ROLE).await {
+        let read = RequestFrames::<S::Composition>::read::<OnReceiver, _>(io, R::ROLE);
+        let read = match cancellation.unless_aborted(request, read).await {
+            Ok(read) => read,
+            Err(reason) => return Err(self.stream.abort(reason)),
+        };
+        match read {
             Ok(Some(state)) => {
                 let Input::Unread(io) = core::mem::replace(&mut self.stream.input, Input::Gone)
                 else {
@@ -122,26 +133,37 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         let id = self.stream.id;
         let request = &self.stream.request;
         let mut abort = None;
-        let read = read_section::<S, B>(
-            self.stream.connection.shared(),
-            id,
-            frames,
-            kind,
-            |driver, section| {
-                if let head::Message::Response { status, content } = section.message
-                    && status.class() != StatusClass::Informational
-                {
-                    if ConnectionDriver::<S::Composition>::TRACKS {
-                        abort = driver.final_response(id, StreamSide::Receive, status, request);
-                    }
-                    if abort.is_none() {
-                        settled(driver, status, content);
-                    }
-                }
-            },
-        )
-        .await;
+        let read = self
+            .stream
+            .cancellation
+            .unless_aborted(
+                request,
+                read_section::<S, B>(
+                    self.stream.connection.shared(),
+                    id,
+                    frames,
+                    kind,
+                    |driver, section| {
+                        if let head::Message::Response { status, content } = section.message
+                            && status.class() != StatusClass::Informational
+                        {
+                            if ConnectionDriver::<S::Composition>::TRACKS {
+                                abort =
+                                    driver.final_response(id, StreamSide::Receive, status, request);
+                            }
+                            if abort.is_none() {
+                                settled(driver, status, content);
+                            }
+                        }
+                    },
+                ),
+            )
+            .await;
         self.stream.reading_section = false;
+        let read = match read {
+            Ok(read) => read,
+            Err(reason) => return Err(self.stream.abort(reason)),
+        };
         let section = read.map_err(|fault| self.stream.section_failed(fault))?;
         match (self.message.head(), section.message) {
             (MessageHead::Request, head::Message::Request(method)) => {

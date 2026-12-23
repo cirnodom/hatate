@@ -212,8 +212,8 @@ impl<T, M: Clone> FrameHeader<T, &M> {
 /// the request's read error. [`Stream`](crate::ReadRequestStreamError::Stream)
 /// carries the original [`StreamReadError`](crate::error::StreamReadError)
 /// and the failure of the layer, including the peer's RESET_STREAM code.
-/// When a datagram aborts this request, the next read or skip that would
-/// reach the stream stops the peer and reports
+/// When a datagram aborts this request, a read or skip that waits, or the
+/// next that would reach the stream, stops the peer and reports
 /// [`DatagramWithoutSemantics`](crate::ReadRequestStreamError::DatagramWithoutSemantics).
 /// The end and length queries only examine the frame's local limit.
 ///

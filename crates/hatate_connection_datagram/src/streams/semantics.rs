@@ -1,7 +1,7 @@
 //! A declaration permits sending immediately. A protocol that needs a
 //! successful response before delivery can hold back the receive queue.
 use super::{
-    DatagramLayer, NoDatagramSemanticsError, Side, StreamDatagrams, StreamDatagramsRemains,
+    DatagramLayer, Ends, NoDatagramSemanticsError, Side, StreamDatagrams, StreamDatagramsRemains,
     StreamId,
 };
 use crate::{
@@ -168,6 +168,8 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                     Delivery::Immediate
                 };
                 tracked.semantics = Semantics::Declared { delivery };
+                // Nothing aborts a request with semantics.
+                tracked.ends = Ends::default();
                 self.unclaimed
                     .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
                 if delivery == Delivery::Immediate && !tracked.queue.is_empty() {

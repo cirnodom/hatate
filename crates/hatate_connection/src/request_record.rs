@@ -144,7 +144,10 @@ struct Shared {
 pub(crate) struct RequestRecord(Arc<Shared>);
 
 /// A protocol part can notify either end of this request that it must
-/// stop on its next operation. This grants no access to the stream.
+/// stop on its next operation. This grants no access to the stream, and does
+/// not wake an operation that waits: the part does, with the waker that
+/// [`TrackRequestStreams::waits`](crate::protocol::TrackRequestStreams::waits)
+/// gave it.
 /// Dropping a handle cannot withdraw an abort left by another part.
 #[derive(Debug)]
 pub struct RequestAbortHandle(Arc<Shared>);
@@ -208,6 +211,11 @@ impl RequestRecord {
         // Only a signalled end needs to consult the connection. Once it
         // has ended, late notifications lose to the connection outcome.
         shared.with(|driver| driver.end_mut().is_none().then_some(reason))
+    }
+
+    /// Whether an abort of `side` is left for its end to act on.
+    pub(crate) fn abort_is_due(&self, side: StreamSide) -> bool {
+        self.0.pending.load(Ordering::Acquire) & mask(side) != 0
     }
 
     /// A new request.

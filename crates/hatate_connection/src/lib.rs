@@ -285,6 +285,7 @@ mod state;
 mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod waiting;
 
 /// What [`composition!`] writes for [`Http`].
 #[doc(hidden)]
