@@ -71,6 +71,7 @@ dependencies = [
  "iku_uri",
  "nitori_call",
  "nitori_driver",
+ "nitori_sync",
  "sakuya_var_int",
  "snafu",
 ]

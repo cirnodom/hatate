@@ -1,11 +1,12 @@
 //! Splitting off HTTP datagrams preserves the request and its queue.
 use bytes::Bytes;
-use hatate_connection::{IsExclusive, RequestStreamFrame};
+use hatate_connection::RequestStreamFrame;
 use hatate_connection_datagram::{
     DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _, DatagramUseError,
     NoDatagramSemanticsError, SendHttpDatagramError,
 };
 use hatate_wire::error_code::ErrorCode;
+use nitori_sync::IsExclusive;
 
 use super::{
     bytes, complete, declared_sender, default_pair, read_to_end, request, request_streams,

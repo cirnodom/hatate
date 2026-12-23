@@ -3,7 +3,8 @@
 //! Splitting transfers that share to the application. No share belongs
 //! to the transport or to the queue of pending datagrams.
 use alloc::sync::{Arc, Weak};
-use hatate_connection::{IsExclusive, protocol::StreamSide};
+use hatate_connection::protocol::StreamSide;
+use nitori_sync::IsExclusive;
 
 /// One group for each direction. Allocate a group only on first use.
 #[derive(Default)]

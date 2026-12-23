@@ -135,7 +135,7 @@
 //! # use hatate_connection_datagram::Part;
 //! # struct Mine;
 //! # hatate_connection::composition!(impl for Mine: LayerChoices<MemoryLayer>, [Http, Part]);
-//! use hatate_connection::IsExclusive;
+//! use nitori_sync::IsExclusive;
 //! use hatate_connection_datagram::DatagramReceiveExt as _;
 //!
 //! async fn take_request(handle: ConnectionHandle<Rc<RefCell<ConnectionDriver<Mine>>>>) {

@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn undecided_datagrams_survive_handle_transfers_and_a_server_response() {
     use crate::{DatagramReceiveExt as _, DatagramSendExt as _};
-    use hatate_connection::IsExclusive;
+    use nitori_sync::IsExclusive;
     let (client, shared) = server(Config::default());
     client.send_datagram(datagram(0, b"A")).unwrap();
     assert_eq!(settle(&mut shared.borrow_mut()), None);
@@ -72,7 +72,7 @@ fn undecided_datagrams_do_not_change_a_client_response() {
 #[test]
 fn undecided_get_denial_and_arrival_meet_in_either_order() {
     use crate::{DatagramReceiveExt as _, DatagramSendExt as _};
-    use hatate_connection::IsExclusive;
+    use nitori_sync::IsExclusive;
     for early in [true, false] {
         let (client, shared) = server(Config::default());
         let opened = open_request(&client);

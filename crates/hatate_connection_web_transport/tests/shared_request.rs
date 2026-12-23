@@ -1,6 +1,7 @@
 //! Declaration can take over only a request with no external datagram handles.
 mod common;
 
+use nitori_sync::IsExclusive;
 use std::mem::swap;
 
 use bytes::Bytes;
@@ -8,7 +9,7 @@ use common::{
     CLIENT_CONTROL, End, Locals, Request, Wt, bytes, complete, connect, default_pair, get,
     read_response, request_streams, reset_code, response, settle, wire_connect, write_response,
 };
-use hatate_connection::{IsExclusive, test_support::memory_layers};
+use hatate_connection::test_support::memory_layers;
 use hatate_connection_datagram::{
     DatagramDecision, DatagramDeclaration, DatagramReceiveExt as _, DatagramSendExt as _,
 };

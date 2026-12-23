@@ -24,7 +24,7 @@ use nitori_io::{Combine, Read, ReadChunk, Skip, Write};
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-use crate::IsExclusive;
+use nitori_sync::IsExclusive;
 
 mod shared;
 pub use shared::{
@@ -110,8 +110,11 @@ pub struct BidirectionalStream<R, W> {
 /// # Ownership of stream ends
 ///
 /// Each end reports whether its holder has exclusive access to its
-/// direction ([`IsExclusive`]). A layer can share transport state without
-/// granting another handle access to that direction.
+/// direction ([`IsExclusive`]). The peer and the opposite direction are not
+/// other holders, and neither is transport state that cannot operate the
+/// direction, such as the buffers a layer keeps after the application released
+/// a sending end. An exclusive end is not necessarily open, and need not belong
+/// with any other end.
 ///
 /// HTTP/3 requires exclusive access when opening a request and before
 /// dispatching an incoming stream. A protocol that takes over an end may

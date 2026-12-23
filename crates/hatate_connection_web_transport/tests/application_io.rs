@@ -3,6 +3,7 @@
 mod common;
 
 use hatate_wire_web_transport::StreamErrorCode;
+use nitori_sync::IsExclusive;
 use std::{
     cell::RefCell,
     num::NonZeroUsize,
@@ -13,6 +14,7 @@ use std::{
 
 use bytes::{BufMut, Bytes};
 use common::{CLIENT_CONTROL, poll, response, wire_connect};
+use hatate_connection::Server;
 use hatate_connection::{
     ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
     quic::{
@@ -23,7 +25,6 @@ use hatate_connection::{
         MemoryLayer, MemoryReadError, MemoryReceiveStream, MemorySendStream, memory_layers,
     },
 };
-use hatate_connection::{IsExclusive, Server};
 use hatate_connection_extended_connect::RequestStreamFrame;
 use hatate_connection_web_transport::{RunningSession, Session, SharedSession};
 use hatate_wire::{Role, error_code::ErrorCode};

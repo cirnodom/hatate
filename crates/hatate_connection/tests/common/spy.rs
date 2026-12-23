@@ -314,12 +314,12 @@ impl Write<()> for SpySendStream {
     }
 }
 
-impl hatate_connection::IsExclusive for SpySendStream {
+impl nitori_sync::IsExclusive for SpySendStream {
     fn is_exclusive(&self) -> bool {
         !SpyState::lock(&self.state)
             .shared_ends
             .contains(&(self.stream_id(), StreamSide::Send))
-            && hatate_connection::IsExclusive::is_exclusive(&self.inner)
+            && nitori_sync::IsExclusive::is_exclusive(&self.inner)
     }
 }
 
@@ -450,12 +450,12 @@ impl Skip for SpyReceiveStream {
     }
 }
 
-impl hatate_connection::IsExclusive for SpyReceiveStream {
+impl nitori_sync::IsExclusive for SpyReceiveStream {
     fn is_exclusive(&self) -> bool {
         !SpyState::lock(&self.state)
             .shared_ends
             .contains(&(self.stream_id(), StreamSide::Receive))
-            && hatate_connection::IsExclusive::is_exclusive(&self.inner)
+            && nitori_sync::IsExclusive::is_exclusive(&self.inner)
     }
 }
 

@@ -19,11 +19,11 @@ use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSe
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-use crate::IsExclusive;
 use crate::quic::{
     IntoSharedReceiveStream, IntoSharedSendStream, ReceiveStream, ResetStreamAt, SendStream,
     StreamId,
 };
+use nitori_sync::IsExclusive;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum End {

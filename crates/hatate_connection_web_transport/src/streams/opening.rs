@@ -2,11 +2,11 @@
 //! Stream credit and admission of data into the send buffer are independent.
 use super::*;
 use hatate_connection::{
-    IsExclusive,
     error::SharedBidirectionalStreamError,
     quic::{StreamCredit, StreamDirection, WriteReliablePrefix},
 };
 use hatate_wire_web_transport::StreamStart;
+use nitori_sync::IsExclusive;
 
 /// The session or transport could not be used to query or acquire a stream.
 #[derive(Debug, Snafu)]

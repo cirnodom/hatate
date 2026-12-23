@@ -10,6 +10,7 @@ mod response {
     mod teardown;
 }
 
+use nitori_sync::IsExclusive;
 use std::{
     cell::RefCell,
     pin::{Pin, pin},
@@ -20,7 +21,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use common::{CLIENT_CONTROL, poll, response, wire_connect};
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, IsExclusive, LayerChoices,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream as _,
         ResetStreamAtLayer, SendDatagramError, SendStream, StreamId,

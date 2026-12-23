@@ -2,13 +2,14 @@
 //! why one could not be sent ([`SendHttpDatagramError`]).
 use bytes::{Bytes, BytesMut};
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamRole, RequestStreamWriter,
+    ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamRole, RequestStreamWriter,
     error::ConnectionEndedError,
     protocol::StreamSide,
     quic::{DatagramFrameLimits, DatagramLayer as _, QuicLayer, SendDatagramError, StreamId},
 };
 use hatate_wire_datagram::{Datagram, QuarterStreamId, write_datagram};
 use nitori_driver::nitori_hetero::list_pat;
+use nitori_sync::IsExclusive;
 use sakuya_var_int::VarIntField;
 use snafu::{ResultExt as _, Snafu};
 

@@ -1,7 +1,8 @@
 use core::fmt;
+use nitori_sync::IsExclusive;
 
 use hatate_connection::{
-    ConnectionLoan, IsExclusive, RequestStreamRole,
+    ConnectionLoan, RequestStreamRole,
     error::ConnectionEndedError,
     quic::{BidirectionalStream, DatagramLayer as _, ResetStreamAtLayer as _},
 };

@@ -1,8 +1,9 @@
 //! Receiving the HTTP datagrams of a request stream ([`DatagramReceiver`]).
 use core::future::{Future, poll_fn};
+use nitori_sync::IsExclusive;
 
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, IsExclusive, LayerOf, RequestStreamReader, RequestStreamRole,
+    ConnectionHandle, ConnectionLoan, LayerOf, RequestStreamReader, RequestStreamRole,
     protocol::StreamSide,
     quic::{DatagramLayer, StreamId},
 };

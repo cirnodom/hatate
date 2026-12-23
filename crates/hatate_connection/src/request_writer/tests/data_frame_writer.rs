@@ -326,9 +326,9 @@ impl nitori_io::Write<()> for TrickleSendStream {
     }
 }
 
-impl crate::IsExclusive for TrickleSendStream {
+impl nitori_sync::IsExclusive for TrickleSendStream {
     fn is_exclusive(&self) -> bool {
-        crate::IsExclusive::is_exclusive(&self.inner)
+        nitori_sync::IsExclusive::is_exclusive(&self.inner)
     }
 }
 

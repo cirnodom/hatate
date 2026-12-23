@@ -6,6 +6,7 @@ use core::{
     pin::pin,
     task::{Context, Poll},
 };
+use nitori_sync::IsExclusive;
 
 use bytes::Bytes;
 use hatate_wire::{
@@ -34,7 +35,7 @@ use nitori_io::calls::WriteAllHostExt as _;
 use sakuya_var_int::{VarInt, VarIntField};
 
 use crate::{
-    ConnectionComposition, IsExclusive, LayerOf,
+    ConnectionComposition, LayerOf,
     error::{ConnectionEnd, ConnectionError, SingleStreamKind},
     protocol::{FrameSetting, SettingList as Settings, StreamSide, streams::NotRequest},
     qpack_table::QpackTablesOf,

@@ -3,10 +3,10 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
     task::{Poll, Waker},
 };
+use nitori_sync::IsExclusive;
 
 use bytes::Bytes;
 use hatate_connection::{
-    IsExclusive,
     protocol::StreamSide::{Receive, Send},
     quic::StreamId,
 };

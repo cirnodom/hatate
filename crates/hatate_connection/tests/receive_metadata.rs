@@ -124,9 +124,9 @@ impl Skip for Marked {
     }
 }
 
-impl hatate_connection::IsExclusive for Marked {
+impl nitori_sync::IsExclusive for Marked {
     fn is_exclusive(&self) -> bool {
-        hatate_connection::IsExclusive::is_exclusive(&self.0)
+        nitori_sync::IsExclusive::is_exclusive(&self.0)
     }
 }
 

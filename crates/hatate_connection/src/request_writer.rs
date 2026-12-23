@@ -209,7 +209,9 @@ struct MessageWriter<S: SharedConnection> {
 
 /// Includes independent senders for this request, such as copies of
 /// its HTTP datagram sender. The receiving side is independent.
-impl<S: SharedConnection, R: RequestStreamRole> crate::IsExclusive for RequestStreamWriter<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> nitori_sync::IsExclusive
+    for RequestStreamWriter<S, R>
+{
     fn is_exclusive(&self) -> bool {
         crate::protocol::request_end_is_exclusive(
             self.stream.connection.shared(),

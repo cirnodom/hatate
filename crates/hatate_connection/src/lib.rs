@@ -209,7 +209,7 @@
 //!
 //! # Shared stream ends
 //!
-//! The ends a `QuicLayer` hands to HTTP/3 implement [`IsExclusive`]. An
+//! The ends a `QuicLayer` hands to HTTP/3 implement [`nitori_sync::IsExclusive`]. An
 //! exclusive end has one holder able to operate that direction; transport state
 //! and the other direction may have owners of their own, and the holder can
 //! still share an end later. A shared unidirectional stream from the layer
@@ -295,7 +295,6 @@ pub use config::{
     LayerChoices, LayerOf, QpackConfig,
 };
 pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
-pub use exclusive::IsExclusive;
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
 pub use headers::{
     Headers, HeadersKind, Http, PlainHttp, PseudoHeaders, RequestHead, RequestHeadFromHeadersError,

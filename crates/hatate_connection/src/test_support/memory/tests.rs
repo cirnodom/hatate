@@ -13,11 +13,11 @@ use nitori_io::{PollReadExt as _, PollWriteExt as _};
 use sakuya_var_int::VarInt;
 
 use super::{layer::*, pipe::*};
-use crate::IsExclusive;
 use crate::quic::{
     DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream, SendDatagramError, SendStream,
     StreamId,
 };
+use nitori_sync::IsExclusive;
 
 /// A waker that counts how often it is woken.
 #[derive(Default)]

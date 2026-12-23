@@ -260,7 +260,9 @@ impl<S: SharedConnection> Drop for MessageReader<S> {
 
 /// Includes independent receivers for this request, such as copies of
 /// its HTTP datagram receiver. The sending side is independent.
-impl<S: SharedConnection, R: RequestStreamRole> crate::IsExclusive for RequestStreamReader<S, R> {
+impl<S: SharedConnection, R: RequestStreamRole> nitori_sync::IsExclusive
+    for RequestStreamReader<S, R>
+{
     fn is_exclusive(&self) -> bool {
         crate::protocol::request_end_is_exclusive(
             self.stream.connection.shared(),

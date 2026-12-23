@@ -505,9 +505,9 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
         }
     }
 
-    impl crate::IsExclusive for WriteZeroSendStream {
+    impl nitori_sync::IsExclusive for WriteZeroSendStream {
         fn is_exclusive(&self) -> bool {
-            crate::IsExclusive::is_exclusive(&self.inner)
+            nitori_sync::IsExclusive::is_exclusive(&self.inner)
         }
     }
 
