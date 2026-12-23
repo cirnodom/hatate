@@ -6,9 +6,9 @@ mod common;
 
 use bytes::Bytes;
 use common::{
-    CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, connect_with_scheme,
-    default_pair, get, pair, read_response, request_streams, reset_code, response, settle,
-    wire_connect, write_response,
+    CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, connect_with_host,
+    connect_with_scheme, default_pair, get, pair, read_response, request_streams, reset_code,
+    response, settle, wire_connect, write_response,
 };
 use hatate_connection::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
@@ -422,6 +422,42 @@ fn a_request_of_another_scheme_than_https_is_not_a_session() {
         .unwrap();
         assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
     }
+}
+
+#[test]
+fn a_request_with_a_host_field_instead_of_the_authority_is_not_a_session() {
+    let (client, server) = default_pair();
+    let mut streams = request_streams(&client, &server, connect_with_host("/session"));
+    let Err(DeclareSessionError::MissingAuthority { request: refused }) =
+        Session::declare(streams.server)
+    else {
+        panic!("expected the server to refuse the request");
+    };
+    let Err(DeclareSessionError::MissingAuthority { request }) = Session::declare(streams.client)
+    else {
+        panic!("expected the client to refuse the request");
+    };
+    // Both ends come back as they were: the server can still answer.
+    (streams.server, streams.client) = (refused, request);
+    let ends = [&client, &server];
+    complete(&ends, streams.server.send.write_headers(response(400))).unwrap();
+    assert!(matches!(
+        complete(
+            &ends,
+            streams.client.receive.next_frame::<RequestStreamFrame<_>>()
+        ),
+        Ok(Some(RequestStreamFrame::Headers(_)))
+    ));
+}
+
+#[test]
+fn a_session_may_have_a_host_field_beside_the_authority() {
+    let (client, server) = default_pair();
+    let mut request = connect_with_host("/session");
+    request.pseudo = connect("/session").pseudo;
+    let streams = request_streams(&client, &server, request);
+    let _server = Session::declare(streams.server).unwrap();
+    let _client = Session::declare(streams.client).unwrap();
 }
 
 #[test]

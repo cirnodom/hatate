@@ -85,6 +85,7 @@ impl<S: Storage> RequestInfo<S> {
         Self {
             class: MethodClass::ExtendedConnect {
                 https: scheme == &Scheme::HTTPS,
+                authority: authority.is_some(),
                 content: None,
             },
             explicit: authority.cloned(),

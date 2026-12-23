@@ -40,7 +40,7 @@ use hatate_wire::{
 };
 use iku_pseudo_headers_extended_connect::ExtendedConnect;
 use iku_semantics::{
-    field::{FieldIndexing, FieldSection, WithIndexing},
+    field::{FieldIndexing, FieldLine, FieldName, FieldSection, FieldValue, WithIndexing},
     method::Method,
     protocol::Protocol,
     status::StatusCode,
@@ -235,6 +235,20 @@ pub fn allow<T>(value: T) -> WithIndexing<T> {
 /// An extended CONNECT request for a WebTransport session at `path`.
 pub fn connect(path: &'static str) -> Headers {
     connect_with_scheme(Scheme::HTTPS, path)
+}
+
+/// As [`connect`], with a Host field and no `:authority`.
+pub fn connect_with_host(path: &'static str) -> Headers {
+    let mut headers = connect(path);
+    let PseudoHeaders::Request(Sum2::V1(pseudo)) = &mut headers.pseudo else {
+        unreachable!("an extended CONNECT request")
+    };
+    pseudo.authority = None;
+    headers.fields.append(FieldLine::with_default_indexing(
+        FieldName::HOST,
+        FieldValue::from_static("example.com").unwrap(),
+    ));
+    headers
 }
 
 /// As [`connect`], with `scheme` in `:scheme`.

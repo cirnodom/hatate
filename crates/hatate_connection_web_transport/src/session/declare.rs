@@ -61,7 +61,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     /// Both ends are also returned unchanged if the connection ended,
     /// the request is not an extended CONNECT request, the final response
     /// was reached, the `:scheme` of the request is not `https`
-    /// ([draft §3.2]), the request included a field the Capsule Protocol
+    /// or the request has no `:authority` ([draft §3.2]), the request included a field the Capsule Protocol
     /// forbids, the application declined or rejected HTTP datagrams,
     /// another holder can operate either direction or its datagrams, or
     /// the peer's SETTINGS have not arrived. A shared request retains
@@ -100,6 +100,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         let stream = request.send.id();
         let extended_connect = request.send.request_is_extended_connect();
         let https = request.send.request_scheme_is_https();
+        let authority = request.send.request_has_authority();
         let content = request.send.request_content_field();
         // We hold the complete pair. Once exclusive, neither end can be
         // shared again unless we issue another handle ourselves. Check
@@ -124,6 +125,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 }
                 if !https {
                     return Err(Refusal::SchemeNotHttps);
+                }
+                if !authority {
+                    return Err(Refusal::MissingAuthority);
                 }
                 if let Some(field) = content {
                     return Err(Refusal::ForbiddenField(super::response::prohibited(field)));
@@ -203,6 +207,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                     error::FinalResponseReachedSnafu { request }.build()
                 }
                 Refusal::SchemeNotHttps => error::SchemeNotHttpsSnafu { request }.build(),
+                Refusal::MissingAuthority => error::MissingAuthoritySnafu { request }.build(),
                 Refusal::ForbiddenField(source) => {
                     error::ForbiddenFieldSnafu { request }.into_error(source)
                 }
@@ -296,6 +301,7 @@ enum Refusal {
     NotExtendedConnect,
     FinalResponseReached,
     SchemeNotHttps,
+    MissingAuthority,
     ForbiddenField(iku_capsule::CapsuleMessageFieldError),
     DatagramsDeclined(TakeDatagramsError),
     SharedRequest,
@@ -419,6 +425,17 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends unchanged.
         request: Request<S, R>,
     },
+    /// The request has no `:authority`, which a WebTransport session
+    /// requires even if a Host field names the server ([draft §3.2]). The
+    /// draft names no response to such a request, as for
+    /// [`SchemeNotHttps`](Self::SchemeNotHttps).
+    ///
+    /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    #[snafu(display("the request has no :authority"))]
+    MissingAuthority {
+        /// The two ends unchanged.
+        request: Request<S, R>,
+    },
     /// The request would enable the Capsule Protocol with a prohibited
     /// field (RFC 9297 §3.2). Handle it as a malformed message.
     #[snafu(display("the CONNECT request carries a prohibited field"))]
@@ -529,6 +546,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSess
                 .debug_struct("FinalResponseReached")
                 .finish_non_exhaustive(),
             Self::SchemeNotHttps { .. } => f.debug_struct("SchemeNotHttps").finish_non_exhaustive(),
+            Self::MissingAuthority { .. } => {
+                f.debug_struct("MissingAuthority").finish_non_exhaustive()
+            }
             Self::ForbiddenField { source, .. } => f
                 .debug_struct("ForbiddenField")
                 .field("source", source)

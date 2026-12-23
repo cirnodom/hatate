@@ -58,6 +58,9 @@ pub(crate) enum MethodClass {
         /// Whether `:scheme` is `https`, for an extension that takes no
         /// other.
         https: bool,
+        /// Whether the request has an `:authority`, for an extension that
+        /// takes no Host field instead of it.
+        authority: bool,
         /// The content field of the request, if any.
         content: Option<ContentField>,
     },
@@ -92,31 +95,41 @@ impl MethodClass {
             Self::Connect => 1,
             Self::Head => 2,
             Self::Other => 3,
-            Self::ExtendedConnect { https, content } => {
+            Self::ExtendedConnect {
+                https,
+                authority,
+                content,
+            } => {
                 let content = match content {
-                    None => 0,
-                    Some(ContentField::Length) => 1,
-                    Some(ContentField::Type) => 2,
+                    None => 1,
+                    Some(ContentField::Length) => 2,
+                    Some(ContentField::Type) => 3,
                 };
-                if https { 4 + content } else { 7 + content }
+                content << 4 | (authority as u8) << 1 | https as u8
             }
         }
     }
 
     const fn from_code(code: u8) -> Option<Self> {
-        let (https, content) = match code {
-            1 => return Some(Self::Connect),
-            2 => return Some(Self::Head),
-            3 => return Some(Self::Other),
-            4 => (true, None),
-            5 => (true, Some(ContentField::Length)),
-            6 => (true, Some(ContentField::Type)),
-            7 => (false, None),
-            8 => (false, Some(ContentField::Length)),
-            9 => (false, Some(ContentField::Type)),
+        let content = match code >> 4 {
+            0 => {
+                return match code {
+                    1 => Some(Self::Connect),
+                    2 => Some(Self::Head),
+                    3 => Some(Self::Other),
+                    _ => None,
+                };
+            }
+            1 => None,
+            2 => Some(ContentField::Length),
+            3 => Some(ContentField::Type),
             _ => return None,
         };
-        Some(Self::ExtendedConnect { https, content })
+        Some(Self::ExtendedConnect {
+            https: code & 1 != 0,
+            authority: code & 2 != 0,
+            content,
+        })
     }
 }
 
@@ -231,10 +244,17 @@ mod tests {
 
     #[test]
     fn every_class_is_read_back_from_its_code() {
-        let extended = [true, false].into_iter().flat_map(|https| {
-            [None, Some(ContentField::Length), Some(ContentField::Type)]
-                .map(|content| MethodClass::ExtendedConnect { https, content })
-        });
+        let extended = [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .flat_map(|(https, authority)| {
+                [None, Some(ContentField::Length), Some(ContentField::Type)].map(|content| {
+                    MethodClass::ExtendedConnect {
+                        https,
+                        authority,
+                        content,
+                    }
+                })
+            });
         let classes = [MethodClass::Connect, MethodClass::Head, MethodClass::Other]
             .into_iter()
             .chain(extended);

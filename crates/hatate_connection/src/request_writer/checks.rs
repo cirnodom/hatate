@@ -132,9 +132,12 @@ pub(crate) fn method_class<L: Field>(
 ) -> MethodClass {
     let pseudo = match pseudo {
         WireRequest::Http(pseudo) => pseudo,
-        WireRequest::ExtendedConnect { scheme, .. } => {
+        WireRequest::ExtendedConnect {
+            scheme, authority, ..
+        } => {
             return MethodClass::ExtendedConnect {
                 https: scheme.value == iku_uri::Scheme::HTTPS,
+                authority: authority.is_some(),
                 content: crate::request_record::ContentField::in_section(fields),
             };
         }

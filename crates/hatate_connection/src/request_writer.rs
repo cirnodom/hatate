@@ -330,6 +330,20 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         )
     }
 
+    /// Whether the extended CONNECT request has an `:authority`: a Host field
+    /// does not count. Only consult this after checking the request form and
+    /// completion.
+    #[doc(hidden)]
+    pub fn request_has_authority(&self) -> bool {
+        matches!(
+            self.stream.send.request.get(),
+            Some(MethodClass::ExtendedConnect {
+                authority: true,
+                ..
+            })
+        )
+    }
+
     /// A content field of the extended CONNECT request, if present.
     /// Only consult this after checking the request form and completion.
     #[doc(hidden)]
