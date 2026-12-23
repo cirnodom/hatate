@@ -565,7 +565,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
 /// Close both datagram directions and erase the session in one connection
 /// operation. A CONNECT writer can still have a final frame to send.
 fn forget<S: WebTransportConnection>(delivery: &DeferredDatagrams<S>, stream: StreamId) {
-    delivery.with::<WebTransportSessions<hatate_connection::LayerOf<S::Choices>>, WebTransportSessionsRemains, _>(
+    delivery.with::<WebTransportSessions<
+        hatate_connection::LayerOf<S::Choices>,
+        hatate_connection::StreamShareOf<S::Choices>,
+    >, WebTransportSessionsRemains, _>(
         WebTransportAuthority::grant(),
         WebTransportAuthority::grant(),
         |loan| match loan {

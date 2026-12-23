@@ -25,7 +25,7 @@ impl WebTransportAuthority {
 /// Component identifier shared by all transport layer choices.
 #[derive(Numbered)]
 pub struct SessionsTag;
-impl<Y: WtLayer> Numbered for WebTransportSessions<Y> {
+impl<Y: WtLayer<R>, R> Numbered for WebTransportSessions<Y, R> {
     type Number = <SessionsTag as Numbered>::Number;
 }
 /// The WebTransport session of a connection, as the driver part of
@@ -38,14 +38,14 @@ impl<Y: WtLayer> Numbered for WebTransportSessions<Y> {
 ///
 /// [draft §5.1]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-5.1
 /// [draft §6]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-6
-pub struct WebTransportSessions<Y: WtLayer> {
-    pub(crate) streams: SessionStreams<Y>,
+pub struct WebTransportSessions<Y: WtLayer<R>, R> {
+    pub(crate) streams: SessionStreams<Y, R>,
     pub(crate) layer: Y,
     /// The session of the connection, if there is one.
     session: Option<KeptSession>,
 }
 
-impl<Y: WtLayer> ExternalAuthority for WebTransportSessions<Y> {
+impl<Y: WtLayer<R>, R> ExternalAuthority for WebTransportSessions<Y, R> {
     type Authority = WebTransportAuthority;
 }
 
@@ -143,7 +143,7 @@ fn apply_released(slot: &mut Option<KeptSession>, stream: StreamId, side: Stream
     }
 }
 
-impl<Y: WtLayer> WebTransportSessions<Y> {
+impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     /// No session.
     pub(crate) fn new(layer: Y, early: crate::EarlyStreams) -> Self {
         Self {

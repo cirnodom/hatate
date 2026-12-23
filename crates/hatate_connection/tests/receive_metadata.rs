@@ -146,6 +146,7 @@ type Bidi = BidirectionalStream<Marked, MemorySendStream>;
 
 impl QuicLayer for MarkedLayer {
     type Error = <MemoryLayer as QuicLayer>::Error;
+    type DefaultShare = nitori_sync::LocalShare;
     type SendStream = MemorySendStream;
     type ReceiveStream = Marked;
     type AcceptUnidirectional<'a> = impl Future<Output = Result<Marked, Self::Error>> + 'a;

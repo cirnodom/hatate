@@ -23,7 +23,7 @@ impl<S: WebTransportConnection> Reading<'_, S> {
             }
         });
         if let Some(mut end) = self.end.take() {
-            end.quic.stop_sending(WT_SESSION_GONE);
+            end.quic.abort_reading(WT_SESSION_GONE);
             false
         } else {
             true

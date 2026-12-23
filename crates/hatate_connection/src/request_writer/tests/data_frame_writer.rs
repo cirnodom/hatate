@@ -353,6 +353,7 @@ struct TrickleLayer(MemoryLayer);
 
 impl QuicLayer for TrickleLayer {
     type Error = MemoryLayerError;
+    type DefaultShare = nitori_sync::LocalShare;
     type ReceiveStream = MemoryReceiveStream;
     type SendStream = TrickleSendStream;
     type AcceptUnidirectional<'a> =

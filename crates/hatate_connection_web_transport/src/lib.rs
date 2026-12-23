@@ -8,7 +8,10 @@
 //! [`EarlyStreams`] limits buffering on the local connection.
 //! The transport must implement [`hatate_connection::quic::WtLayer`],
 //! including datagrams, shared stream ends, reliable resets and confirmation
-//! of the sending direction. Both endpoints need extended CONNECT, HTTP
+//! of the sending direction. A session keeps a handle of each data stream to
+//! end it with the session;
+//! [`ConnectionChoices::StreamShare`]
+//! says whether these handles must be able to move between threads. Both endpoints need extended CONNECT, HTTP
 //! and QUIC datagrams, and the `reset_stream_at`
 //! transport parameter ([draft §3.1]).
 //!
@@ -176,7 +179,9 @@ mod driver;
 mod session;
 mod sessions;
 
-use hatate_connection::{ConnectionChoices, LayerOf, protocol::PartStart, quic::WtLayer};
+use hatate_connection::{
+    ConnectionChoices, LayerOf, StreamShareOf, protocol::PartStart, quic::WtLayer,
+};
 use hatate_wire::{
     Role,
     settings::{
@@ -231,7 +236,7 @@ pub use sessions::{WebTransportAuthority, WebTransportSessionsRemains};
 /// type Shared = Rc<RefCell<ConnectionDriver<Mine>>>;
 ///
 /// fn forge(handle: &ConnectionHandle<Shared>) {
-///     handle.lend_connection_with::<Mut<WebTransportSessions<MemoryLayer>>, WebTransportSessionsRemains, _>(
+///     handle.lend_connection_with::<Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>, WebTransportSessionsRemains, _>(
 ///         WebTransportAuthority(()),
 ///         WebTransportAuthority(()),
 ///         |_| (),
@@ -329,7 +334,7 @@ pub use crate::__web_transport_part_entry as Part;
 /// use wt::driver_declarations::WebTransportSessions;
 /// use nitori_driver::{need::Mut, nitori_hetero::List};
 /// fn borrow(driver: &mut ConnectionDriver<Host>) {
-///     driver.lend::<List![Mut<WebTransportSessions<MemoryLayer>>, Mut<WebTransportSessions<MemoryLayer>>], _>(|_| ());
+///     driver.lend::<List![Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>, Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>], _>(|_| ());
 /// }
 /// ```
 ///
@@ -368,7 +373,7 @@ pub mod driver_declarations {
 impl<C: ConnectionChoices>
     hatate_connection::protocol::Part<C, hatate_connection_extended_connect::Part> for Part
 where
-    LayerOf<C>: WtLayer,
+    LayerOf<C>: WtLayer<StreamShareOf<C>>,
 {
     type Output = hatate_connection_extended_connect::Part;
 }

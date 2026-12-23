@@ -65,6 +65,17 @@ pub trait ConnectionChoices: 'static {
     /// attributes QPACK entries and fields to their sources. By default
     /// the decoder keeps no origin records or stream offsets.
     type DecoderOrigins: crate::DecoderOrigins<crate::quic::Metadata<Self::Layer>> + 'static = ();
+    /// What the shared ends of a stream must allow, in a part that shares
+    /// stream ends between the connection and the application, such as
+    /// WebTransport: [`LocalShare`](nitori_sync::LocalShare),
+    /// [`SendShare`](nitori_sync::SendShare) or
+    /// [`SyncShare`](nitori_sync::SyncShare).
+    ///
+    /// The connection keeps one of the shared ends, so a connection that moves
+    /// between threads needs at least `SendShare`, while one behind an
+    /// `Rc<RefCell<…>>` needs no more than `LocalShare`. The default is the
+    /// one that suits the layer ([`QuicLayer::DefaultShare`]).
+    type StreamShare: 'static = <Self::Layer as QuicLayer>::DefaultShare;
 }
 
 /// A [`ConnectionChoices`] implementation pairing a QUIC layer `Y` with an
@@ -91,6 +102,7 @@ where
     type EncoderPolicy = P;
     type EncoderTableStorage = S;
     type DecoderOrigins = D;
+    type StreamShare = Y::DefaultShare;
 }
 
 /// The QUIC layer selected by `T`.
@@ -104,6 +116,9 @@ pub type EncoderTableStorageOf<T> = <T as ConnectionChoices>::EncoderTableStorag
 
 /// The state selected by `T` for the QPACK decoder to track field origins.
 pub type DecoderOriginsOf<T> = <T as ConnectionChoices>::DecoderOrigins;
+
+/// The share requirement of stream ends selected by `T`.
+pub type StreamShareOf<T> = <T as ConnectionChoices>::StreamShare;
 
 /// QPACK configuration for a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]

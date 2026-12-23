@@ -9,11 +9,11 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use hatate_connection::{
-    ConnectionHandle, ConnectionLoan, LayerOf, SharedConnection,
+    ConnectionHandle, ConnectionLoan, LayerOf, SharedConnection, StreamShareOf,
     quic::{
-        self, BidirectionalStream, Committed, IntoSharedReceiveStream, IntoSharedSendStream,
-        Metadata, PeerResetCode, PeerStopCode, QuicLayer, ReceiveStream, ResetStreamAt, SendStream,
-        SharedRead, SharedWrite, StreamId, WtLayer,
+        self, AbortReading, BidirectionalStream, Committed, Metadata, PeerResetCode, PeerStopCode,
+        QuicLayer, ReceiveStream, ResetStreamAt, SendStream, SharedRead, SharedWrite, StreamId,
+        WtLayer,
     },
 };
 use hatate_wire::error_code::ErrorCode;
@@ -21,6 +21,7 @@ use hatate_wire_web_transport::{SessionId, StreamErrorCode, StreamHeader, WT_SES
 use nitori_call::{Receiver, family_receiver};
 use nitori_driver::nitori_hetero::list_pat;
 use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip, Write, WriteResult};
+use nitori_sync::IntoShared;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
@@ -34,9 +35,10 @@ mod lend;
 pub(crate) mod opening;
 mod shared;
 type Layer<S> = LayerOf<<S as SharedConnection>::Choices>;
+type Share<S> = StreamShareOf<<S as SharedConnection>::Choices>;
 type Meta<S> = Metadata<Layer<S>>;
-type Reader<S> = SharedRead<Layer<S>>;
-type Writer<S> = SharedWrite<Layer<S>>;
+type Reader<S> = SharedRead<Layer<S>, Share<S>>;
+type Writer<S> = SharedWrite<Layer<S>, Share<S>>;
 
 /// The session no longer admits operations on its data streams. This
 /// includes a rejected CONNECT and a connection that has already ended.
@@ -166,20 +168,20 @@ struct Sending<W> {
 /// blocked application on termination without reading or writing data.
 /// Confirmations of previously finished writers are polled by the
 /// connection driver.
-pub(crate) struct ActiveStreams<Y: WtLayer> {
-    reads: BTreeMap<StreamId, Option<End<SharedRead<Y>>>>,
+pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
+    reads: BTreeMap<StreamId, Option<End<SharedRead<Y, R>>>>,
     // A registered direction with a loan in progress leaves its slot empty
     // until the synchronous poll gives the session handle back.
-    writes: BTreeMap<StreamId, Option<Sending<SharedWrite<Y>>>>,
+    writes: BTreeMap<StreamId, Option<Sending<SharedWrite<Y, R>>>>,
     until_end: Waiters,
     // A nonexclusive unidirectional end is a local connection failure.
     // Only the driver part can request closure of the entire connection.
     shared_send: Option<StreamId>,
     driver: Option<Waker>,
-    detached: confirmed::Detached<SharedWrite<Y>>,
+    detached: confirmed::Detached<SharedWrite<Y, R>>,
 }
 
-impl<Y: WtLayer> ActiveStreams<Y> {
+impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
     pub(crate) fn new() -> Self {
         Self {
             reads: BTreeMap::new(),
@@ -221,7 +223,7 @@ impl<Y: WtLayer> ActiveStreams<Y> {
     pub(crate) fn end(&mut self) {
         self.detached.end();
         for mut end in core::mem::take(&mut self.reads).into_values().flatten() {
-            end.quic.stop_sending(WT_SESSION_GONE);
+            end.quic.abort_reading(WT_SESSION_GONE);
             end.wake();
         }
         for Sending {
@@ -275,13 +277,13 @@ impl<S: WebTransportConnection> Drop for Waiting<'_, S> {
 impl<S: WebTransportConnection> SessionAddress<S> {
     fn on<R>(
         &self,
-        op: impl FnOnce(&mut SessionStreams<Layer<S>>) -> R,
+        op: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>) -> R,
     ) -> Result<R, StreamsEndedError> {
         self.with_state(|b, _| op(b))
     }
     fn with_state<R>(
         &self,
-        op: impl FnOnce(&mut SessionStreams<Layer<S>>, bool) -> R,
+        op: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, bool) -> R,
     ) -> Result<R, StreamsEndedError> {
         lend_sessions(&self.connection, |loan| {
             let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan else {
@@ -345,7 +347,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
     }
     fn receive(
         &self,
-        b: &mut SessionStreams<Layer<S>>,
+        b: &mut SessionStreams<Layer<S>, Share<S>>,
         io: <Layer<S> as QuicLayer>::ReceiveStream,
         header: Option<StreamHeader<Meta<S>>>,
     ) -> Receive<S> {
@@ -361,7 +363,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
     }
     fn send(
         &self,
-        b: &mut SessionStreams<Layer<S>>,
+        b: &mut SessionStreams<Layer<S>, Share<S>>,
         io: <Layer<S> as QuicLayer>::SendStream,
         head: VarInt,
     ) -> Send<S> {

@@ -535,6 +535,7 @@ impl QuicLayer for MemoryLayer {
     type Error = MemoryLayerError;
     type ReceiveStream = MemoryReceiveStream;
     type SendStream = MemorySendStream;
+    type DefaultShare = nitori_sync::SyncShare;
 
     type AcceptUnidirectional<'a> =
         MemoryLayerFuture<'a, Result<MemoryReceiveStream, MemoryLayerError>>;

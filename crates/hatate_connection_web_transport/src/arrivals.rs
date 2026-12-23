@@ -6,7 +6,8 @@ use core::task::{Poll, Waker};
 use hatate_connection::{
     protocol::streams::{Receive, StreamExtension},
     quic::{
-        BidirectionalStream, Metadata, QuicLayer, ReceiveStream, ResetStreamAt, StreamId, WtLayer,
+        BidirectionalStream, Metadata, QuicLayer, ReceiveStream, ResetStreamAt, ResetStreamAtLayer,
+        StreamId, WtLayer,
     },
 };
 use hatate_wire::{
@@ -33,7 +34,7 @@ pub enum Arrived<Y: QuicLayer> {
     Uni(Uni<Y>),
 }
 
-impl<Y: WtLayer> StreamExtension<Y> for Part {
+impl<Y: ResetStreamAtLayer> StreamExtension<Y> for Part {
     type Item = Arrived<Y>;
     fn interrupted_bidirectional(mut send: Y::SendStream) {
         // The reverse direction carries no WT header or application bytes.
@@ -43,7 +44,7 @@ impl<Y: WtLayer> StreamExtension<Y> for Part {
 
 macro_rules! bi {
     ($c:ident) => {
-        impl<Y: WtLayer, L> Receive<Y, $c, L> for Part {
+        impl<Y: ResetStreamAtLayer, L> Receive<Y, $c, L> for Part {
             fn receive(
                 stream: BiStream<Y::ReceiveStream, Metadata<Y>>,
                 send: Y::SendStream,
@@ -59,7 +60,7 @@ macro_rules! bi {
 
 macro_rules! uni {
     ($c:ident) => {
-        impl<Y: WtLayer, L> Receive<Y, $c, L> for Part {
+        impl<Y: ResetStreamAtLayer, L> Receive<Y, $c, L> for Part {
             fn receive(stream: UniStream<Y::ReceiveStream, Metadata<Y>>, _: ()) -> Self::Item {
                 Arrived::Uni(stream.into_parts())
             }
@@ -71,7 +72,7 @@ bi!(ServerInitiatedBidirectional);
 uni!(ClientInitiatedUnidirectional);
 uni!(ServerInitiatedUnidirectional);
 
-impl<Y: WtLayer> Arrived<Y> {
+impl<Y: ResetStreamAtLayer> Arrived<Y> {
     pub fn session(&self) -> StreamId {
         StreamId::new(match self {
             Self::Uni(s) => s.header.session.value.get().get(),
@@ -135,18 +136,18 @@ impl<Q> IncomingQueue<Q> {
 pub(crate) type Uni<Y> = StreamParts<<Y as QuicLayer>::ReceiveStream, Metadata<Y>>;
 pub(crate) type Bi<Y> = BidirectionalStream<Uni<Y>, <Y as QuicLayer>::SendStream>;
 
-pub(crate) struct SessionStreams<Y: WtLayer> {
+pub(crate) struct SessionStreams<Y: WtLayer<R>, R> {
     // Requests held by the application that have yet to reach a final response.
     delivered: BTreeSet<StreamId>,
     early: VecDeque<Arrived<Y>>,
-    pub(crate) live: crate::streams::ActiveStreams<Y>,
+    pub(crate) live: crate::streams::ActiveStreams<Y, R>,
     limit: usize,
     prefer_declared: bool,
     pub(crate) uni: IncomingQueue<Uni<Y>>,
     pub(crate) bi: IncomingQueue<Bi<Y>>,
 }
 
-impl<Y: WtLayer> SessionStreams<Y> {
+impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
     pub(crate) fn new(early: crate::EarlyStreams) -> Self {
         Self {
             delivered: Default::default(),
@@ -255,7 +256,7 @@ impl<Y: WtLayer> SessionStreams<Y> {
     }
 }
 
-impl<Y: WtLayer> Drop for SessionStreams<Y> {
+impl<Y: WtLayer<R>, R> Drop for SessionStreams<Y, R> {
     fn drop(&mut self) {
         for s in self.early.drain(..) {
             s.reject(WT_SESSION_GONE);
@@ -264,7 +265,7 @@ impl<Y: WtLayer> Drop for SessionStreams<Y> {
     }
 }
 
-impl<Y: WtLayer> SessionStreams<Y> {
+impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
     pub(crate) fn delivered(&mut self, id: StreamId) {
         self.delivered.insert(id);
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::quic::{IntoSharedReceiveStream, IntoSharedSendStream, ResetStreamAt, WtLayer};
+use crate::quic::{ResetStreamAt, WtLayer};
 use core::num::NonZeroUsize;
 use nitori_call::Receiver;
 use nitori_io::Skip;
@@ -56,9 +56,9 @@ fn shared_cursors_survive_shrinking_and_rejection() {
     let (client, server) = memory_layers();
     let mut local = client.open_bidirectional();
     let mut other = server.accept_bidirectional().unwrap();
-    let mut app = local.send.into_shared();
+    let mut app = shared(local.send);
     let mut session = app.clone();
-    let mut read_app = other.receive.into_shared();
+    let mut read_app = shared(other.receive);
     let mut read_session = read_app.clone();
     write(&mut app, WIRE).unwrap();
     assert_eq!(bytes(&mut read_session, 1).unwrap(), HEADER[..1]);
@@ -161,7 +161,7 @@ fn reducing_below_delivered_bytes_cannot_rewind() {
 #[test]
 fn ordinary_reset_is_terminal_for_both_senders() {
     let (client, server) = memory_layers();
-    let mut tx = client.open_unidirectional().into_shared();
+    let mut tx = shared(client.open_unidirectional());
     let mut other = tx.clone();
     let mut rx = server.accept_unidirectional().unwrap();
     write(&mut tx, WIRE).unwrap();
@@ -188,10 +188,10 @@ fn ordinary_reset_is_terminal_for_both_senders() {
 
 #[test]
 fn local_fin_and_peer_stop_are_distinct() {
-    fn requires_wt<Y: WtLayer>(_: &Y) {}
+    fn requires_wt<Y: WtLayer<nitori_sync::SyncShare>>(_: &Y) {}
     let (client, server) = memory_layers();
     requires_wt(&client);
-    let mut local = client.open_unidirectional().into_shared();
+    let mut local = shared(client.open_unidirectional());
     let mut other = local.clone();
     let mut peer = server.accept_unidirectional().unwrap();
     write(&mut local, HEADER).unwrap();

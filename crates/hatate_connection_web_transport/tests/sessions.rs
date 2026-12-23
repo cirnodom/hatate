@@ -71,7 +71,7 @@ fn sessions_and_datagrams_can_be_borrowed_together_with_datagrams_last() {
     use nitori_driver::{need::Mut, nitori_hetero::List};
 
     type Both = List![
-        Mut<WebTransportSessions<MemoryLayer>>,
+        Mut<WebTransportSessions<MemoryLayer, nitori_sync::SyncShare>>,
         Mut<StreamDatagrams<MemoryLayer>>
     ];
     let (_client, server) = memory_layers();

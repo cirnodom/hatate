@@ -530,6 +530,7 @@ fn write_zero_during_write_headers_abandons_writer_and_pre_send_failures_leave_r
 
     impl QuicLayer for WriteZeroLayer {
         type Error = MemoryLayerError;
+        type DefaultShare = nitori_sync::LocalShare;
         type ReceiveStream = MemoryReceiveStream;
         type SendStream = WriteZeroSendStream;
         type AcceptUnidirectional<'a> =

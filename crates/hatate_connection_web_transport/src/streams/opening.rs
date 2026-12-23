@@ -94,7 +94,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         &'a self,
         ticket: &'a mut Ticket,
         mut op: Pin<&'a mut impl Future<Output = Result<R, <Layer<S> as QuicLayer>::Error>>>,
-        finish: impl FnOnce(&mut SessionStreams<Layer<S>>, R) -> V + 'a,
+        finish: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, R) -> V + 'a,
     ) -> impl Future<Output = Result<V, Access<S>>> + 'a {
         let mut waiting = Waiting::new(self, Operation::UntilEnd, ticket);
         let mut finish = Some(finish);

@@ -189,7 +189,10 @@ fn commit<S: WebTransportConnection, T>(
     action: impl FnOnce() -> T,
     done: impl FnOnce(&T) -> bool,
 ) -> T {
-    delivery.with::<WebTransportSessions<hatate_connection::LayerOf<S::Choices>>, WebTransportSessionsRemains, _>(
+    delivery.with::<WebTransportSessions<
+        hatate_connection::LayerOf<S::Choices>,
+        hatate_connection::StreamShareOf<S::Choices>,
+    >, WebTransportSessionsRemains, _>(
         WebTransportAuthority::grant(),
         WebTransportAuthority::grant(),
         |loan| {
@@ -258,7 +261,10 @@ impl<S: WebTransportConnection> Session<S, Client> {
         let head = hatate_connection_datagram::read_response_with::<
             S,
             B,
-            WebTransportSessions<hatate_connection::LayerOf<S::Choices>>,
+            WebTransportSessions<
+                hatate_connection::LayerOf<S::Choices>,
+                hatate_connection::StreamShareOf<S::Choices>,
+            >,
         >(
             reader,
             WebTransportAuthority::grant(),

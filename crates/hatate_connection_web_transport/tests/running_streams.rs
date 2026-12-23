@@ -133,6 +133,14 @@ fn finishing_wakes_waiters_releases_queued_streams_and_retires_the_handles() {
     let accepting = Arc::new(Signal::default());
     let reading = Arc::new(Signal::default());
     let mut accept = pin!(incoming.accept_unidirectional());
+    // Data the application has not read when the session ends.
+    let unread = c.layer.open_unidirectional();
+    unread.write(&[0x40, 0x54, 0, 0x62]);
+    settle(&c, &s);
+    let Poll::Ready(Ok(unread_end)) = accepting.poll(accept.as_mut()) else {
+        panic!("the server can take the stream")
+    };
+    accept.set(incoming.accept_unidirectional());
     let mut read = pin!(held.receive.read_chunk_unpin(NonZeroUsize::MIN));
     assert!(accepting.poll(accept.as_mut()).is_pending());
     assert!(reading.poll(read.as_mut()).is_pending());
@@ -148,6 +156,11 @@ fn finishing_wakes_waiters_releases_queued_streams_and_retires_the_handles() {
         Poll::Ready(Err(StreamError::Ended { .. }))
     ));
     assert!(matches!(held.send.finish(), Err(StreamError::Ended { .. })));
+    // The session gives up the reading itself, though the application still
+    // holds the end.
+    assert_eq!(unread.stopped(), Some(WT_SESSION_GONE));
+    assert_eq!(unread.abandoned(), Some(WT_SESSION_GONE));
+    drop(unread_end);
     assert_eq!(queued.send.stopped(), Some(WT_SESSION_GONE));
     assert_eq!(queued.receive.reset_code(), Some(WT_SESSION_GONE));
     let Poll::Ready(Err(error)) = poll(pin!(opened.receive.read_chunk_unpin(NonZeroUsize::MIN)))

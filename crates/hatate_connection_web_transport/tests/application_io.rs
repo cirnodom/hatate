@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes};
 use common::{CLIENT_CONTROL, poll, response, wire_connect};
 use hatate_connection::Server;
 use hatate_connection::{
-    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
+    ConnectionConfig, ConnectionDriver, ConnectionHandle, Http,
     quic::{
         BidirectionalStream, DatagramFrameLimits, DatagramLayer, QuicLayer, ReceiveStream,
         ResetStreamAtLayer, SendDatagramError, StreamId,
@@ -49,6 +49,9 @@ impl Combine for Marks {
 struct Original;
 #[derive(Clone)]
 struct SharedEnd;
+// What the layer gives a host that does not choose the share requirement.
+#[derive(Clone)]
+struct SendEnd;
 #[derive(Clone)]
 struct Marked<K = Original>(MemoryReceiveStream, core::marker::PhantomData<fn() -> K>);
 
@@ -57,7 +60,13 @@ impl Marked {
         Self(stream, core::marker::PhantomData)
     }
 }
-impl hatate_connection::quic::IntoSharedReceiveStream for Marked {
+impl IntoShared<SendShare> for Marked {
+    type Shared = Marked<SendEnd>;
+    fn into_shared(self) -> Self::Shared {
+        Marked(self.0, core::marker::PhantomData)
+    }
+}
+impl IntoShared<LocalShare> for Marked {
     type Shared = Marked<SharedEnd>;
     fn into_shared(self) -> Self::Shared {
         Marked(self.0, core::marker::PhantomData)
@@ -81,6 +90,11 @@ impl nitori_io::AtEnd for Marked<SharedEnd> {
     }
 }
 
+std::thread_local! {
+    /// Runs once, inside the next read of a marked end on this thread.
+    static DURING_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
 impl<K> Read for Marked<K> {
     type Error = MemoryReadError;
     type Metadata = Marks;
@@ -94,6 +108,9 @@ impl<K> Read for Marked<K> {
     {
         if !out.has_remaining_mut() {
             return Poll::Ready(Ok(None));
+        }
+        if let Some(run) = DURING_READ.take() {
+            run();
         }
         let mut byte = [0u8; 1];
         Pin::new(&mut host.get_pin_mut().get_mut().0)
@@ -170,12 +187,19 @@ impl<K> ReceiveStream for Marked<K> {
     }
 }
 
+impl AbortReading for Marked<SharedEnd> {
+    fn abort_reading(&mut self, code: ErrorCode) {
+        self.0.abort_reading(code)
+    }
+}
+
 #[derive(Clone)]
 struct MarkedLayer(MemoryLayer);
 
-use hatate_connection::quic::{Committed, CommittedEnd, IntoSharedSendStream, ResetStreamAt};
+use hatate_connection::quic::{AbortReading, Committed, CommittedEnd, ResetStreamAt};
 use hatate_connection::test_support::{MemoryResetError, MemoryWriteError};
 use nitori_io::{Write, WriteResult, WriteSegment};
+use nitori_sync::{IntoShared, LocalShare, SendShare};
 use sakuya_var_int::VarInt;
 
 #[derive(Default, Debug, Eq, PartialEq)]
@@ -237,7 +261,13 @@ impl<K> hatate_connection::quic::SendStream for Tracked<K> {
         self.0.reset(code)
     }
 }
-impl IntoSharedSendStream for Tracked {
+impl IntoShared<SendShare> for Tracked {
+    type Shared = Tracked<SendEnd>;
+    fn into_shared(self) -> Self::Shared {
+        Tracked(self.0, core::marker::PhantomData)
+    }
+}
+impl IntoShared<LocalShare> for Tracked {
     type Shared = Tracked<SharedEnd>;
     fn into_shared(self) -> Self::Shared {
         Tracked(self.0, core::marker::PhantomData)
@@ -259,6 +289,7 @@ type Bidi = BidirectionalStream<Marked, Tracked>;
 
 impl QuicLayer for MarkedLayer {
     type Error = <MemoryLayer as QuicLayer>::Error;
+    type DefaultShare = SendShare;
     type SendStream = Tracked;
     type ReceiveStream = Marked;
     type AcceptUnidirectional<'a> = impl Future<Output = Result<Marked, Self::Error>> + 'a;
@@ -375,9 +406,18 @@ impl ResetStreamAtLayer for MarkedLayer {
     }
 }
 
+/// The host chooses the share requirement: with the default of the layer the
+/// tests would not find `AtEnd` and `Committed`, which only the ends shared on
+/// one thread have here.
+struct OnOneThread;
+impl hatate_connection::ConnectionChoices for OnOneThread {
+    type Layer = MarkedLayer;
+    type StreamShare = LocalShare;
+}
+
 struct MarkedWt;
 hatate_connection::composition!(
-    impl for MarkedWt: LayerChoices<MarkedLayer>,
+    impl for MarkedWt: OnOneThread,
     [
         Http,
         hatate_connection_extended_connect::Part,
@@ -524,6 +564,8 @@ fn the_original_writer_need_not_clone_and_the_shared_report_counts_only_payload(
 
 #[path = "application_io/caller.rs"]
 mod caller;
+#[path = "application_io/ending.rs"]
+mod ending;
 #[path = "application_io/lending.rs"]
 mod lending;
 #[path = "application_io/options.rs"]

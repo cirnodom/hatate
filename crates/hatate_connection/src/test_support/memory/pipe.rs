@@ -1,8 +1,11 @@
 //! The pipes of the in-memory streams: what one end writes and the other
 //! reads, and the two ends of a stream.
+mod committed;
 mod prefix;
+mod waiting;
 pub use prefix::MemoryPrefixError;
 use prefix::Prefix;
+use waiting::{Copied, Waiting, register, wake_all};
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
@@ -19,11 +22,8 @@ use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSe
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
-use crate::quic::{
-    IntoSharedReceiveStream, IntoSharedSendStream, ReceiveStream, ResetStreamAt, SendStream,
-    StreamId,
-};
-use nitori_sync::IsExclusive;
+use crate::quic::{AbortReading, ReceiveStream, ResetStreamAt, SendStream, StreamId};
+use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum End {
@@ -62,7 +62,7 @@ pub enum MemoryResetError {
 
 struct WriteBudget {
     left: usize,
-    waiting: Option<Waker>,
+    waiting: Waiting,
 }
 
 /// A pipe: the bytes one end writes and the other reads.
@@ -81,7 +81,13 @@ pub(super) struct Pipe {
     sender: usize,
     rejected: bool,
     budget: Option<WriteBudget>,
-    pub(super) reader: Option<Waker>,
+    // Copies of the receiving end can wait at once.
+    readers: Waiting,
+    /// The code with which the reading end gave up, unless a read had already
+    /// reported the end of the stream.
+    abandoned: Option<ErrorCode>,
+    /// A read reported the end or the reset of the stream.
+    end_read: bool,
     /// The code the reading end stopped the stream with.
     pub(super) stopped: Option<ErrorCode>,
     /// The code the transport failed the reading end with.
@@ -113,6 +119,31 @@ impl Pipe {
         self.wake_writers();
     }
 
+    /// Ends the reading at this end of the stream.
+    fn abandon(&mut self, code: ErrorCode) {
+        if self.layer_closed || self.transport_failure.is_some() {
+            return;
+        }
+        // The peer sends no more once the end has arrived.
+        if self.visible_end() == End::Open {
+            self.stop(code);
+        }
+        if self.end_read {
+            return;
+        }
+        self.abandoned.get_or_insert(code);
+        self.take(self.data.len());
+        wake_all(core::mem::take(&mut self.readers));
+    }
+
+    /// Whether the reader is at the end of a finished stream, which the
+    /// caller reports.
+    fn reads_end(&mut self) -> bool {
+        let finished = self.visible_end() == End::Finished;
+        self.end_read |= finished;
+        finished
+    }
+
     /// The portion of the queued bytes visible to the receiver.
     fn deliverable(&self) -> usize {
         let Some(limit) = self.delivery_limit else {
@@ -137,20 +168,23 @@ impl Pipe {
     }
 
     /// What a read of the stream meets, if it cannot go on.
-    pub(super) fn read_failure(&self) -> Option<MemoryReadError> {
+    pub(super) fn read_failure(&mut self) -> Option<MemoryReadError> {
         if self.layer_closed {
             return Some(MemoryReadError::LayerClosed);
         }
         if let Some(code) = self.transport_failure {
             return Some(MemoryReadError::TransportFailed { code });
         }
-        match self.visible_end() {
-            End::Reset(code) => Some(MemoryReadError::Reset { code }),
-            End::Reliable { code, .. } if self.data.is_empty() => {
-                Some(MemoryReadError::Reset { code })
-            }
-            _ => None,
+        if let Some(code) = self.abandoned {
+            return Some(MemoryReadError::Abandoned { code });
         }
+        let code = match self.visible_end() {
+            End::Reset(code) => code,
+            End::Reliable { code, .. } if self.data.is_empty() => code,
+            _ => return None,
+        };
+        self.end_read = true;
+        Some(MemoryReadError::Reset { code })
     }
 
     pub(super) fn new(sender: usize) -> Self {
@@ -163,7 +197,7 @@ impl Pipe {
     pub(super) fn limit_write(&mut self, left: usize) {
         self.budget = Some(WriteBudget {
             left,
-            waiting: None,
+            waiting: Vec::new(),
         });
     }
 
@@ -183,10 +217,8 @@ impl Pipe {
         if let Some(w) = self.observer.take() {
             w.wake();
         }
-        if let Some(budget) = &mut self.budget
-            && let Some(waker) = budget.waiting.take()
-        {
-            waker.wake();
+        if let Some(budget) = &mut self.budget {
+            wake_all(core::mem::take(&mut budget.waiting));
         }
     }
 
@@ -300,9 +332,7 @@ impl Pipe {
         if self.prefix.pending() && !self.layer_closed && self.transport_failure.is_none() {
             return;
         }
-        if let Some(waker) = self.reader.take() {
-            waker.wake();
-        }
+        wake_all(core::mem::take(&mut self.readers));
     }
 }
 
@@ -333,6 +363,13 @@ pub enum MemoryReadError {
         /// The code of the failure.
         code: ErrorCode,
     },
+    /// This endpoint gave up reading the stream
+    /// ([`AbortReading::abort_reading`]).
+    #[snafu(display("this endpoint gave up reading the stream ({code})"))]
+    Abandoned {
+        /// The code it gave.
+        code: ErrorCode,
+    },
     /// The connection was closed, and the stream with it.
     #[snafu(display("the connection was closed"))]
     LayerClosed,
@@ -341,7 +378,7 @@ pub enum MemoryReadError {
 impl ErrorCodeOf<ErrorCode> for MemoryReadError {
     fn error_code(&self) -> Option<ErrorCode> {
         match self {
-            Self::Reset { .. } | Self::LayerClosed => None,
+            Self::Reset { .. } | Self::Abandoned { .. } | Self::LayerClosed => None,
             Self::TransportFailed { code } => Some(*code),
         }
     }
@@ -374,9 +411,7 @@ pub enum MemoryWriteError {
 pub struct MemoryReceiveStream {
     pub(super) id: StreamId,
     pub(super) pipe: SharedPipe,
-    // Only copies of this end can operate its direction. The peer
-    // shares the pipe but has a separate ownership token.
-    owners: Arc<()>,
+    copy: Copied,
 }
 
 impl MemoryReceiveStream {
@@ -384,14 +419,14 @@ impl MemoryReceiveStream {
         Self {
             id,
             pipe,
-            owners: Arc::new(()),
+            copy: Copied::new(Arc::new(())),
         }
     }
 }
 
 impl IsExclusive for MemoryReceiveStream {
     fn is_exclusive(&self) -> bool {
-        Arc::strong_count(&self.owners) == 1
+        self.copy.is_only()
     }
 }
 
@@ -423,10 +458,10 @@ impl nitori_io::AtEnd for MemoryReceiveStream {
         if pipe.deliverable() > 0 {
             return Poll::Ready(Ok(false));
         }
-        if pipe.visible_end() == End::Finished {
+        if pipe.reads_end() {
             return Poll::Ready(Ok(true));
         }
-        pipe.reader = Some(cx.waker().clone());
+        register(&mut pipe.readers, &this.copy, cx);
         Poll::Pending
     }
 }
@@ -449,10 +484,10 @@ impl Read for MemoryReceiveStream {
             return Poll::Ready(Err(error));
         }
         if pipe.deliverable() == 0 && destination.has_remaining_mut() {
-            if pipe.visible_end() == End::Finished {
+            if pipe.reads_end() {
                 return Poll::Ready(Ok(None));
             }
-            pipe.reader = Some(cx.waker().clone());
+            register(&mut pipe.readers, &this.copy, cx);
             return Poll::Pending;
         }
         let count = pipe.deliverable().min(destination.remaining_mut());
@@ -483,10 +518,10 @@ impl ReadChunk for MemoryReceiveStream {
             return Poll::Ready(Err(error));
         }
         if pipe.deliverable() == 0 {
-            if pipe.visible_end() == End::Finished {
+            if pipe.reads_end() {
                 return Poll::Ready(Ok(None));
             }
-            pipe.reader = Some(cx.waker().clone());
+            register(&mut pipe.readers, &this.copy, cx);
             return Poll::Pending;
         }
         let count = pipe.deliverable().min(maximum.get());
@@ -516,10 +551,10 @@ impl Skip for MemoryReceiveStream {
         }
         let allowed = nitori_io::Min::min(maximum, usize::MAX);
         if allowed != 0 && pipe.deliverable() == 0 {
-            if pipe.visible_end() == End::Finished {
+            if pipe.reads_end() {
                 return Poll::Ready(Ok(None));
             }
-            pipe.reader = Some(cx.waker().clone());
+            register(&mut pipe.readers, &this.copy, cx);
             return Poll::Pending;
         }
         let count = allowed.min(pipe.deliverable());
@@ -538,7 +573,16 @@ impl ReceiveStream for MemoryReceiveStream {
     }
 }
 
-impl IntoSharedReceiveStream for MemoryReceiveStream {
+impl AbortReading for MemoryReceiveStream {
+    fn abort_reading(&mut self, code: ErrorCode) {
+        lock(&self.pipe).abandon(code);
+    }
+}
+
+impl<R> IntoShared<R> for MemoryReceiveStream
+where
+    Self: SatisfiesShare<R>,
+{
     type Shared = Self;
     fn into_shared(self) -> Self {
         self
@@ -555,22 +599,19 @@ impl MemoryReceiveStream {
             && extra != 0
         {
             budget.left = budget.left.saturating_add(extra);
-            let reader = pipe.flush_prefix();
-            let writer = if pipe.prefix.pending() {
-                None
+            let readers = pipe.flush_prefix();
+            let writers = if pipe.prefix.pending() {
+                Vec::new()
             } else {
                 pipe.budget
                     .as_mut()
                     .filter(|b| b.left != 0)
-                    .and_then(|b| b.waiting.take())
+                    .map(|b| core::mem::take(&mut b.waiting))
+                    .unwrap_or_default()
             };
             drop(pipe);
-            if let Some(w) = reader {
-                w.wake();
-            }
-            if let Some(w) = writer {
-                w.wake();
-            }
+            wake_all(readers);
+            wake_all(writers);
         }
     }
 
@@ -582,15 +623,13 @@ impl MemoryReceiveStream {
         }
         assert!(limit.get() >= pipe.consumed);
         pipe.delivery_limit = Some(limit);
-        let wake = if pipe.deliverable() != 0 || pipe.visible_end() != End::Open {
-            pipe.reader.take()
+        let readers = if pipe.deliverable() != 0 || pipe.visible_end() != End::Open {
+            core::mem::take(&mut pipe.readers)
         } else {
-            None
+            Vec::new()
         };
         drop(pipe);
-        if let Some(w) = wake {
-            w.wake();
-        }
+        wake_all(readers);
     }
 
     /// Takes the bytes that have arrived, without waiting.
@@ -646,22 +685,24 @@ impl MemoryReceiveStream {
 pub struct MemorySendStream {
     pub(super) id: StreamId,
     pub(super) pipe: SharedPipe,
-    // Only copies of this end can operate its direction. The peer
-    // shares the pipe but has a separate ownership token.
-    owners: Arc<()>,
+    copy: Copied,
 }
 
 impl MemorySendStream {
     pub(super) fn new(id: StreamId, pipe: SharedPipe) -> Self {
         let owners = Arc::new(());
         lock(&pipe).senders = Arc::downgrade(&owners);
-        Self { id, pipe, owners }
+        Self {
+            id,
+            pipe,
+            copy: Copied::new(owners),
+        }
     }
 }
 
 impl IsExclusive for MemorySendStream {
     fn is_exclusive(&self) -> bool {
-        Arc::strong_count(&self.owners) == 1
+        self.copy.is_only()
     }
 }
 
@@ -695,7 +736,7 @@ impl Write<()> for MemorySendStream {
         }
         let mut pipe = lock(&this.pipe);
         pipe.writable()?;
-        let Some(count) = pipe.write_allowance(cx, count) else {
+        let Some(count) = pipe.write_allowance(&this.copy, cx, count) else {
             return Poll::Pending;
         };
         if let Some(budget) = &mut pipe.budget {
@@ -747,7 +788,10 @@ impl SendStream for MemorySendStream {
     }
 }
 
-impl IntoSharedSendStream for MemorySendStream {
+impl<R> IntoShared<R> for MemorySendStream
+where
+    Self: SatisfiesShare<R>,
+{
     type Shared = Self;
     fn into_shared(self) -> Self {
         self
@@ -789,9 +833,7 @@ impl MemorySendStream {
             return;
         }
         pipe.data.extend(bytes);
-        if let Some(waker) = pipe.reader.take() {
-            waker.wake();
-        }
+        wake_all(core::mem::take(&mut pipe.readers));
     }
 
     /// Has the transport fail the reading end of the stream with `code`:
@@ -820,6 +862,13 @@ impl MemorySendStream {
     pub fn stopped(&self) -> Option<ErrorCode> {
         lock(&self.pipe).stopped
     }
+
+    /// The code the reading end gave up with
+    /// ([`AbortReading::abort_reading`]), if it did before it read the end of
+    /// the stream. The peer of a real connection cannot tell.
+    pub fn abandoned(&self) -> Option<ErrorCode> {
+        lock(&self.pipe).abandoned
+    }
 }
 
 impl MemoryReceiveStream {
@@ -832,83 +881,6 @@ impl MemoryReceiveStream {
     /// direction. The transport's pending data does not count as a handle.
     pub fn sending_handles(&self) -> usize {
         lock(&self.pipe).senders.strong_count()
-    }
-
-    /// How often the sender polled for acknowledgement.
-    pub fn observations(&self) -> usize {
-        lock(&self.pipe).observations
-    }
-    /// Request a wake during the next acknowledgement poll.
-    pub fn wake_while_polling(&self) {
-        lock(&self.pipe).wake_during_poll = true;
-    }
-    /// The waker currently registered for acknowledgement.
-    pub fn commit_waker(&self) -> Option<Waker> {
-        lock(&self.pipe).observer.clone()
-    }
-    /// The transport acknowledged the named reset plus its entire prefix.
-    pub fn acknowledge_reset(&self, applies_to: VarInt) -> bool {
-        let mut state = lock(&self.pipe);
-        if state.write_layer_ended()
-            || !matches!(state.visible_end(),End::Reliable{size,..} if size==applies_to)
-        {
-            return false;
-        }
-        state.acknowledged = true;
-        let notify = state.observer.take();
-        drop(state);
-        if let Some(w) = notify {
-            w.wake();
-        }
-        true
-    }
-    /// Acknowledge all bytes and FIN independently of reads.
-    pub fn acknowledge_fin(&self) -> bool {
-        let mut state = lock(&self.pipe);
-        if state.visible_end() != End::Finished || state.write_layer_ended() {
-            return false;
-        }
-        state.acknowledged = true;
-        let notify = state.observer.take();
-        drop(state);
-        if let Some(w) = notify {
-            w.wake();
-        }
-        true
-    }
-}
-impl crate::quic::Committed for MemorySendStream {
-    type Error = MemoryWriteError;
-    fn poll_committed(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<crate::quic::CommittedEnd, Self::Error>> {
-        use crate::quic::CommittedEnd;
-        let mut state = lock(&self.pipe);
-        state.observations += 1;
-        if core::mem::take(&mut state.wake_during_poll) {
-            cx.waker().wake_by_ref();
-        }
-        match state.end {
-            End::Finished if state.acknowledged => return Poll::Ready(Ok(CommittedEnd::Fin)),
-            End::Reliable { code, size, .. } if state.acknowledged => {
-                return Poll::Ready(Ok(CommittedEnd::Reset {
-                    code,
-                    reliable_size: size,
-                }));
-            }
-            End::Reset(code) => return Poll::Ready(Err(MemoryWriteError::Reset { code })),
-            _ => {}
-        }
-        if state.write_layer_ended() {
-            return Poll::Ready(Err(MemoryWriteError::LayerClosed));
-        }
-        if let Some(registered) = &mut state.observer {
-            registered.clone_from(cx.waker());
-        } else {
-            state.observer = Some(cx.waker().clone());
-        }
-        Poll::Pending
     }
 }
 
@@ -929,7 +901,7 @@ impl MemorySendStream {
         let mut pipe = lock(&self.pipe);
         pipe.writable()?;
         let mut storage = [0u8; 8];
-        let Some(n) = pipe.write_allowance(cx, wanted.get().min(storage.len())) else {
+        let Some(n) = pipe.write_allowance(&self.copy, cx, wanted.get().min(storage.len())) else {
             return Poll::Pending;
         };
         let granted = NonZeroUsize::new(n).expect("positive quota");

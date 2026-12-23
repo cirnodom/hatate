@@ -182,6 +182,7 @@ type Bidi = BidirectionalStream<Marked, MemorySendStream>;
 
 impl QuicLayer for MarkedLayer {
     type Error = <MemoryLayer as QuicLayer>::Error;
+    type DefaultShare = nitori_sync::LocalShare;
     type SendStream = MemorySendStream;
     type ReceiveStream = Marked;
     type AcceptUnidirectional<'a> = impl Future<Output = Result<Marked, Self::Error>> + 'a;
@@ -678,9 +679,15 @@ impl hatate_connection::quic::PeerStopCode<hatate_connection::test_support::Memo
     }
 }
 
-impl hatate_connection::quic::IntoSharedReceiveStream for Marked {
+impl nitori_sync::IntoShared<nitori_sync::LocalShare> for Marked {
     type Shared = Self;
     fn into_shared(self) -> Self {
         self
+    }
+}
+
+impl hatate_connection::quic::AbortReading for Marked {
+    fn abort_reading(&mut self, code: ErrorCode) {
+        self.stream.abort_reading(code)
     }
 }

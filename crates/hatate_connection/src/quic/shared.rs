@@ -1,43 +1,48 @@
 //! Optional stream capabilities of a WebTransport layer.
 use hatate_wire::error_code::ErrorCode;
+use nitori_call::Receiver;
 use nitori_io::{Read, Write};
+use nitori_sync::IntoShared;
 use sakuya_var_int::VarInt;
 
-use super::{DatagramLayer, QuicLayer, ReceiveStream, ResetStreamAtLayer, SendStream};
+use super::{
+    DatagramLayer, Metadata, QuicLayer, ReceiveError, ReceiveStream, ResetStreamAtLayer, SendError,
+    SendStream,
+};
 
-/// Hand off a receiving direction without copying its read cursor.
-pub trait IntoSharedReceiveStream: ReceiveStream {
-    /// Every clone reads and stops the same receiving direction.
-    type Shared: ReceiveStream<
-            Family: Read<
-                Error = <Self::Family as Read>::Error,
-                Metadata = <Self::Family as Read>::Metadata,
-            >,
-        > + Clone;
-
-    /// Keeps the stream identifier and all read progress.
-    fn into_shared(self) -> Self::Shared;
+/// Give up reading a receiving direction that other handles may still hold.
+///
+/// [`stop_sending`](ReceiveStream::stop_sending) only asks the peer to stop;
+/// the bytes that arrived can still be read. This operation also ends the
+/// reading at this endpoint, for a protocol that aborts a stream while the
+/// application keeps a handle of it.
+pub trait AbortReading: ReceiveStream {
+    /// Gives up reading, for every handle of this direction.
+    ///
+    /// It asks the peer to stop sending with `code` if the peer may still
+    /// send, discards the bytes that were not read, and wakes the reads that
+    /// wait on any handle. Those reads and all later ones fail, with an error
+    /// that says this endpoint gave the direction up.
+    ///
+    /// It does not wait and reports nothing, since a direction that is over
+    /// needs nothing more: an end or a failure that a read already reported
+    /// stays as it is, and nothing happens once the layer has ended. If the
+    /// peer was asked to stop before, it is not asked again, so the code it
+    /// sees can be another than `code`.
+    fn abort_reading(&mut self, code: ErrorCode);
 }
 
-/// Hand off a sending direction without copying its write cursor.
-pub trait IntoSharedSendStream: SendStream {
-    /// Every clone writes, finishes and resets the same sending direction.
-    type Shared: SendStream<
-            Family: Write<
-                (),
-                Error = <Self::Family as Write<()>>::Error,
-                Report = <Self::Family as Write<()>>::Report,
-            >,
-        > + Clone;
+/// The receiving direction of the layer `Y` once shared as `R` requires.
+/// Every clone reads and stops the same direction, and keeps the stream
+/// identifier and the read progress of the end it was made of.
+pub type SharedRead<Y, R> = <<Y as QuicLayer>::ReceiveStream as IntoShared<R>>::Shared;
+/// The sending direction of the layer `Y` once shared as `R` requires.
+/// Every clone writes, finishes and resets the same direction, and keeps the
+/// stream identifier and the write progress of the end it was made of.
+pub type SharedWrite<Y, R> = <<Y as QuicLayer>::SendStream as IntoShared<R>>::Shared;
 
-    /// Keeps the stream identifier and all write progress.
-    fn into_shared(self) -> Self::Shared;
-}
-
-/// The shared receiving direction provided by a layer.
-pub type SharedRead<Y> = <<Y as QuicLayer>::ReceiveStream as IntoSharedReceiveStream>::Shared;
-/// The shared sending direction provided by a layer.
-pub type SharedWrite<Y> = <<Y as QuicLayer>::SendStream as IntoSharedSendStream>::Shared;
+/// What a write to a sending end of the layer `Y` reports.
+type SendReport<Y> = <<<Y as QuicLayer>::SendStream as Receiver>::Family as Write<()>>::Report;
 
 /// Reset a sending direction while keeping a reliable prefix.
 pub trait ResetStreamAt: SendStream {
@@ -66,7 +71,7 @@ pub type ResetError<Y> = <<Y as QuicLayer>::SendStream as ResetStreamAt>::ResetE
 /// transport failure. Synchronous inspection of the operation error only.
 pub trait PeerResetCode: QuicLayer {
     /// The reset the peer sent, if this read error reports one.
-    fn reset_code(error: &super::ReceiveError<Self>) -> Option<ErrorCode>;
+    fn reset_code(error: &ReceiveError<Self>) -> Option<ErrorCode>;
 }
 
 /// Classifies errors of a particular sending operation without changing them.
@@ -160,28 +165,49 @@ pub trait WriteReliablePrefix: SendStream {
     ) -> Result<(), Self::PrefixError>;
 }
 
-/// The layer capabilities used by WebTransport sessions.
-pub trait WtLayer:
+/// The layer capabilities used by WebTransport sessions, which share the ends
+/// of data streams with the application as `R` requires
+/// ([`ConnectionChoices::StreamShare`](crate::ConnectionChoices::StreamShare)).
+///
+/// The shared ends report the same errors and metadata as the ends they were
+/// made of.
+pub trait WtLayer<R>:
     PeerResetCode
-    + PeerStopCode<super::SendError<Self>>
+    + PeerStopCode<SendError<Self>>
     + DatagramLayer
     + ResetStreamAtLayer<
-        ReceiveStream: IntoSharedReceiveStream,
-        SendStream: IntoSharedSendStream<
-            Shared: Committed + ResetStreamAt<ResetError = ResetError<Self>>,
+        ReceiveStream: IntoShared<
+            R,
+            Shared: AbortReading<
+                Family: Read<Error = ReceiveError<Self>, Metadata = Metadata<Self>>,
+            >,
+        >,
+        SendStream: IntoShared<
+            R,
+            Shared: SendStream<
+                Family: Write<(), Error = SendError<Self>, Report = SendReport<Self>>,
+            > + Committed
+                        + ResetStreamAt<ResetError = ResetError<Self>>,
         >,
     >
 {
 }
 
-impl<Y> WtLayer for Y where
+impl<Y, R> WtLayer<R> for Y where
     Y: PeerResetCode
-        + PeerStopCode<super::SendError<Y>>
+        + PeerStopCode<SendError<Y>>
         + DatagramLayer
         + ResetStreamAtLayer<
-            ReceiveStream: IntoSharedReceiveStream,
-            SendStream: IntoSharedSendStream<
-                Shared: Committed + ResetStreamAt<ResetError = ResetError<Y>>,
+            ReceiveStream: IntoShared<
+                R,
+                Shared: AbortReading<Family: Read<Error = ReceiveError<Y>, Metadata = Metadata<Y>>>,
+            >,
+            SendStream: IntoShared<
+                R,
+                Shared: SendStream<
+                    Family: Write<(), Error = SendError<Y>, Report = SendReport<Y>>,
+                > + Committed
+                            + ResetStreamAt<ResetError = ResetError<Y>>,
             >,
         >
 {

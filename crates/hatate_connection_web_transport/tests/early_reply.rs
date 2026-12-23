@@ -113,7 +113,10 @@ fn a_refused_connect_never_releases_data_from_the_reply_half() {
         poll(chunk),
         Poll::Ready(Err(StreamError::Ended { .. }))
     ));
-    assert_eq!(raw.send.stopped(), Some(WT_SESSION_GONE));
+    // The end of the reply had arrived: there is nothing left to stop, and
+    // the session discards what the application did not read.
+    assert_eq!(raw.send.stopped(), None);
+    assert_eq!(raw.send.abandoned(), Some(WT_SESSION_GONE));
     assert_eq!(raw.receive.reset_code(), Some(WT_SESSION_GONE));
 }
 

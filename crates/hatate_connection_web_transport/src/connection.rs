@@ -4,7 +4,7 @@
 //! ([`WebTransportConnection`]).
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionHandle, ConnectionLoan, LayerOf,
-    driver_declarations::PeerSide, protocol::FindPartKept, quic::WtLayer,
+    StreamShareOf, driver_declarations::PeerSide, protocol::FindPartKept, quic::WtLayer,
 };
 use hatate_connection_datagram::{
     DatagramConnection, DeliveryNeeds, driver_declarations::StreamDatagrams,
@@ -22,7 +22,12 @@ use crate::sessions::{WebTransportAuthority, WebTransportSessions, WebTransportS
 /// `T`, together. Not stable.
 #[doc(hidden)]
 pub type SessionNeeds<T> = List![
-    Mut<WebTransportSessions<LayerOf<<T as ConnectionComposition>::Choices>>>,
+    Mut<
+        WebTransportSessions<
+            LayerOf<<T as ConnectionComposition>::Choices>,
+            StreamShareOf<<T as ConnectionComposition>::Choices>,
+        >,
+    >,
     Ref<PeerSide<T>>,
     Ref<StreamDatagrams<LayerOf<<T as ConnectionComposition>::Choices>>>
 ];
@@ -34,7 +39,9 @@ pub type SessionNeeds<T> = List![
 #[doc(hidden)]
 pub trait WebTransportConnection:
     DatagramConnection<
-        Choices: ConnectionChoices<Layer: WtLayer>,
+        Choices: ConnectionChoices<
+            Layer: WtLayer<StreamShareOf<<Self as hatate_connection::SharedConnection>::Choices>>,
+        >,
         Composition: ConnectionComposition<
             Protocol: FindPartKept<Self::Composition, crate::Part>,
             Driver: Lend<
@@ -42,7 +49,10 @@ pub trait WebTransportConnection:
                 SessionNeeds<Self::Composition>,
             > + Lend<
                 RootOf<<Self::Composition as ConnectionComposition>::Driver>,
-                DeliveryNeeds<Self::Composition, WebTransportSessions<LayerOf<Self::Choices>>>,
+                DeliveryNeeds<
+                    Self::Composition,
+                    WebTransportSessions<LayerOf<Self::Choices>, StreamShareOf<Self::Choices>>,
+                >,
             >,
         >,
     >
@@ -51,14 +61,18 @@ pub trait WebTransportConnection:
 
 impl<S> WebTransportConnection for S
 where
-    S: DatagramConnection<Choices: ConnectionChoices<Layer: WtLayer>>,
+    S: DatagramConnection,
+    LayerOf<S::Choices>: WtLayer<StreamShareOf<S::Choices>>,
     <S::Composition as ConnectionComposition>::Protocol: FindPartKept<S::Composition, crate::Part>,
     <S::Composition as ConnectionComposition>::Driver: Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
             SessionNeeds<S::Composition>,
         > + Lend<
             RootOf<<S::Composition as ConnectionComposition>::Driver>,
-            DeliveryNeeds<S::Composition, WebTransportSessions<LayerOf<S::Choices>>>,
+            DeliveryNeeds<
+                S::Composition,
+                WebTransportSessions<LayerOf<S::Choices>, StreamShareOf<S::Choices>>,
+            >,
         >,
 {
 }

@@ -28,9 +28,8 @@ use nitori_sync::IsExclusive;
 
 mod shared;
 pub use shared::{
-    Committed, CommittedEnd, IntoSharedReceiveStream, IntoSharedSendStream, PeerResetCode,
-    PeerStopCode, ResetError, ResetStreamAt, SharedRead, SharedWrite, StreamCredit,
-    StreamDirection, WriteReliablePrefix, WtLayer,
+    AbortReading, Committed, CommittedEnd, PeerResetCode, PeerStopCode, ResetError, ResetStreamAt,
+    SharedRead, SharedWrite, StreamCredit, StreamDirection, WriteReliablePrefix, WtLayer,
 };
 
 /// The identifier of a QUIC stream ([RFC 9000 §2.1]).
@@ -148,6 +147,16 @@ pub trait QuicLayer: Clone + 'static {
     /// The sending end of a stream this endpoint opened, unidirectional or
     /// bidirectional, and of a bidirectional stream the peer opened.
     type SendStream: SendStream + IsExclusive;
+    /// The share requirement that suits this layer when the host does not
+    /// choose another
+    /// ([`ConnectionChoices::StreamShare`](crate::ConnectionChoices::StreamShare)):
+    /// [`LocalShare`](nitori_sync::LocalShare),
+    /// [`SendShare`](nitori_sync::SendShare) or
+    /// [`SyncShare`](nitori_sync::SyncShare). A layer whose streams work on
+    /// several threads names one of the latter two. HTTP/3 itself shares no
+    /// stream end; a part that does, such as WebTransport, asks for
+    /// [`IntoShared`](nitori_sync::IntoShared) of the chosen one.
+    type DefaultShare: 'static;
 
     /// The future of [`accept_unidirectional`](Self::accept_unidirectional).
     type AcceptUnidirectional<'a>: Future<Output = Result<Self::ReceiveStream, Self::Error>>

@@ -496,6 +496,7 @@ where
 
 impl QuicLayer for SpyLayer {
     type Error = MemoryLayerError;
+    type DefaultShare = nitori_sync::LocalShare;
     type ReceiveStream = SpyReceiveStream;
     type SendStream = SpySendStream;
 

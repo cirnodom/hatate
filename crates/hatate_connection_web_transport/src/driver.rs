@@ -9,7 +9,7 @@
 use core::marker::PhantomData;
 
 use hatate_connection::{
-    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
+    ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf, StreamShareOf,
     driver_declarations::{
         Closing, Connection, ConnectionStart, Incoming, NotRequest, StreamReady,
     },
@@ -45,9 +45,9 @@ impl<T> Numbered for WebTransportDriverPart<T> {
 }
 
 part! {
-    pub impl<T: ConnectionComposition, L> Part<L> for WebTransportDriverPart<T> where LayerOf<T::Choices>:WtLayer {
+    pub impl<T: ConnectionComposition, L> Part<L> for WebTransportDriverPart<T> where LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>> {
         type Args = crate::EarlyStreams;
-        components [Connection<T>: [WebTransportSessions<LayerOf<T::Choices>>]];
+        components [Connection<T>: [WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>]];
         calls [Connection<T>: [DriveStreams<T>]];
         reactions [Connection<T>: [StreamReady<T> => WhenReady<T>, NotRequest => RetireRequest<T>]];
     }
@@ -55,9 +55,9 @@ part! {
 
 #[export_needs(export)]
 impl<T: ConnectionComposition, L: PartList<L>> Build<WebTransportDriverPart<T>, L, Connection<T>>
-    for WebTransportSessions<LayerOf<T::Choices>>
+    for WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>
 where
-    LayerOf<T::Choices>: WtLayer,
+    LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
     fn build<P: Pos>(
         start: &mut ConnectionStart<T>,
@@ -72,13 +72,18 @@ where
 #[export_needs(export)]
 impl<T: ConnectionComposition, L: PartList<L>>
     Component<WebTransportDriverPart<T>, L, Connection<T>>
-    for WebTransportSessions<LayerOf<T::Choices>>
+    for WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>
 where
-    LayerOf<T::Choices>: WtLayer,
+    LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
 }
 
-type TrackNeeds<T> = Mut<WebTransportSessions<LayerOf<<T as ConnectionComposition>::Choices>>>;
+type TrackNeeds<T> = Mut<
+    WebTransportSessions<
+        LayerOf<<T as ConnectionComposition>::Choices>,
+        StreamShareOf<<T as ConnectionComposition>::Choices>,
+    >,
+>;
 
 hatate_connection::__composition! {
     @capability
@@ -86,7 +91,7 @@ hatate_connection::__composition! {
         message = "connection `{Self}` cannot lend WebTransport sessions"
     )]
     trait LendsWebTransportSessions: ConnectionComposition<
-        Choices: ConnectionChoices<Layer: WtLayer>,
+        Choices: ConnectionChoices<Layer: WtLayer<StreamShareOf<<Self as ConnectionComposition>::Choices>>>,
         Driver: Lend<RootOf<Self::Driver>, SessionNeeds<Self>>,
     >
 }
@@ -97,7 +102,7 @@ hatate_connection::__composition! {
         message = "connection `{Self}` cannot lend WebTransport sessions and HTTP datagrams together"
     )]
     trait LendsSessionAndDatagrams: ConnectionComposition<
-        Choices: ConnectionChoices<Layer: WtLayer>,
+        Choices: ConnectionChoices<Layer: WtLayer<StreamShareOf<<Self as ConnectionComposition>::Choices>>>,
         Driver: Lend<RootOf<Self::Driver>, TrackNeeds<Self>>
             + Lend<RootOf<Self::Driver>, hatate_connection_datagram::DatagramNeeds<Self>>,
     >
@@ -152,10 +157,10 @@ pub struct WhenReady<T>(PhantomData<fn() -> T>);
 impl<T: ConnectionComposition> Reaction<StreamReady<T>> for WhenReady<T>
 where
     Extensions<T>: Select<LayerOf<T::Choices>, crate::Part>,
-    LayerOf<T::Choices>: WtLayer,
+    LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
     type Needs = List![
-        Mut<WebTransportSessions<LayerOf<T::Choices>>>,
+        Mut<WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>>,
         Ref<Incoming<T>>
     ];
     fn run<P: Pos>(
@@ -173,9 +178,9 @@ pub struct RetireRequest<T>(PhantomData<fn() -> T>);
 #[export_needs(export)]
 impl<T: ConnectionComposition> Reaction<NotRequest> for RetireRequest<T>
 where
-    LayerOf<T::Choices>: WtLayer,
+    LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
-    type Needs = List![Mut<WebTransportSessions<LayerOf<T::Choices>>>];
+    type Needs = List![Mut<WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>>];
     fn run<P: Pos>(list_pat![sessions]: View<'_, Self::Needs, P>, stream: StreamId) {
         sessions.streams.inactive(stream);
     }
@@ -187,9 +192,12 @@ use nitori_driver::call::{CallFamily, CallKind, Composition, Declared, LoanNeeds
 #[export_needs(export)]
 impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for DriveStreams<T>
 where
-    LayerOf<T::Choices>: WtLayer,
+    LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
-    type Needs = List![Mut<WebTransportSessions<LayerOf<T::Choices>>>, Mut<Closing>];
+    type Needs = List![
+        Mut<WebTransportSessions<LayerOf<T::Choices>, StreamShareOf<T::Choices>>>,
+        Mut<Closing>
+    ];
     type Plan = Declared<Self>;
     type Op = Self;
     fn start(_: &mut ConnectionStart<T>) -> Self {
@@ -203,7 +211,7 @@ pub async fn drive_streams<
 >(
     host: &mut impl LentAccess<Family = W>,
 ) where
-    LayerOf<T::Choices>: WtLayer,
+    LayerOf<T::Choices>: WtLayer<StreamShareOf<T::Choices>>,
 {
     poll_fn(|cx| {
         host.with(|mut view| {

@@ -45,6 +45,7 @@ struct GatedLayer {
 
 impl QuicLayer for GatedLayer {
     type Error = <MemoryLayer as QuicLayer>::Error;
+    type DefaultShare = <MemoryLayer as QuicLayer>::DefaultShare;
     type ReceiveStream = MemoryReceiveStream;
     type SendStream = MemorySendStream;
     type AcceptUnidirectional<'a> = <MemoryLayer as QuicLayer>::AcceptUnidirectional<'a>;

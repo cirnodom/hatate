@@ -292,7 +292,7 @@ pub use crate::__http_part_entry as Http;
 pub use composition::{ConnectionDriver, DriverComposition, Http3};
 pub use config::{
     ConnectionChoices, ConnectionConfig, DecoderOriginsOf, EncoderPolicyOf, EncoderTableStorageOf,
-    LayerChoices, LayerOf, QpackConfig,
+    LayerChoices, LayerOf, QpackConfig, StreamShareOf,
 };
 pub use entry::{ConnectionEnded, ConnectionLoan, KeptOutside, RemainsOfPart};
 pub use handle::{AcceptRequestError, CloseError, ConnectionHandle, OpenRequestError};
@@ -344,7 +344,7 @@ pub mod driver_declarations {
     };
 
     pub use crate::{
-        ConnectionComposition, LayerOf,
+        ConnectionComposition, LayerOf, StreamShareOf,
         clock::StoppedClock,
         composition::{CoreNeeds, DriverComposition},
         protocol::{

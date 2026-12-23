@@ -15,7 +15,7 @@ fn status(code: u16) -> StatusCode {
 
 #[test]
 fn a_session_is_established_by_a_2xx_final_response() {
-    let mut sessions = WebTransportSessions::new(
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
         crate::EarlyStreams::default(),
     );
@@ -29,7 +29,7 @@ fn a_session_is_established_by_a_2xx_final_response() {
 
 #[test]
 fn a_session_is_rejected_by_another_final_response_and_forgotten() {
-    let mut sessions = WebTransportSessions::new(
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
         crate::EarlyStreams::default(),
     );
@@ -42,7 +42,7 @@ fn a_session_is_rejected_by_another_final_response_and_forgotten() {
 #[test]
 fn a_session_is_rejected_by_204_205_and_206() {
     for code in [204, 205, 206] {
-        let mut sessions = WebTransportSessions::new(
+        let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
             hatate_connection::test_support::memory_layers().0,
             crate::EarlyStreams::default(),
         );
@@ -54,7 +54,7 @@ fn a_session_is_rejected_by_204_205_and_206() {
 
 #[test]
 fn the_final_response_of_another_request_leaves_the_session() {
-    let mut sessions = WebTransportSessions::new(
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
         crate::EarlyStreams::default(),
     );
@@ -65,7 +65,7 @@ fn the_final_response_of_another_request_leaves_the_session() {
 
 #[test]
 fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
-    let mut sessions = WebTransportSessions::new(
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
         crate::EarlyStreams::default(),
     );
@@ -81,7 +81,7 @@ fn a_session_is_forgotten_once_neither_end_of_its_stream_is_held() {
 
 #[test]
 fn a_withdrawn_declaration_is_forgotten() {
-    let mut sessions = WebTransportSessions::new(
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
         crate::EarlyStreams::default(),
     );
@@ -94,7 +94,7 @@ fn a_withdrawn_declaration_is_forgotten() {
 
 #[test]
 fn a_terminated_session_is_forgotten() {
-    let mut sessions = WebTransportSessions::new(
+    let mut sessions = WebTransportSessions::<_, nitori_sync::SyncShare>::new(
         hatate_connection::test_support::memory_layers().0,
         crate::EarlyStreams::default(),
     );

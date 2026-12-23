@@ -125,6 +125,7 @@ impl LimitedLayer {
 
 impl QuicLayer for LimitedLayer {
     type Error = <MemoryLayer as QuicLayer>::Error;
+    type DefaultShare = nitori_sync::LocalShare;
     type SendStream = LimitedSend;
     type ReceiveStream = MemoryReceiveStream;
     type AcceptUnidirectional<'a> = <MemoryLayer as QuicLayer>::AcceptUnidirectional<'a>;
@@ -416,7 +417,7 @@ impl hatate_connection::quic::PeerStopCode<hatate_connection::test_support::Memo
     }
 }
 
-impl hatate_connection::quic::IntoSharedSendStream for LimitedSend {
+impl nitori_sync::IntoShared<nitori_sync::LocalShare> for LimitedSend {
     type Shared = Self;
     fn into_shared(self) -> Self {
         self

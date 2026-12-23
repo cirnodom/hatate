@@ -39,6 +39,10 @@ fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(waker))
 }
 
+fn shared<E: nitori_sync::IntoShared<nitori_sync::SyncShare>>(end: E) -> E::Shared {
+    end.into_shared()
+}
+
 fn id(value: u64) -> StreamId {
     StreamId::new(VarInt::new(value).unwrap())
 }
@@ -450,19 +454,18 @@ fn the_peer_advertises_reset_stream_at_unless_a_test_says_it_does_not() {
     assert!(client.peer_advertises_reset_stream_at());
 }
 
+mod abort;
 mod prefix;
 mod reliable;
 mod short_write;
 
 #[test]
 fn exclusivity_counts_only_copies_of_the_same_end() {
-    use crate::quic::{IntoSharedReceiveStream, IntoSharedSendStream};
-
     let (client, server) = memory_layers();
     let local = client.open_bidirectional();
     let peer = server.accept_bidirectional().unwrap();
-    let reader = local.receive.into_shared();
-    let writer = local.send.into_shared();
+    let reader = shared(local.receive);
+    let writer = shared(local.send);
     assert!(reader.is_exclusive());
     assert!(writer.is_exclusive());
 

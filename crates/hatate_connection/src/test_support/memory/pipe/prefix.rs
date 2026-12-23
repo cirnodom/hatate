@@ -1,8 +1,12 @@
 //! A pending reliable prefix belongs to the pipe, even after the last
 //! sender is gone. Only the whole prefix can enter the byte queue.
-use super::{End, MemorySendStream, Pipe, lock};
+use super::{
+    End, MemorySendStream, Pipe, lock,
+    waiting::{Copied, Waiting, register, wake_all},
+};
 use crate::quic::WriteReliablePrefix;
-use core::task::{Context, Waker};
+use alloc::vec::Vec;
+use core::task::Context;
 use hatate_wire::error_code::ErrorCode;
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
@@ -54,41 +58,42 @@ impl Pipe {
         self.prefix = Prefix::StopOnInstall(code);
     }
 
-    pub(super) fn flush_prefix(&mut self) -> Option<Waker> {
+    pub(super) fn flush_prefix(&mut self) -> Waiting {
         if self.write_layer_ended() {
-            return None;
+            return Vec::new();
         }
         let Prefix::Pending { bytes, len } = &self.prefix else {
-            return None;
+            return Vec::new();
         };
         let count = usize::from(*len);
         if let Some(budget) = &mut self.budget {
             if budget.left < count {
-                return None;
+                return Vec::new();
             }
             budget.left -= count;
         }
         self.data.extend(&bytes[..count]);
         self.prefix = Prefix::Sent(VarInt::from_u32(u32::from(*len)));
         if self.deliverable() != 0 || self.visible_end() != End::Open {
-            self.reader.take()
+            core::mem::take(&mut self.readers)
         } else {
-            None
+            Vec::new()
         }
     }
 
     // Both ordinary and lent writes must leave the caller's bytes alone
     // while the prefix is waiting for credit.
-    pub(super) fn write_allowance(&mut self, cx: &Context<'_>, wanted: usize) -> Option<usize> {
+    pub(super) fn write_allowance(
+        &mut self,
+        copy: &Copied,
+        cx: &Context<'_>,
+        wanted: usize,
+    ) -> Option<usize> {
         let Some(budget) = &mut self.budget else {
             return Some(wanted);
         };
         if self.prefix.pending() || budget.left == 0 {
-            if let Some(waker) = &mut budget.waiting {
-                waker.clone_from(cx.waker());
-            } else {
-                budget.waiting = Some(cx.waker().clone());
-            }
+            register(&mut budget.waiting, copy, cx);
             return None;
         }
         Some(wanted.min(budget.left))
@@ -127,11 +132,9 @@ impl WriteReliablePrefix for MemorySendStream {
         if let Some(code) = stopped {
             pipe.stop(code);
         }
-        let reader = pipe.flush_prefix();
+        let readers = pipe.flush_prefix();
         drop(pipe);
-        if let Some(w) = reader {
-            w.wake();
-        }
+        wake_all(readers);
         Ok(())
     }
 }
