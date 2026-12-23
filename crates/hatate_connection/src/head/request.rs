@@ -8,6 +8,7 @@ use iku_pseudo_headers::{IntoRequestControlError, RequestPseudoHeadersError};
 use iku_semantics::{
     field::{FieldSection, WithIndexing},
     host::HostField,
+    method::Method,
 };
 use iku_uri::Authority;
 use snafu::ResultExt;
@@ -19,6 +20,7 @@ impl From<RequestPseudoHeadersError> for MalformedMessageError {
             E::MissingMethod => Self::MissingMethod,
             E::MissingScheme => Self::MissingScheme,
             E::MissingPath => Self::MissingPath,
+            E::EmptyPath { .. } => Self::EmptyPath,
             E::ConnectWithPath => Self::ConnectWithPath,
             E::ConnectWithScheme => Self::ConnectWithScheme,
             E::ConnectWithoutAuthority => Self::ConnectWithoutAuthority,
@@ -29,6 +31,7 @@ impl From<RequestPseudoHeadersError> for MalformedMessageError {
 impl From<IntoRequestControlError> for MalformedMessageError {
     fn from(error: IntoRequestControlError) -> Self {
         match error {
+            IntoRequestControlError::EmptyPath { .. } => Self::EmptyPath,
             IntoRequestControlError::MissingAuthority { source } => {
                 Self::SchemeWithoutAuthority { source }
             }
@@ -57,12 +60,33 @@ pub(super) fn check_host<D: nitori_bytes::AsBuf>(
     }
 }
 
+/// Whether this is an OPTIONS request with an empty `:path`. HTTP/3 asks for
+/// `*` instead, whatever the scheme (RFC 9114 §4.3.1).
+pub(crate) fn is_options_without_path<S>(
+    request: &iku_pseudo_headers::RequestPseudoHeaders<S>,
+) -> bool
+where
+    S: iku_pseudo_headers::StorageFor<iku_pseudo_headers::MethodField>
+        + iku_pseudo_headers::StorageFor<iku_pseudo_headers::SchemeField>
+        + iku_pseudo_headers::StorageFor<iku_pseudo_headers::AuthorityField>
+        + iku_pseudo_headers::StorageFor<iku_pseudo_headers::PathField>,
+{
+    matches!(
+        request,
+        iku_pseudo_headers::RequestPseudoHeaders::Standard { method, path, .. }
+            if method.value == Method::OPTIONS && path.value.is_empty()
+    )
+}
+
 /// Validate hand-built HTTP/3 headers before the encoder can change its table.
 pub(crate) fn check_request_headers(
     pseudo: &RequestPseudoHeaders,
     fields: &FieldSection<impl iku_semantics::field::IndexedFieldLine>,
 ) -> Result<(), MalformedMessageError> {
     check_content_length(fields)?;
+    if is_options_without_path(pseudo) {
+        return Err(MalformedMessageError::EmptyPath);
+    }
     let host = HostField::from_indexed_fields(fields).context(InvalidHostSnafu)?;
     let fallback = check_host(authority_of(pseudo).map(|a| &a.value), host)?;
     copy_request(pseudo).into_control(fallback)?;
@@ -74,12 +98,18 @@ pub(crate) fn check_extended_headers(
     fields: &FieldSection<impl iku_semantics::field::IndexedFieldLine>,
 ) -> Result<(), MalformedMessageError> {
     let crate::protocol::WireRequest::ExtendedConnect {
-        scheme, authority, ..
+        scheme,
+        authority,
+        path,
+        ..
     } = pseudo
     else {
         unreachable!("called only for extended requests")
     };
     check_content_length(fields)?;
+    if scheme.value.is_http_or_https() && path.value.is_empty() {
+        return Err(MalformedMessageError::EmptyPath);
+    }
     let host = HostField::from_indexed_fields(fields).context(InvalidHostSnafu)?;
     let fallback = check_host(authority.as_ref().map(|a| &a.value), host)?;
     if scheme.value.is_http_or_https() && authority.is_none() && fallback.is_none() {

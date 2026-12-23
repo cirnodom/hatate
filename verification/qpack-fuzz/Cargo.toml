@@ -22,8 +22,8 @@ hatate_wire = { path = "../../crates/hatate_wire", features = ["test-support"] }
 hatate_connection = { path = "../../crates/hatate_connection", features = ["test-support"] }
 hatate_wire_datagram = { path = "../../crates/hatate_wire_datagram" }
 hatate_wire_extended_connect = { path = "../../crates/hatate_wire_extended_connect" }
-iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d77b1500642cb40468a349725cad5772a7ef54a7", default-features = false }
-iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "d77b1500642cb40468a349725cad5772a7ef54a7", default-features = false }
+iku_semantics = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "96b52a110c8601a8784584f3be24bed404365dd2", default-features = false }
+iku_uri = { version = "0.0.0", git = "https://github.com/opengensokyonet/iku", rev = "96b52a110c8601a8784584f3be24bed404365dd2", default-features = false }
 sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "a3f817d7b67e3bb70020f02af8e0499f468f50b2" }
 libfuzzer-sys = "0.4.13"
 bytes = { version = "1.12.1", default-features = false }

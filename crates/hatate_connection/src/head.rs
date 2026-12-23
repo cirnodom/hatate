@@ -49,7 +49,7 @@ use snafu::{ResultExt, Snafu};
 
 #[cfg(test)]
 pub(crate) use request::{ReceivedRequestHead, decode_request_head, encode_request_head};
-pub(crate) use request::{check_extended_headers, check_request_headers};
+pub(crate) use request::{check_extended_headers, check_request_headers, is_options_without_path};
 #[cfg(test)]
 pub(crate) use response::{decode_response_head, encode_response_head};
 pub(crate) use section::{Built, Message, ReceivedSection, read_received_section};
@@ -332,7 +332,9 @@ pub enum MalformedMessageError {
     /// [`MissingScheme`](Self::MissingScheme).
     #[snafu(display("the request has no :path"))]
     MissingPath,
-    /// `:path` is empty (§4.3.1).
+    /// `:path` is empty (§4.3.1). An `http` or `https` request needs a path,
+    /// and an OPTIONS request of any scheme has `*` when its URI has none. A
+    /// request of another scheme may leave `:path` empty.
     #[snafu(display(":path is empty"))]
     EmptyPath,
     /// `:path` is neither `*` nor an absolute path with a query (§4.3.1).

@@ -62,14 +62,13 @@ where
         HttpFields::response(fields).map_err(|_| MalformedMessageError::MissingStatus)
     }
 
-    fn invalid(error: ValueErrors<Self::Fields, S>, empty: bool) -> MalformedMessageError {
+    fn invalid(error: ValueErrors<Self::Fields, S>) -> MalformedMessageError {
         use MalformedMessageError as Error;
 
         match error {
             Sum6::V0(source) => Error::InvalidMethod { source },
             Sum6::V1(source) => Error::InvalidScheme { source },
             Sum6::V2(source) => Error::InvalidAuthority { source },
-            Sum6::V3(_) if empty => Error::EmptyPath,
             Sum6::V3(source) => Error::InvalidPath { source },
             Sum6::V4(source) => Error::InvalidStatus { source },
             Sum6::V5(source) => Error::InvalidProtocol { source },

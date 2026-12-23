@@ -119,6 +119,9 @@ where
                 if info.extended && !advertised {
                     return Err(MalformedMessageError::ProtocolNotEnabled);
                 }
+                if info.options_without_path {
+                    return Err(MalformedMessageError::EmptyPath);
+                }
                 (
                     Message::Request(info.class),
                     PseudoHeaders::Request(request),
@@ -182,7 +185,6 @@ where
             else {
                 return Err(E::PseudoHeaderAfterField { line });
             };
-            let empty = value.is_empty();
             let indexing = if never {
                 FieldIndexing::Never
             } else {
@@ -200,7 +202,7 @@ where
                     }
                     ReadPseudoHeaderError::Duplicate { .. } => E::DuplicatePseudoHeader { line },
                     ReadPseudoHeaderError::InvalidValue { source, .. } => {
-                        P::invalid(source.into_sum(), empty)
+                        P::invalid(source.into_sum())
                     }
                 })?;
             if Counter::KEEP_PSEUDO {

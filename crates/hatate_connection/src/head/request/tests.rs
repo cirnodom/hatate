@@ -380,6 +380,58 @@ fn an_empty_path_is_malformed() {
 }
 
 #[test]
+fn an_empty_path_is_malformed_for_http_in_any_case() {
+    for scheme in ["http", "HTTP", "HTTPS"] {
+        let mut lines = replaced(":scheme", scheme);
+        lines.retain(|&(name, _)| name != ":path");
+        // The rule does not depend on the order of the fields.
+        for at in [0, lines.len()] {
+            let mut lines = lines.clone();
+            lines.insert(at, (":path", ""));
+            let error = malformed(&lines);
+            assert!(
+                matches!(error, MalformedMessageError::EmptyPath),
+                "{lines:?} {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_path_of_another_scheme_is_read() {
+    let head = decode(&[
+        (":method", "GET"),
+        (":scheme", "coap"),
+        (":authority", "example.com"),
+        (":path", ""),
+    ])
+    .unwrap();
+    let scheme = Scheme::new(Bytes::from_static(b"coap")).unwrap();
+    let expected = request_head(
+        Method::GET,
+        uri(scheme, Some(authority("example.com")), ""),
+        FieldSection::new(),
+    );
+    assert_eq!(head, expected);
+}
+
+#[test]
+fn an_options_request_with_an_empty_path_is_malformed_for_every_scheme() {
+    for scheme in ["https", "coap"] {
+        let error = malformed(&[
+            (":method", "OPTIONS"),
+            (":scheme", scheme),
+            (":authority", "example.com"),
+            (":path", ""),
+        ]);
+        assert!(
+            matches!(error, MalformedMessageError::EmptyPath),
+            "{scheme} {error:?}"
+        );
+    }
+}
+
+#[test]
 fn a_path_that_is_not_a_path_is_malformed() {
     for path in ["index.html", "/a b", "/a#b", "/%zz"] {
         let error = malformed(&replaced(":path", path));

@@ -28,7 +28,7 @@ use iku_semantics::{
     },
     host::{HostField, HostFieldError},
     status::StatusCode,
-    target::MissingAuthorityError,
+    target::{EmptyPathError, MissingAuthorityError},
 };
 use iku_uri::Authority;
 use nitori_driver::id::Numbered;
@@ -223,6 +223,15 @@ pub enum RequestHeadFromHeadersError {
         /// What is wrong with it.
         source: HostFieldError,
     },
+    /// `:path` is empty, and the scheme is `http` or `https`
+    /// ([RFC 9114 §4.3.1]).
+    ///
+    /// [RFC 9114 §4.3.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.1
+    #[snafu(display("the request has an empty path, and its scheme needs one"))]
+    EmptyPath {
+        /// The rule of the target.
+        source: EmptyPathError,
+    },
     /// The scheme requires an authority, and the headers have neither
     /// `:authority` nor a Host field with one ([RFC 9114 §4.3.1]).
     ///
@@ -296,6 +305,9 @@ impl TryFrom<Headers> for RequestHead {
             None
         };
         let control = request.into_control(host).map_err(|error| match error {
+            IntoRequestControlError::EmptyPath { source } => {
+                RequestHeadFromHeadersError::EmptyPath { source }
+            }
             IntoRequestControlError::MissingAuthority { source } => {
                 RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
             }

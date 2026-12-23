@@ -15,6 +15,7 @@ use iku_semantics::{
     },
     host::HostField,
     status::StatusCode,
+    target::TargetUriError,
 };
 use iku_semantics_extended_connect::{ExtendedConnect, IndexedExtendedConnect};
 use nitori_driver::nitori_hetero::sum::{Sum, Sum2, Sum3, Sum4};
@@ -112,9 +113,14 @@ pub fn into_request(headers: Headers) -> Result<RequestHead, RequestHeadFromHead
             } else {
                 None
             };
-            let control = request
-                .into_control(host)
-                .map_err(|source| RequestHeadFromHeadersError::SchemeWithoutAuthority { source })?;
+            let control = request.into_control(host).map_err(|error| match error {
+                TargetUriError::MissingAuthority { source } => {
+                    RequestHeadFromHeadersError::SchemeWithoutAuthority { source }
+                }
+                TargetUriError::EmptyPath { source } => {
+                    RequestHeadFromHeadersError::EmptyPath { source }
+                }
+            })?;
             Ok(RequestHead {
                 control: Sum4::V3(control),
                 fields,

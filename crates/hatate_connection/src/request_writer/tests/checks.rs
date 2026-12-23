@@ -307,6 +307,43 @@ fn request_to(
     }
 }
 
+/// A request without a path.
+fn pathless(method: Method, scheme: &'static [u8]) -> Headers {
+    Headers {
+        pseudo: PseudoHeaders::Request(RequestPseudoHeaders::Standard {
+            method: marked(method),
+            scheme: marked(Scheme::new(Bytes::from_static(scheme)).unwrap()),
+            authority: Some(marked(Authority::new(b"example.com").unwrap())),
+            path: marked(PathAndQuery::EMPTY),
+        }),
+        fields: fields(&[]),
+    }
+}
+
+#[test]
+fn an_empty_path_is_refused_for_http_and_for_options() {
+    let mut rig = Rig::new();
+    let mut open = rig.writer(Client);
+    for (method, scheme) in [
+        (Method::GET, &b"http"[..]),
+        (Method::GET, b"HTTPS"),
+        (Method::OPTIONS, b"https"),
+        (Method::OPTIONS, b"coap"),
+    ] {
+        refused!(
+            rig,
+            open,
+            pathless(method, scheme),
+            WriteRequestStreamError::Malformed {
+                source: MalformedMessageError::EmptyPath
+            }
+        );
+    }
+    rig.run(open.writer.write_headers(&pathless(Method::GET, b"coap")))
+        .unwrap();
+    assert!(!open.written().is_empty());
+}
+
 #[test]
 fn a_host_field_that_differs_from_the_authority_is_refused() {
     let mut rig = Rig::new();

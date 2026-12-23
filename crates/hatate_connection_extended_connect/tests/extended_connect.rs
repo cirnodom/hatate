@@ -597,6 +597,16 @@ fn malformed_extended_request_retains_the_exact_rule_or_qpack_line() {
         ),
         (
             &[
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"https"),
+                (b":authority", b"example.com"),
+                (b":path", b""),
+            ],
+            |error| matches!(error, MalformedMessageError::EmptyPath),
+        ),
+        (
+            &[
                 (b":method", b"GET"),
                 (b":scheme", b"https"),
                 (b":authority", b"example.com"),
@@ -628,6 +638,58 @@ fn malformed_extended_request_retains_the_exact_rule_or_qpack_line() {
         assert_eq!(raw.send.stopped(), Some(ErrorCode::H3_MESSAGE_ERROR));
         assert_eq!(observer.closed(), None);
     }
+}
+
+#[test]
+fn an_empty_path_is_for_other_schemes_than_http() {
+    let pathless = |scheme: &'static [u8]| {
+        let mut headers = extended(b"example.com");
+        let PseudoHeaders::Request(Sum2::V1(request)) = &mut headers.pseudo else {
+            unreachable!()
+        };
+        request.scheme = allow(Scheme::new(bytes::Bytes::from_static(scheme)).unwrap());
+        request.path = allow(PathAndQuery::EMPTY);
+        headers
+    };
+    let (client, server) = memory_layers();
+    let (mut client, ch) = share(ConnectionDriver::<Selected>::new(client, Role::Client));
+    let (mut server, sh) = share(ConnectionDriver::<Selected>::new(server, Role::Server));
+    let drivers = &mut [&mut client, &mut server];
+    drive(
+        drivers,
+        poll_fn(|_| {
+            if ch.peer_settings_received() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    );
+    let mut request = drive(drivers, ch.open_request()).unwrap();
+    for scheme in [&b"http"[..], b"HTTPS"] {
+        let refused = drive(drivers, request.send.write_headers(pathless(scheme)));
+        assert!(
+            matches!(
+                refused,
+                Err(WriteRequestStreamError::Malformed {
+                    source: MalformedMessageError::EmptyPath
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+    drive(drivers, request.send.write_headers(pathless(b"coap"))).unwrap();
+    let mut stream = drive(drivers, sh.accept_request()).unwrap();
+    let Some(RequestStreamFrame::Headers(headers)) = drive(
+        drivers,
+        stream.receive.next_frame::<RequestStreamFrame<_>>(),
+    )
+    .unwrap() else {
+        panic!("expected headers")
+    };
+    assert!(
+        matches!(&headers.pseudo, PseudoHeaders::Request(Sum2::V1(p)) if p.path.value.is_empty())
+    );
 }
 
 #[test]

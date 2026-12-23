@@ -40,6 +40,8 @@ pub struct RequestInfo<S: Storage> {
     pub(crate) class: MethodClass,
     pub(crate) explicit: Option<Authority<AuthorityData<S>>>,
     pub(crate) needs_authority: bool,
+    /// An OPTIONS request with an empty `:path`, which should have been `*`.
+    pub(crate) options_without_path: bool,
     pub(crate) extended: bool,
 }
 impl<S: Storage> RequestInfo<S> {
@@ -70,6 +72,7 @@ impl<S: Storage> RequestInfo<S> {
             class,
             explicit: explicit.map(|a| a.value.clone()),
             needs_authority,
+            options_without_path: crate::head::is_options_without_path(request),
             extended: false,
         }
     }
@@ -86,6 +89,7 @@ impl<S: Storage> RequestInfo<S> {
             },
             explicit: authority.cloned(),
             needs_authority: scheme.is_http_or_https(),
+            options_without_path: false,
             extended: true,
         }
     }
@@ -123,7 +127,7 @@ pub trait ReadRequest<S: Storage> {
         fields: PseudoHeaderCollector<Self::Fields, S>,
     ) -> Result<ResponsePseudoHeaders, MalformedMessageError>;
     /// Preserve the domain error for a rejected field.
-    fn invalid(error: ValueErrors<Self::Fields, S>, empty: bool) -> MalformedMessageError;
+    fn invalid(error: ValueErrors<Self::Fields, S>) -> MalformedMessageError;
 }
 impl<S: Storage> ReadRequest<S> for Http {
     type Fields = <Part as PseudoHeadersPart>::Fields;
@@ -148,13 +152,12 @@ impl<S: Storage> ReadRequest<S> for Http {
     ) -> Result<ResponsePseudoHeaders, MalformedMessageError> {
         Part::response(fields).map_err(|_| MalformedMessageError::MissingStatus)
     }
-    fn invalid(error: ValueErrors<Self::Fields, S>, empty: bool) -> MalformedMessageError {
+    fn invalid(error: ValueErrors<Self::Fields, S>) -> MalformedMessageError {
         use MalformedMessageError as E;
         match error {
             Sum5::V0(source) => E::InvalidMethod { source },
             Sum5::V1(source) => E::InvalidScheme { source },
             Sum5::V2(source) => E::InvalidAuthority { source },
-            Sum5::V3(_) if empty => E::EmptyPath,
             Sum5::V3(source) => E::InvalidPath { source },
             Sum5::V4(source) => E::InvalidStatus { source },
             Sum5::Next(rest) => match rest {},
