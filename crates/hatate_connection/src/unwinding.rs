@@ -12,7 +12,7 @@ use core::fmt;
 #[must_use = "the panic goes on only when it is resumed"]
 pub struct Panic(
     #[cfg(feature = "std")] Payload,
-    #[cfg(not(feature = "std"))] core::convert::Infallible,
+    #[cfg(not(feature = "std"))] !,
 );
 
 #[cfg(feature = "std")]
