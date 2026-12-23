@@ -10,6 +10,7 @@ use core::{
 };
 use hatate_connection::{
     ConnectionHandle, ConnectionLoan, LayerOf, SharedConnection, StreamShareOf,
+    driver_declarations::Wakes,
     quic::{
         self, AbortReading, BidirectionalStream, Committed, Metadata, PeerResetCode, PeerStopCode,
         QuicLayer, ReceiveStream, ResetStreamAt, SendStream, SharedRead, SharedWrite, StreamId,
@@ -143,19 +144,24 @@ impl<E> End<E> {
             waiting: None,
         }
     }
-    fn observe<R>(&mut self, cx: &Context<'_>, result: Poll<R>) -> Poll<R> {
+    fn observe<R>(&mut self, cx: &Context<'_>, result: Poll<R>, wakes: &mut Wakes) -> Poll<R> {
         match result {
             Poll::Pending => match &mut self.waiting {
-                Some(w) => w.clone_from(cx.waker()),
+                Some(w) => wakes.replace(w, cx.waker()),
                 None => self.waiting = Some(cx.waker().clone()),
             },
-            Poll::Ready(_) => self.waiting = None,
+            Poll::Ready(_) => self.waits_no_more(wakes),
         }
         result
     }
-    fn wake(&mut self) {
+    fn waits_no_more(&mut self, wakes: &mut Wakes) {
         if let Some(w) = self.waiting.take() {
-            w.wake();
+            wakes.discard(w);
+        }
+    }
+    fn wake(&mut self, wakes: &mut Wakes) {
+        if let Some(w) = self.waiting.take() {
+            wakes.wake(w);
         }
     }
 }
@@ -179,14 +185,16 @@ pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
     shared_send: Option<StreamId>,
     driver: Option<Waker>,
     detached: confirmed::Detached<SharedWrite<Y, R>>,
+    wakes: Wakes,
 }
 
 impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(wakes: impl Fn() -> Wakes) -> Self {
         Self {
+            wakes: wakes(),
             reads: BTreeMap::new(),
             writes: BTreeMap::new(),
-            until_end: Waiters::default(),
+            until_end: Waiters::new(wakes()),
             shared_send: None,
             driver: None,
             detached: Default::default(),
@@ -194,9 +202,36 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
     }
     fn shared_unidirectional(&mut self, stream: StreamId) {
         self.shared_send.get_or_insert(stream);
+        self.wake_driver();
+    }
+
+    fn wake_driver(&mut self) {
         if let Some(driver) = self.driver.take() {
-            driver.wake();
+            self.wakes.wake(driver);
         }
+    }
+
+    pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
+        wakes.collect(&mut self.wakes);
+        wakes.collect(self.until_end.wakes_mut());
+    }
+
+    /// Forgets the receiving end of `stream`. Whether it was live.
+    fn remove_read(&mut self, stream: StreamId) -> bool {
+        let Some(slot) = self.reads.remove(&stream) else {
+            return false;
+        };
+        if let Some(mut end) = slot {
+            end.waits_no_more(&mut self.wakes);
+        }
+        true
+    }
+
+    /// Takes the sending end of `stream` out, which no task waits on then.
+    fn remove_write(&mut self, stream: StreamId) -> Option<Sending<SharedWrite<Y, R>>> {
+        let mut sending = self.writes.remove(&stream)??;
+        sending.end.waits_no_more(&mut self.wakes);
+        Some(sending)
     }
 
     /// Return the offending stream to the connection on a shared send
@@ -217,14 +252,14 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         // Until establishment only locally opened bidirectional streams
         // can have a live read half. None has polled the transport yet.
         for end in self.reads.values_mut().flatten() {
-            end.wake();
+            end.wake(&mut self.wakes);
         }
     }
     pub(crate) fn end(&mut self) {
         self.detached.end();
         for mut end in core::mem::take(&mut self.reads).into_values().flatten() {
             end.quic.abort_reading(WT_SESSION_GONE);
-            end.wake();
+            end.wake(&mut self.wakes);
         }
         for Sending {
             mut end,
@@ -232,7 +267,7 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         } in core::mem::take(&mut self.writes).into_values().flatten()
         {
             let _ = end.quic.reset_stream_at(WT_SESSION_GONE, head);
-            end.wake();
+            end.wake(&mut self.wakes);
         }
         self.until_end.wake();
     }
@@ -426,7 +461,7 @@ impl<S: WebTransportConnection> Receive<S> {
         }
         let id = self.id();
         self.streams.on(|b| {
-            if b.live.reads.remove(&id).is_some() {
+            if b.live.remove_read(id) {
                 self.io.stop_sending(code.http_code());
             }
             self.phase = ReadPhase::End;
@@ -594,7 +629,7 @@ impl<S: WebTransportConnection> Drop for Confirmation<'_, S> {
                 b.live.writes.get_mut(&self.id).and_then(Option::as_mut)
             {
                 // This future borrows the only WT writer exclusively.
-                end.waiting = None;
+                end.waits_no_more(&mut b.live.wakes);
             } else {
                 b.live.until_end.forget(Some(key));
             }
@@ -647,10 +682,10 @@ impl<S: WebTransportConnection> Send<S> {
                     if let Some(Sending { end, .. }) =
                         b.live.writes.get_mut(&id).and_then(Option::as_mut)
                     {
-                        let status = end.observe(cx, status);
+                        let status = end.observe(cx, status, &mut b.live.wakes);
                         if status.is_ready() {
                             waiting.key.take();
-                            b.live.writes.remove(&id);
+                            b.live.remove_write(id);
                         } else {
                             waiting.key.arm();
                         }
@@ -722,7 +757,7 @@ impl<S: WebTransportConnection> Send<S> {
                 if let Some(Sending { end, .. }) =
                     b.live.writes.get_mut(&id).and_then(Option::as_mut)
                 {
-                    end.waiting = None;
+                    end.waits_no_more(&mut b.live.wakes);
                 }
                 self.phase = SendPhase::Finished;
                 Ok(())
@@ -752,7 +787,7 @@ impl<S: WebTransportConnection> Send<S> {
                 self.io
                     .reset_stream_at(code.http_code(), reliable)
                     .map_err(|source| ResetError::Stream { source })?;
-                b.live.writes.remove(&id);
+                b.live.remove_write(id);
                 self.phase = SendPhase::Reset;
                 Ok(())
             })
@@ -798,7 +833,7 @@ impl<S: WebTransportConnection> Drop for Send<S> {
                     if let Some(Sending {
                         mut end,
                         header_len: head,
-                    }) = b.live.writes.remove(&id).flatten()
+                    }) = b.live.remove_write(id)
                     {
                         let _ = end
                             .quic
@@ -808,17 +843,16 @@ impl<S: WebTransportConnection> Drop for Send<S> {
             }
             SendPhase::Finished => {
                 let id = self.id();
-                let next = self.streams.on(|b| {
-                    let Sending {
+                let _ = self.streams.on(|b| {
+                    if let Some(Sending {
                         end,
                         header_len: head,
-                    } = b.live.writes.remove(&id)??;
-                    b.live.detached.push(id, end.quic, head);
-                    b.live.driver.take()
+                    }) = b.live.remove_write(id)
+                    {
+                        b.live.detached.push(id, end.quic, head);
+                        b.live.wake_driver();
+                    }
                 });
-                if let Ok(Some(w)) = next {
-                    w.wake();
-                }
             }
             SendPhase::Reset => {}
         }

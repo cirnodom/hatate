@@ -4,6 +4,7 @@ use alloc::collections::{BTreeSet, VecDeque};
 use core::task::{Poll, Waker};
 
 use hatate_connection::{
+    driver_declarations::Wakes,
     protocol::streams::{Receive, StreamExtension},
     quic::{
         BidirectionalStream, Metadata, QuicLayer, ReceiveStream, ResetStreamAt, ResetStreamAtLayer,
@@ -107,10 +108,10 @@ pub(crate) struct IncomingQueue<Q> {
 }
 
 impl<Q> IncomingQueue<Q> {
-    fn new() -> Self {
+    fn new(wakes: Wakes) -> Self {
         Self {
             queue: VecDeque::new(),
-            tasks: Waiters::default(),
+            tasks: Waiters::new(wakes),
         }
     }
     pub(crate) fn accept(
@@ -148,16 +149,24 @@ pub(crate) struct SessionStreams<Y: WtLayer<R>, R> {
 }
 
 impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
-    pub(crate) fn new(early: crate::EarlyStreams) -> Self {
+    /// `wakes` gives each part of this its place for the wakers it is done
+    /// with.
+    pub(crate) fn new(early: crate::EarlyStreams, wakes: impl Fn() -> Wakes) -> Self {
         Self {
             delivered: Default::default(),
             early: VecDeque::new(),
             limit: early.limit,
             prefer_declared: early.prefer_declared,
-            live: crate::streams::ActiveStreams::new(),
-            uni: IncomingQueue::new(),
-            bi: IncomingQueue::new(),
+            live: crate::streams::ActiveStreams::new(&wakes),
+            uni: IncomingQueue::new(wakes()),
+            bi: IncomingQueue::new(wakes()),
         }
+    }
+    /// Moves the wakers that the parts of this are done with into `wakes`.
+    pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
+        wakes.collect(self.uni.tasks.wakes_mut());
+        wakes.collect(self.bi.tasks.wakes_mut());
+        self.live.give_wakes(wakes);
     }
     fn ready(&mut self, s: Arrived<Y>) {
         match s {

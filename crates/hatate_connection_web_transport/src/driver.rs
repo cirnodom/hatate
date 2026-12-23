@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf, StreamShareOf,
     driver_declarations::{
-        Closing, Connection, ConnectionStart, Incoming, NotRequest, StreamReady,
+        Closing, Connection, ConnectionStart, Incoming, NotRequest, StreamReady, Wakes,
     },
     error::ConnectionError,
     protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
@@ -65,7 +65,7 @@ where
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
     ) -> Self {
-        Self::new(start.layer_clone(), *early)
+        Self::new(start.layer_clone(), *early, || start.wakes())
     }
 }
 
@@ -135,6 +135,10 @@ where
         {
             driver.with_part_kept_mut::<crate::Part, _>(|remains| remains.released(stream, side));
         }
+    }
+
+    fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
+        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.give_wakes(wakes));
     }
 }
 

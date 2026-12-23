@@ -14,7 +14,7 @@ impl Wake for Task {
 }
 
 fn check_layout(waiters: &Waiters, active: usize) {
-    match (&waiters.0, active) {
+    match (&waiters.tasks, active) {
         (Tasks::Empty, 0) | (Tasks::One(_, _), 1) => {}
         (Tasks::Many(tasks), n) if n >= 2 => assert_eq!(tasks.len(), n),
         _ => panic!("stored waiters don't match {active} live registrations"),

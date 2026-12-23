@@ -31,7 +31,7 @@ impl<S: WebTransportConnection> Reading<'_, S> {
     }
 
     fn completed(&mut self) {
-        let _ = self.session.on(|b| b.live.reads.remove(&self.stream));
+        let _ = self.session.on(|b| b.live.remove_read(self.stream));
         self.end = None;
     }
 }
@@ -66,7 +66,7 @@ impl<S: WebTransportConnection> Receive<S> {
                 return Poll::Ready(None);
             };
             if !established && let Some(end) = slot {
-                return end.observe(cx, Poll::Pending);
+                return end.observe(cx, Poll::Pending, &mut book.live.wakes);
             }
             Poll::Ready(slot.take())
         });
@@ -86,7 +86,8 @@ impl<S: WebTransportConnection> Receive<S> {
         };
         let result = operation(&mut self.io, cx);
         let result = match &mut reading.end {
-            Some(item) => item.observe(cx, result),
+            // Outside the connection: a waker can be dropped at once.
+            Some(item) => item.observe(cx, result, &mut Wakes::default()),
             None => result,
         };
         match &result {
@@ -175,7 +176,7 @@ impl<S: WebTransportConnection> Send<S> {
         };
         let result = operation(&mut self.io, cx);
         let result = match &mut lent.end {
-            Some(Sending { end, .. }) => end.observe(cx, result),
+            Some(Sending { end, .. }) => end.observe(cx, result, &mut Wakes::default()),
             None => result,
         };
         // Even if termination interleaved, a Ready value belongs to the

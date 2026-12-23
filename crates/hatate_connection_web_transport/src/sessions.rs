@@ -1,7 +1,9 @@
 //! The session of a connection, as the driver part of WebTransport keeps it
 //! on the connection node ([`WebTransportSessions`]) and outside the tree
 //! once ended ([`WebTransportSessionsRemains`]).
-use hatate_connection::{RemainsOfPart, protocol::StreamSide, quic::StreamId};
+use hatate_connection::{
+    RemainsOfPart, driver_declarations::Wakes, protocol::StreamSide, quic::StreamId,
+};
 use iku_semantics::status::{StatusClass, StatusCode};
 use nitori_driver::{driver::ExternalAuthority, id::Numbered};
 
@@ -145,11 +147,11 @@ fn apply_released(slot: &mut Option<KeptSession>, stream: StreamId, side: Stream
 
 impl<Y: WtLayer<R>, R> WebTransportSessions<Y, R> {
     /// No session.
-    pub(crate) fn new(layer: Y, early: crate::EarlyStreams) -> Self {
+    pub(crate) fn new(layer: Y, early: crate::EarlyStreams, wakes: impl Fn() -> Wakes) -> Self {
         Self {
             session: None,
             layer,
-            streams: SessionStreams::new(early),
+            streams: SessionStreams::new(early, wakes),
         }
     }
 
