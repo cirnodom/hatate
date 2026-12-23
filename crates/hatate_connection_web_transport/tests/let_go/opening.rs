@@ -14,15 +14,17 @@ use hatate_connection::{SharedConnection as _, SharedConnectionDriver, quic::Qui
 use hatate_connection_web_transport::{OpenError, StreamAccessError};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
-use nitori_io::ReadChunkHostExt as _;
+use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
 use sakuya_var_int::VarInt;
 
 use super::{
     BORROW, GONE, WOKEN,
-    common::{EstablishedPair, poll},
+    common::{EstablishedPair, Shared, Wt, poll},
     quic::start,
     reset, wait,
 };
+
+type Sending = hatate_connection_web_transport::Send<Shared<Wt>>;
 
 /// Does once what the test asks for, when it is woken.
 struct Does;
@@ -167,4 +169,81 @@ fn is_ended<T, L, H, P>(opened: Poll<Result<T, OpenError<L, H, P>>>) -> bool {
             source: StreamAccessError::Ended { .. }
         }))
     )
+}
+
+/// The driver ends the streams one after the other. A task that the end of
+/// the first one wakes writes to the second, which the application ended while
+/// its header was not whole.
+#[test]
+fn a_write_after_the_end_of_a_stream_does_not_go_before_that_end() {
+    for finishes in [true, false] {
+        let end = |send: &mut Sending| {
+            if finishes {
+                send.finish().unwrap();
+            } else {
+                send.reset_at(StreamErrorCode::new(2), VarInt::ZERO)
+                    .unwrap();
+            }
+        };
+        let pair = EstablishedPair::new();
+        let streams = pair.client_session.share();
+        let open = || {
+            let Poll::Ready(Ok(send)) = poll(pin!(streams.open_unidirectional())) else {
+                panic!("the peer allows the stream");
+            };
+            (send, pair.server.layer.accept_unidirectional().unwrap())
+        };
+        let (mut whole, _peer) = open();
+        end(&mut whole);
+        let refused = format!("{:?}", poll(pin!(whole.write_all_unpin(&b"late"[..], ()))));
+        assert!(refused.starts_with("Ready(Err("), "{refused}");
+
+        pair.client.layer.limit_next_write(1);
+        let (mut first, first_peer) = open();
+        pair.client.layer.limit_next_write(1);
+        let (mut second, second_peer) = open();
+        first
+            .reset_at(StreamErrorCode::new(1), VarInt::ZERO)
+            .unwrap();
+        end(&mut second);
+
+        let second = Rc::new(RefCell::new(second));
+        let written = Rc::new(RefCell::new(None));
+        let mut reading = first_peer.clone();
+        let mut reading = Box::pin(async move {
+            while let Ok(Some(_)) = reading.read_chunk_unpin(NonZeroUsize::MIN).await {}
+        });
+        let write = {
+            let (second, written) = (second.clone(), written.clone());
+            move || {
+                let mut second = second.borrow_mut();
+                let late = poll(pin!(second.write_all_unpin(&b"late"[..], ())));
+                *written.borrow_mut() = Some(format!("{late:?}"));
+            }
+        };
+        let waker = Waker::from(Arc::new(Does));
+        assert!(
+            reading
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        // The rest of the header wakes the reader as well, while the driver
+        // has the connection. It reads on, and writes at the reset.
+        WHAT.set(Some(Box::new(move || {
+            WHAT.set(Some(Box::new(write)));
+            let cx = &mut Context::from_waker(&waker);
+            assert!(reading.as_mut().poll(cx).is_pending());
+        })));
+        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+        first_peer.grant_write(100);
+        second_peer.grant_write(100);
+        assert!(poll(pin!(&mut driver)).is_pending());
+
+        assert_eq!(second_peer.read_available(), [0x40, 0x54, 0]);
+        assert_eq!(written.take(), Some(refused));
+        assert_eq!(second_peer.finished(), finishes);
+        let code = (!finishes).then(|| StreamErrorCode::new(2).http_code());
+        assert_eq!(second_peer.reset_code(), code);
+    }
 }

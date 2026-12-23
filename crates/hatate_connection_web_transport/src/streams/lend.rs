@@ -134,6 +134,7 @@ impl<S: WebTransportConnection> Writing<'_, S> {
         if let Some(Sending {
             mut end,
             header_len: head,
+            ..
         }) = self.end.take()
         {
             // The session ended while this direction was lent. QUIC has
@@ -191,6 +192,10 @@ impl<S: WebTransportConnection> Send<S> {
             stream,
             end: held,
         };
+        // Outside the connection: the layer can wake a task at once.
+        if let Some(ending) = lent.end.as_mut().and_then(|held| held.ending.take()) {
+            ending.end(&mut self.io);
+        }
         let result = operation(&mut self.io, cx);
         let result = match &mut lent.end {
             Some(Sending { end, .. }) => end.observe(cx, result, &mut Wakes::default()),

@@ -153,6 +153,10 @@ impl<E> End<E> {
 struct Sending<W> {
     end: End<W>,
     header_len: VarInt,
+    /// The end asked for before the header was whole, which now is. The driver
+    /// carries it out once nothing borrows the connection. A write that comes
+    /// before carries it out itself, or its data would go before the end.
+    ending: Option<heading::Ending>,
 }
 
 /// The session's copies of the live QUIC ends. A copy interrupts a
@@ -238,14 +242,16 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             self.driver = Some(cx.waker().clone())
         }
         self.headings.poll(cx, |id, heading| {
-            if let Some(Sending { end, .. }) = self.writes.get_mut(&id).and_then(Option::as_mut) {
-                end.wake(&mut self.wakes);
+            let ending = heading.ending();
+            if let Some(sending) = self.writes.get_mut(&id).and_then(Option::as_mut) {
+                sending.ending = ending.as_ref().map(|(_, ending)| *ending);
+                sending.end.wake(&mut self.wakes);
             }
             // The end comes after this turn: the observer only waits for it.
             if let Some(observer) = heading.observer() {
                 self.detached.push(id, observer);
             }
-            if let Some((writer, ending)) = heading.ending() {
+            if let Some((writer, ending)) = ending {
                 self.given_up.end_write(writer, ending);
                 self.wakes.note_later();
             }
@@ -407,6 +413,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             Some(Sending {
                 end: End::new(io.clone()),
                 header_len: head,
+                ending: None,
             }),
         );
         Send {

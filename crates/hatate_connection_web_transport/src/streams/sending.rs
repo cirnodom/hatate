@@ -366,6 +366,7 @@ impl<S: WebTransportConnection> Drop for Send<S> {
                 if let Ok(Some(Sending {
                     mut end,
                     header_len: head,
+                    ..
                 })) = self.streams.on(|b| b.live.remove_write(id))
                 {
                     let _ = end
@@ -384,6 +385,7 @@ impl<S: WebTransportConnection> Drop for Send<S> {
                     if let Some(Sending {
                         end,
                         header_len: head,
+                        ..
                     }) = b.live.remove_write(id)
                     {
                         b.live

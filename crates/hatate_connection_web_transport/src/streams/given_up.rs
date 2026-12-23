@@ -115,6 +115,7 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             let Some(Sending {
                 mut end,
                 header_len: head,
+                ..
             }) = sending
             else {
                 continue;
