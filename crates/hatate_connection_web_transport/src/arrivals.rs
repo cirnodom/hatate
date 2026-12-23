@@ -192,7 +192,7 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
     ) {
         match state {
             SessionState::Established => return self.ready(s),
-            SessionState::Rejected if !eligible => return s.reject(WT_SESSION_GONE),
+            SessionState::Rejected if !eligible => return self.live.reject(s, WT_SESSION_GONE),
             _ => {}
         }
         let associated = if pending {
@@ -205,9 +205,9 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
                 && state == SessionState::Declared
                 && let Some(older) = self.early.pop_front()
             {
-                older.reject(WT_BUFFERED_STREAM_REJECTED);
+                self.live.reject(older, WT_BUFFERED_STREAM_REJECTED);
             } else {
-                return s.reject(WT_BUFFERED_STREAM_REJECTED);
+                return self.live.reject(s, WT_BUFFERED_STREAM_REJECTED);
             }
         }
         if state == SessionState::Declared {
@@ -228,7 +228,7 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
             } else if claim {
                 self.hold(s);
             } else {
-                s.reject(WT_SESSION_GONE);
+                self.live.reject(s, WT_SESSION_GONE);
             }
         }
     }
@@ -254,10 +254,10 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
     }
     fn end_active(&mut self) {
         for s in self.uni.queue.drain(..) {
-            Arrived::<Y>::Uni(s).reject(WT_SESSION_GONE);
+            self.live.reject(Arrived::Uni(s), WT_SESSION_GONE);
         }
         for stream in self.bi.queue.drain(..) {
-            Arrived::<Y>::Bi(stream).reject(WT_SESSION_GONE);
+            self.live.reject(Arrived::Bi(stream), WT_SESSION_GONE);
         }
         self.live.end();
         self.uni.tasks.wake();
@@ -268,7 +268,7 @@ impl<Y: WtLayer<R>, R> SessionStreams<Y, R> {
 impl<Y: WtLayer<R>, R> Drop for SessionStreams<Y, R> {
     fn drop(&mut self) {
         for s in self.early.drain(..) {
-            s.reject(WT_SESSION_GONE);
+            self.live.reject(s, WT_SESSION_GONE);
         }
         self.end_active();
     }

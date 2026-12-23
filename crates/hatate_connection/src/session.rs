@@ -652,10 +652,11 @@ impl<T: ConnectionComposition, Q: Composition> CallKind<Q, Connection<T>> for Cl
     }
 }
 
-/// Ends the connection and records how: when the layer ends on its own
-/// ([RFC 9001 §4.6.2]), or, with the code of the failure or of the
-/// application's close that is recorded, by closing the layer. A layer that has ended cannot be closed: it ended
-/// the connection first, whatever failure is recorded.
+/// Records how the connection ends: when the layer ends on its own
+/// ([RFC 9001 §4.6.2]), or with the failure or the application's close that is
+/// recorded. The driver then closes the layer with the code of either, once
+/// nothing borrows the connection. A layer that has ended cannot be closed: it
+/// ended the connection first, whatever failure is recorded.
 ///
 /// [RFC 9001 §4.6.2]: https://www.rfc-editor.org/rfc/rfc9001.html#section-4.6.2
 #[call]
@@ -673,19 +674,13 @@ pub async fn closer<
     let mut ended = pin!(layer.ended());
     poll_fn(|cx| {
         host.with(|mut view| {
-            let list_pat![quic, closing] = view.needs();
+            let list_pat![_, closing] = view.needs();
             let end = match ended.as_mut().poll(cx) {
                 Poll::Ready(end) => ConnectionEnd::LayerEnded { end },
                 Poll::Pending => match closing.poll_reason(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(CloseReason::Failure(error)) => {
-                        quic.layer.close(error.code());
-                        ConnectionEnd::Failed { error }
-                    }
-                    Poll::Ready(CloseReason::Application(code)) => {
-                        quic.layer.close(code);
-                        ConnectionEnd::Closed { code }
-                    }
+                    Poll::Ready(CloseReason::Failure(error)) => ConnectionEnd::Failed { error },
+                    Poll::Ready(CloseReason::Application(code)) => ConnectionEnd::Closed { code },
                 },
             };
             closing.end = Some(end);

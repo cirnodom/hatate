@@ -15,7 +15,7 @@ use crate::{
     ConnectionComposition, LayerOf,
     error::ConnectionEnd,
     protocol::{FindPartKept, PartKeeps, PartListKeeps, TrackRequestStreams},
-    quic::QuicLayer as _,
+    quic::QuicLayer,
     state::PeerSummary,
     wakes::Wakes,
 };
@@ -47,17 +47,40 @@ pub(super) enum Tree<T: ConnectionComposition> {
 }
 
 /// What an operation leaves for when nothing borrows the connection: dropping
-/// it does that. The layer is closed, the tree that ended is dropped, and the
-/// tasks that wait are woken; each may run code of the application, whose
-/// handles borrow the connection.
+/// it does that. The parts act on their streams, the layer is closed, the tree
+/// that ended is dropped, and the tasks that wait are woken; each may run code
+/// of the application, whose handles borrow the connection.
 pub(crate) struct Released<T: ConnectionComposition> {
-    layer: Option<LayerOf<T::Choices>>,
     // Dropped in this order.
+    _parts: PartsLater<T>,
+    _kept: Kept<T>,
+}
+
+/// What the connection keeps of that until the operation is over. The parts
+/// keep theirs themselves.
+pub(super) struct Kept<T: ConnectionComposition> {
+    // Dropped in this order.
+    layer: Option<Closed<LayerOf<T::Choices>>>,
     tree: Option<Driver<T::Driver>>,
     pub(super) wakes: Wakes,
 }
 
-impl<T: ConnectionComposition> Released<T> {
+type PartsLater<T> = <<T as ConnectionComposition>::Protocol as TrackRequestStreams<T>>::Later;
+
+/// A layer to close with a code, which dropping this does: the tasks that wait
+/// in the layer are woken there and then.
+struct Closed<Y: QuicLayer> {
+    layer: Y,
+    code: ErrorCode,
+}
+
+impl<Y: QuicLayer> Drop for Closed<Y> {
+    fn drop(&mut self) {
+        self.layer.close(self.code);
+    }
+}
+
+impl<T: ConnectionComposition> Kept<T> {
     pub(super) const fn new(wakes: Wakes) -> Self {
         Self {
             layer: None,
@@ -74,14 +97,6 @@ impl<T: ConnectionComposition> Released<T> {
             layer: self.layer.take(),
             tree: self.tree.take(),
             wakes,
-        }
-    }
-}
-
-impl<T: ConnectionComposition> Drop for Released<T> {
-    fn drop(&mut self) {
-        if let Some(layer) = self.layer.take() {
-            layer.close(ErrorCode::H3_INTERNAL_ERROR);
         }
     }
 }
@@ -245,6 +260,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// connection any more.
     pub(crate) fn leave(&mut self) -> Released<T> {
         self.released.wakes.set_driving(false);
+        let mut parts = PartsLater::<T>::default();
         // An operation inside this one may have ended it, also by unwinding.
         if self.entered && self.released.wakes.take_any() {
             let mut wakes = Wakes::default();
@@ -257,10 +273,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             });
             if Self::TRACKS {
                 <T::Protocol as TrackRequestStreams<T>>::collect_wakes(self, &mut wakes);
+                self.parts_later = true;
             }
             self.released.wakes.collect(&mut wakes);
         }
-        self.over()
+        // While there is a hold, the parts keep it.
+        if self.entered && self.held == 0 && mem::take(&mut self.parts_later) {
+            <T::Protocol as TrackRequestStreams<T>>::collect_later(self, &mut parts);
+        }
+        Released {
+            _parts: parts,
+            _kept: self.over(),
+        }
     }
 
     /// Ends an operation that unwinds through the borrow of the connection.
@@ -279,16 +303,19 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if !self.unwound {
             return self.leave();
         }
-        self.over()
+        Released {
+            _parts: Default::default(),
+            _kept: self.over(),
+        }
     }
 
     /// Notes that no operation runs, and gives what is to be done now.
-    fn over(&mut self) -> Released<T> {
+    fn over(&mut self) -> Kept<T> {
         self.entered = false;
         if self.held == 0 {
             self.released.take()
         } else {
-            Released::new(Wakes::default())
+            Kept::new(Wakes::default())
         }
     }
 
@@ -334,11 +361,11 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         }
     }
 
-    /// Has the layer closed with H3_INTERNAL_ERROR once nothing borrows the
-    /// connection.
-    pub(super) fn close_layer(&mut self) {
+    /// Has the layer closed with `code` once nothing borrows the connection.
+    /// Only the first call has an effect.
+    pub(super) fn close_layer(&mut self, code: ErrorCode) {
         if let Some(layer) = self.layer.take() {
-            self.released.layer = Some(layer);
+            self.released.layer = Some(Closed { layer, code });
         }
     }
 
@@ -349,7 +376,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if matches!(self.tree, Tree::Ended(_)) {
             return;
         }
-        self.close_layer();
+        self.close_layer(ErrorCode::H3_INTERNAL_ERROR);
         self.settle(EndedOutside::panicked());
     }
 

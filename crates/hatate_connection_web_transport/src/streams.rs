@@ -32,7 +32,9 @@ use crate::{
     connection::lend_sessions,
 };
 mod confirmed;
+pub(crate) mod given_up;
 mod lend;
+use given_up::GivenUp;
 pub(crate) mod opening;
 mod shared;
 type Layer<S> = LayerOf<<S as SharedConnection>::Choices>;
@@ -185,12 +187,14 @@ pub(crate) struct ActiveStreams<Y: WtLayer<R>, R> {
     shared_send: Option<StreamId>,
     driver: Option<Waker>,
     detached: confirmed::Detached<SharedWrite<Y, R>>,
+    given_up: GivenUp<Y, R>,
     wakes: Wakes,
 }
 
 impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
     pub(crate) fn new(wakes: impl Fn() -> Wakes) -> Self {
         Self {
+            given_up: GivenUp::default(),
             wakes: wakes(),
             reads: BTreeMap::new(),
             writes: BTreeMap::new(),
@@ -254,22 +258,6 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         for end in self.reads.values_mut().flatten() {
             end.wake(&mut self.wakes);
         }
-    }
-    pub(crate) fn end(&mut self) {
-        self.detached.end();
-        for mut end in core::mem::take(&mut self.reads).into_values().flatten() {
-            end.quic.abort_reading(WT_SESSION_GONE);
-            end.wake(&mut self.wakes);
-        }
-        for Sending {
-            mut end,
-            header_len: head,
-        } in core::mem::take(&mut self.writes).into_values().flatten()
-        {
-            let _ = end.quic.reset_stream_at(WT_SESSION_GONE, head);
-            end.wake(&mut self.wakes);
-        }
-        self.until_end.wake();
     }
 }
 
@@ -416,6 +404,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             io,
             head,
             phase: SendPhase::Open,
+            awaited: false,
         }
     }
 }
@@ -460,12 +449,13 @@ impl<S: WebTransportConnection> Receive<S> {
             return Ok(());
         }
         let id = self.id();
-        self.streams.on(|b| {
-            if b.live.remove_read(id) {
-                self.io.stop_sending(code.http_code());
-            }
-            self.phase = ReadPhase::End;
-        })
+        let live = self.streams.on(|b| b.live.remove_read(id))?;
+        self.phase = ReadPhase::End;
+        if live {
+            // Outside the connection: the layer can wake a task at once.
+            self.io.stop_sending(code.http_code());
+        }
+        Ok(())
     }
 }
 
@@ -645,6 +635,8 @@ pub struct Send<S: WebTransportConnection> {
     io: Writer<S>,
     head: VarInt,
     phase: SendPhase,
+    /// Whether the layer can have the waker of a wait for the acknowledgement.
+    awaited: bool,
 }
 
 impl<S: WebTransportConnection> Unpin for Send<S> {}
@@ -676,49 +668,41 @@ impl<S: WebTransportConnection> Send<S> {
             key: Registration::new(&mut ticket),
         };
         let observed = poll_fn(|cx| {
-            self.streams
-                .on(|b| {
-                    let status = self.io.poll_committed(cx);
-                    if let Some(Sending { end, .. }) =
-                        b.live.writes.get_mut(&id).and_then(Option::as_mut)
-                    {
-                        let status = end.observe(cx, status, &mut b.live.wakes);
-                        if status.is_ready() {
-                            waiting.key.take();
-                            b.live.remove_write(id);
-                        } else {
-                            waiting.key.arm();
-                        }
-                        status.map_err(|source| AwaitCommitError::Stream { source })
+            // Outside the connection: a waker can be dropped at once.
+            let status = self.io.poll_committed(cx);
+            self.awaited = status.is_pending();
+            let ready = if status.is_ready() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            };
+            let live = self.streams.on(|b| {
+                if let Some(Sending { end, .. }) =
+                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
+                {
+                    if end.observe(cx, ready, &mut b.live.wakes).is_ready() {
+                        waiting.key.take();
+                        b.live.remove_write(id);
                     } else {
-                        // An explicit reset needs no session-owned QUIC endpoint.
-                        match status {
-                            Poll::Ready(result) => {
-                                b.live.until_end.forget(waiting.key.take());
-                                Poll::Ready(
-                                    result.map_err(|source| AwaitCommitError::Stream { source }),
-                                )
-                            }
-                            Poll::Pending => {
-                                b.live.until_end.wait(&mut waiting.key, cx.waker());
-                                Poll::Pending
-                            }
-                        }
+                        waiting.key.arm();
                     }
-                })
-                .unwrap_or_else(|_| {
-                    // Retain a completed result if the session ended before the
-                    // task got scheduled. A different end cannot confirm a FIN.
-                    match self
-                        .io
-                        .poll_committed(&mut Context::from_waker(Waker::noop()))
-                    {
-                        Poll::Ready(Ok(observed)) => Poll::Ready(Ok(observed)),
-                        _ => Poll::Ready(Err(AwaitCommitError::Ended {
-                            source: StreamsEndedError,
-                        })),
-                    }
-                })
+                } else if ready.is_ready() {
+                    // An explicit reset needs no session-owned QUIC endpoint.
+                    b.live.until_end.forget(waiting.key.take());
+                } else {
+                    b.live.until_end.wait(&mut waiting.key, cx.waker());
+                }
+            });
+            match (status, live) {
+                // Retain a completed result if the session ended before the
+                // task got scheduled. A different end cannot confirm a FIN.
+                (Poll::Ready(Ok(observed)), _) => Poll::Ready(Ok(observed)),
+                (_, Err(source)) => Poll::Ready(Err(AwaitCommitError::Ended { source })),
+                (Poll::Ready(Err(source)), Ok(())) => {
+                    Poll::Ready(Err(AwaitCommitError::Stream { source }))
+                }
+                (Poll::Pending, Ok(())) => Poll::Pending,
+            }
         })
         .await?;
         match (self.phase, observed) {
@@ -749,22 +733,24 @@ impl<S: WebTransportConnection> Send<S> {
     /// [`StreamError`] if the session ended or the stream could not finish.
     pub fn finish(&mut self) -> Result<(), StreamError<quic::SendError<Layer<S>>>> {
         let id = self.id();
-        self.streams
-            .on(|b| {
-                self.io
-                    .finish()
-                    .map_err(|source| StreamError::classify(source, Layer::<S>::stop_code))?;
-                if let Some(Sending { end, .. }) =
+        self.streams.on(|_| ())?;
+        // Outside the connection: the layer can wake a task at once.
+        let finished = self.io.finish();
+        let live = self.streams.on(|b| {
+            if finished.is_ok()
+                && let Some(Sending { end, .. }) =
                     b.live.writes.get_mut(&id).and_then(Option::as_mut)
-                {
-                    end.waits_no_more(&mut b.live.wakes);
-                }
-                self.phase = SendPhase::Finished;
-                Ok(())
-            })
-            .unwrap_or(Err(StreamError::Ended {
-                source: StreamsEndedError,
-            }))
+            {
+                end.waits_no_more(&mut b.live.wakes);
+            }
+        });
+        if let Err(source) = finished {
+            // The session can have ended, and reset the stream, meanwhile.
+            live?;
+            return Err(StreamError::classify(source, Layer::<S>::stop_code));
+        }
+        self.phase = SendPhase::Finished;
+        Ok(())
     }
     /// Reset with this application code while retaining the first
     /// `offset` application bytes. The writer adds the size of any
@@ -782,18 +768,21 @@ impl<S: WebTransportConnection> Send<S> {
         let reliable =
             VarInt::new(self.head.get() + offset.get()).map_err(|_| ResetError::Offset)?;
         let id = self.id();
-        self.streams
-            .on(|b| {
-                self.io
-                    .reset_stream_at(code.http_code(), reliable)
-                    .map_err(|source| ResetError::Stream { source })?;
+        self.streams.on(|_| ())?;
+        // Outside the connection: the layer can wake a task at once.
+        let reset = self.io.reset_stream_at(code.http_code(), reliable);
+        let live = self.streams.on(|b| {
+            if reset.is_ok() {
                 b.live.remove_write(id);
-                self.phase = SendPhase::Reset;
-                Ok(())
-            })
-            .unwrap_or(Err(ResetError::Ended {
-                source: StreamsEndedError,
-            }))
+            }
+        });
+        if let Err(source) = reset {
+            // The session can have ended, and reset the stream, meanwhile.
+            live?;
+            return Err(ResetError::Stream { source });
+        }
+        self.phase = SendPhase::Reset;
+        Ok(())
     }
 }
 type WriteFamily<S> = <Writer<S> as Receiver>::Family;
@@ -829,20 +818,24 @@ impl<S: WebTransportConnection> Drop for Send<S> {
                 // A STOP can have caused QUIC to reset already, including
                 // with a different code. Either way the app has let go.
                 let id = self.id();
-                let _ = self.streams.on(|b| {
-                    if let Some(Sending {
-                        mut end,
-                        header_len: head,
-                    }) = b.live.remove_write(id)
-                    {
-                        let _ = end
-                            .quic
-                            .reset_stream_at(StreamErrorCode::new(0).http_code(), head);
-                    }
-                });
+                if let Ok(Some(Sending {
+                    mut end,
+                    header_len: head,
+                })) = self.streams.on(|b| b.live.remove_write(id))
+                {
+                    let _ = end
+                        .quic
+                        .reset_stream_at(StreamErrorCode::new(0).http_code(), head);
+                }
             }
             SendPhase::Finished => {
                 let id = self.id();
+                if self.awaited {
+                    // Has the layer drop the waker now. It would do so when
+                    // the driver takes over, inside the connection.
+                    let noop = &mut Context::from_waker(Waker::noop());
+                    let _ = self.io.poll_committed(noop);
+                }
                 let _ = self.streams.on(|b| {
                     if let Some(Sending {
                         end,

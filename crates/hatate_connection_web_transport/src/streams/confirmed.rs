@@ -130,15 +130,15 @@ impl<W: Committed + ResetStreamAt> Detached<W> {
         self.fresh.push((id, Pending { writer, head }));
     }
 
-    pub(super) fn end(&mut self) {
+    /// Gives the writers and the length of their stream headers, to reset.
+    pub(super) fn end(&mut self) -> impl Iterator<Item = (W, VarInt)> + use<W> {
         // Retire the notification queue before resets can wake old marks.
-        // QUIC refuses a reset if acknowledgement has already won the race.
         let Self { fresh, parked, .. } = core::mem::take(self);
         let fresh = fresh.into_iter().map(|(_, pending)| pending);
         let parked = parked.into_values().map(|entry| entry.pending);
-        for Pending { mut writer, head } in fresh.chain(parked) {
-            let _ = writer.reset_stream_at(WT_SESSION_GONE, head);
-        }
+        fresh
+            .chain(parked)
+            .map(|Pending { writer, head }| (writer, head))
     }
 
     pub(super) fn poll(&mut self, cx: &Context<'_>) {

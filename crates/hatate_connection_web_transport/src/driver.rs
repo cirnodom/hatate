@@ -31,6 +31,7 @@ use nitori_driver::{
 use crate::{
     connection::SessionNeeds,
     sessions::{WebTransportSessions, WebTransportSessionsRemains},
+    streams::given_up::GivenUp,
 };
 
 #[derive(Numbered)]
@@ -115,6 +116,7 @@ where
     crate::Part: PartKeeps<T, Kept = WebTransportSessionsRemains>,
 {
     const TRACKS: bool = true;
+    type Later = GivenUp<LayerOf<T::Choices>, StreamShareOf<T::Choices>>;
 
     fn delivered(driver: &mut ConnectionDriver<T>, stream: StreamId) {
         driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.delivered(stream));
@@ -139,6 +141,10 @@ where
 
     fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
         driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.give_wakes(wakes));
+    }
+
+    fn collect_later(driver: &mut ConnectionDriver<T>, later: &mut Self::Later) {
+        driver.lend::<TrackNeeds<T>, _>(|sessions| sessions.streams.live.give_up_to(later));
     }
 }
 

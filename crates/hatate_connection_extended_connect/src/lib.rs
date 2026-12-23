@@ -104,6 +104,7 @@ impl<C: hatate_connection::ConnectionChoices> hatate_connection::protocol::Part<
 impl<T: hatate_connection::ConnectionComposition>
     hatate_connection::protocol::TrackRequestStreams<T> for Part
 {
+    type Later = ();
 }
 
 /// Extended CONNECT keeps no record outside the connection tree once ended.

@@ -90,37 +90,40 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 source: StreamsEndedError,
             })
     }
-    fn wait_layer<'a, R: 'a, V: 'a>(
+    /// Waits for `op` of the layer while the session goes on. The session can
+    /// have ended when this gives what `op` did.
+    fn wait_layer<'a, R: 'a>(
         &'a self,
         ticket: &'a mut Ticket,
         mut op: Pin<&'a mut impl Future<Output = Result<R, <Layer<S> as QuicLayer>::Error>>>,
-        finish: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, R) -> V + 'a,
-    ) -> impl Future<Output = Result<V, Access<S>>> + 'a {
+    ) -> impl Future<Output = Result<R, Access<S>>> + 'a {
         let mut waiting = Waiting::new(self, Operation::UntilEnd, ticket);
-        let mut finish = Some(finish);
         poll_fn(move |cx| {
             // Capture the whole cancellation guard, not a copy of its key.
             let registration = &mut waiting;
-            self.on(|b| match op.as_mut().poll(cx) {
-                Poll::Pending => {
-                    b.live.until_end.wait(&mut registration.key, cx.waker());
-                    Poll::Pending
-                }
-                Poll::Ready(result) => {
-                    b.live.until_end.forget(registration.key.take());
-                    // A future completes once. Move the caller's options only
-                    // when this particular open succeeds.
-                    let finish = finish.take().expect("an opening operation completes once");
-                    Poll::Ready(
-                        result
-                            .map(|item| finish(b, item))
-                            .map_err(|source| StreamAccessError::Layer { source }),
-                    )
-                }
-            })
-            .unwrap_or(Poll::Ready(Err(StreamAccessError::Ended {
-                source: StreamsEndedError,
-            })))
+            // Before the layer is asked, for the session can end meanwhile.
+            self.on(|b| b.live.until_end.wait(&mut registration.key, cx.waker()))?;
+            // Outside the connection: a waker can be dropped at once.
+            let result = core::task::ready!(op.as_mut().poll(cx));
+            let _ = self.on(|b| b.live.until_end.forget(registration.key.take()));
+            Poll::Ready(result.map_err(|source| StreamAccessError::Layer { source }))
+        })
+    }
+
+    /// Has the session keep the ends of `opened`, whose header was submitted.
+    fn keep<T, V>(
+        &self,
+        opened: T,
+        keep: impl FnOnce(&mut SessionStreams<Layer<S>, Share<S>>, T) -> V,
+        give_up: impl FnOnce(T),
+    ) -> Result<V, Access<S>> {
+        let mut opened = Some(opened);
+        let kept = self.on(|b| opened.take().map(|opened| keep(b, opened)));
+        if let Some(opened) = opened {
+            give_up(opened);
+        }
+        kept?.ok_or(StreamAccessError::Ended {
+            source: StreamsEndedError,
         })
     }
 }
@@ -154,7 +157,6 @@ where
         self.wait_layer(
             &mut Ticket::default(),
             core::pin::pin!(layer.wait_for_credit(direction)),
-            move |_, ()| (),
         )
         .await
     }
@@ -216,25 +218,28 @@ where
         let layer = self.layer()?;
         let header = Prefix::new(StreamStart::Unidirectional, self.session)
             .map_err(|source| OpenError::Header { source })?;
-        self.wait_layer(
-            &mut Ticket::default(),
-            core::pin::pin!(layer.open_unidirectional()),
-            move |book, mut writer| {
-                if !writer.is_exclusive() {
-                    let stream = writer.stream_id();
-                    book.live.shared_unidirectional(stream);
-                    return Err(OpenError::Shared {
-                        source: SharedUnidirectionalStreamError { stream },
-                    });
-                }
-                let length = header.submit(&mut writer, options).map_err(|source| {
-                    writer.reset(ErrorCode::H3_INTERNAL_ERROR);
-                    OpenError::Prefix { source }
-                })?;
-                Ok(self.send(book, writer, length))
-            },
-        )
-        .await?
+        let mut writer = self
+            .wait_layer(
+                &mut Ticket::default(),
+                core::pin::pin!(layer.open_unidirectional()),
+            )
+            .await?;
+        if !writer.is_exclusive() {
+            let stream = writer.stream_id();
+            let _ = self.on(|b| b.live.shared_unidirectional(stream));
+            return Err(OpenError::Shared {
+                source: SharedUnidirectionalStreamError { stream },
+            });
+        }
+        let length = header.submit(&mut writer, options).map_err(|source| {
+            writer.reset(ErrorCode::H3_INTERNAL_ERROR);
+            OpenError::Prefix { source }
+        })?;
+        Ok(self.keep(
+            writer,
+            |b, writer| self.send(b, writer, length),
+            |mut writer| drop(writer.reset_stream_at(WT_SESSION_GONE, length)),
+        )?)
     }
 
     /// Open both directions using these options for the initiating header.
@@ -253,23 +258,29 @@ where
         let layer = self.layer()?;
         let header = Prefix::new(StreamStart::Bidirectional, self.session)
             .map_err(|source| OpenError::Header { source })?;
-        self.wait_layer(
-            &mut Ticket::default(),
-            core::pin::pin!(layer.open_bidirectional()),
-            move |book, pair| {
-                let mut pair = hatate_connection::protocol::take_bidirectional(pair)
-                    .map_err(|source| OpenError::Shared { source })?;
-                let length = header.submit(&mut pair.send, options).map_err(|source| {
-                    pair.receive.stop_sending(ErrorCode::H3_INTERNAL_ERROR);
-                    pair.send.reset(ErrorCode::H3_INTERNAL_ERROR);
-                    OpenError::Prefix { source }
-                })?;
-                Ok(BidirectionalStream {
-                    receive: self.receive(book, pair.receive, None),
-                    send: self.send(book, pair.send, length),
-                })
+        let pair = self
+            .wait_layer(
+                &mut Ticket::default(),
+                core::pin::pin!(layer.open_bidirectional()),
+            )
+            .await?;
+        let mut pair = hatate_connection::protocol::take_bidirectional(pair)
+            .map_err(|source| OpenError::Shared { source })?;
+        let length = header.submit(&mut pair.send, options).map_err(|source| {
+            pair.receive.stop_sending(ErrorCode::H3_INTERNAL_ERROR);
+            pair.send.reset(ErrorCode::H3_INTERNAL_ERROR);
+            OpenError::Prefix { source }
+        })?;
+        Ok(self.keep(
+            pair,
+            |b, pair| BidirectionalStream {
+                receive: self.receive(b, pair.receive, None),
+                send: self.send(b, pair.send, length),
             },
-        )
-        .await?
+            |mut pair| {
+                pair.receive.stop_sending(WT_SESSION_GONE);
+                let _ = pair.send.reset_stream_at(WT_SESSION_GONE, length);
+            },
+        )?)
     }
 }

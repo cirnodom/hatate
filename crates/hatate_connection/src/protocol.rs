@@ -412,6 +412,12 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// and exclusivity queries without borrowing the driver.
     const TRACKS: bool = false;
 
+    /// What the part leaves to do when nothing borrows the connection,
+    /// besides wakers: dropping it does that. Such as resetting a stream, for
+    /// the QUIC layer may wake the tasks that wait on the stream there and
+    /// then.
+    type Later: Default;
+
     /// Whether this part leaves the complete end of `stream` as the only
     /// holder of the right to operate `side`. A part that can give out
     /// independent handles sets [`TRACKS`](Self::TRACKS) and accounts for
@@ -491,10 +497,18 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// [`ConnectionStart::wakes`](crate::driver_declarations::ConnectionStart::wakes)
     /// gives. Called only when [`TRACKS`](Self::TRACKS) is set.
     fn collect_wakes(_driver: &mut ConnectionDriver<T>, _wakes: &mut Wakes) {}
+
+    /// The same for what the part left for [`Later`](Self::Later), which it
+    /// told with
+    /// [`Wakes::note_later`](crate::driver_declarations::Wakes::note_later).
+    /// `later` may already have some of an earlier operation.
+    fn collect_later(_driver: &mut ConnectionDriver<T>, _later: &mut Self::Later) {}
 }
 
 /// HTTP/3 itself keeps nothing of the request streams beyond the core.
-impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {}
+impl<T: ConnectionComposition> TrackRequestStreams<T> for Http {
+    type Later = ();
+}
 
 // HTTP/3 checked the original QUIC ends before taking them over. Only
 // the parts can share additional rights while the application holds a
@@ -515,7 +529,9 @@ pub use kept::{FindPartKept, PartKeeps, PartListKeeps};
 
 macro_rules! track_request_streams {
     (empty $empty:path) => {
-        impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {}
+        impl<T: ConnectionComposition> TrackRequestStreams<T> for $empty {
+            type Later = ();
+        }
     };
     (segment $krate:ident::list::$shape:ident; $r:ident $tail:ident;
      ($head:ident $first:ident) $(($ty:ident $value:ident))*) => {
@@ -527,6 +543,7 @@ macro_rules! track_request_streams {
         > TrackRequestStreams<T> for $krate::list::$shape<$head, $($ty,)* $r>
         {
             const TRACKS: bool = $head::TRACKS $(|| $ty::TRACKS)* || $r::TRACKS;
+            type Later = ($head::Later, $($ty::Later,)* $r::Later);
             fn is_exclusive(driver: &mut ConnectionDriver<T>, stream: StreamId, side: StreamSide) -> bool {
                 $head::is_exclusive(driver, stream, side)
                     $(&& $ty::is_exclusive(driver, stream, side))*
@@ -581,6 +598,12 @@ macro_rules! track_request_streams {
                 $head::collect_wakes(driver, wakes);
                 $($ty::collect_wakes(driver, wakes);)*
                 $r::collect_wakes(driver, wakes);
+            }
+            fn collect_later(driver: &mut ConnectionDriver<T>, later: &mut Self::Later) {
+                let ($first, $($value,)* rest) = later;
+                $head::collect_later(driver, $first);
+                $($ty::collect_later(driver, $value);)*
+                $r::collect_later(driver, rest);
             }
         }
     };

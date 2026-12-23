@@ -72,7 +72,9 @@ mod probe {
         type Output = hatate_connection::Http;
     }
 
-    impl<T: ConnectionComposition> hatate_connection::protocol::TrackRequestStreams<T> for Probe {}
+    impl<T: ConnectionComposition> hatate_connection::protocol::TrackRequestStreams<T> for Probe {
+        type Later = ();
+    }
 
     impl<T: ConnectionComposition> hatate_connection::protocol::PartKeeps<T> for Probe {}
 

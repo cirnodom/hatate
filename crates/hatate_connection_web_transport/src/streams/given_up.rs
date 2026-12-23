@@ -1,0 +1,98 @@
+//! The ends of streams that a session gives up, for when nothing borrows the
+//! connection.
+use alloc::vec::Vec;
+
+use hatate_connection::quic::{AbortReading, ResetStreamAt, SharedRead, SharedWrite, WtLayer};
+use hatate_wire::error_code::ErrorCode;
+use hatate_wire_web_transport::WT_SESSION_GONE;
+use sakuya_var_int::VarInt;
+
+use super::{ActiveStreams, Sending};
+use crate::arrivals::Arrived;
+
+/// Stops and resets the streams it has when it is dropped. The QUIC layer may
+/// wake the tasks that wait on a stream from the very call that ends it, and
+/// their handles borrow the connection. Not stable.
+pub struct GivenUp<Y: WtLayer<R>, R>(Vec<Stream<Y, R>>);
+
+enum Stream<Y: WtLayer<R>, R> {
+    /// The session of the receiving end ended.
+    Read(SharedRead<Y, R>),
+    /// The session of the sending end ended.
+    Write {
+        end: SharedWrite<Y, R>,
+        header_len: VarInt,
+    },
+    /// The application did not take it, and does not get it any more.
+    Arrived { stream: Arrived<Y>, code: ErrorCode },
+}
+
+impl<Y: WtLayer<R>, R> Default for GivenUp<Y, R> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
+    fn read(&mut self, end: SharedRead<Y, R>) {
+        self.0.push(Stream::Read(end));
+    }
+
+    fn write(&mut self, end: SharedWrite<Y, R>, header_len: VarInt) {
+        self.0.push(Stream::Write { end, header_len });
+    }
+
+    fn arrived(&mut self, stream: Arrived<Y>, code: ErrorCode) {
+        self.0.push(Stream::Arrived { stream, code });
+    }
+}
+
+impl<Y: WtLayer<R>, R> Drop for GivenUp<Y, R> {
+    fn drop(&mut self) {
+        for stream in self.0.drain(..) {
+            match stream {
+                Stream::Read(mut end) => end.abort_reading(WT_SESSION_GONE),
+                // QUIC refuses it when the peer has acknowledged the end.
+                Stream::Write {
+                    mut end,
+                    header_len,
+                } => drop(end.reset_stream_at(WT_SESSION_GONE, header_len)),
+                Stream::Arrived { stream, code } => stream.reject(code),
+            }
+        }
+    }
+}
+
+impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
+    /// Moves the streams that this gave up into `later`.
+    pub(crate) fn give_up_to(&mut self, later: &mut GivenUp<Y, R>) {
+        later.0.append(&mut self.given_up.0);
+    }
+
+    /// Rejects a stream that the application did not take.
+    pub(crate) fn reject(&mut self, stream: Arrived<Y>, code: ErrorCode) {
+        self.given_up.arrived(stream, code);
+        self.wakes.note_later();
+    }
+
+    /// Ends every stream of the session, and wakes the tasks that wait on one.
+    pub(crate) fn end(&mut self) {
+        for (writer, head) in self.detached.end() {
+            self.given_up.write(writer, head);
+        }
+        for mut end in core::mem::take(&mut self.reads).into_values().flatten() {
+            end.wake(&mut self.wakes);
+            self.given_up.read(end.quic);
+        }
+        for Sending {
+            mut end,
+            header_len: head,
+        } in core::mem::take(&mut self.writes).into_values().flatten()
+        {
+            end.wake(&mut self.wakes);
+            self.given_up.write(end.quic, head);
+        }
+        self.until_end.wake();
+        self.wakes.note_later();
+    }
+}

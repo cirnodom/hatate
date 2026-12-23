@@ -28,7 +28,8 @@ pub struct Wakes {
 /// the connection is not borrowed; the borrows order the other accesses.
 #[derive(Debug, Default)]
 struct Marks {
-    /// A component has wakers for the operation to take.
+    /// A component has wakers, or something else to do later, for the
+    /// operation to take.
     any: AtomicBool,
     /// The calls of the driver run.
     driving: AtomicBool,
@@ -109,8 +110,18 @@ impl Wakes {
         self.dropped.append(&mut other.dropped);
     }
 
-    /// Whether a component of the connection may have wakers, since this was
-    /// asked last.
+    /// Notes that the component has something else for the operation to do
+    /// when nothing borrows the connection
+    /// ([`collect_later`](crate::protocol::TrackRequestStreams::collect_later)).
+    #[doc(hidden)]
+    pub fn note_later(&self) {
+        if let Some(marks) = &self.connection {
+            marks.any.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a component of the connection may have wakers, or something
+    /// else to do later, since this was asked last.
     pub(crate) fn take_any(&self) -> bool {
         self.connection.as_ref().is_some_and(|marks| {
             marks.any.load(Ordering::Relaxed) && marks.any.swap(false, Ordering::Relaxed)

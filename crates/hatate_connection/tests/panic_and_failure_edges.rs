@@ -93,7 +93,9 @@ mod tracker {
         type Output = Http;
     }
 
-    impl<T: ConnectionComposition> TrackRequestStreams<T> for TrackPart {}
+    impl<T: ConnectionComposition> TrackRequestStreams<T> for TrackPart {
+        type Later = ();
+    }
 
     impl PartStart for TrackPart {
         type Wire = crate::empty_part::Wire;

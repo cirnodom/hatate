@@ -61,7 +61,7 @@ pub(crate) use teardown::Released;
 mod tests;
 pub(crate) use qpack::EncodeHeadersError;
 pub(crate) use teardown::EndedOutside;
-use teardown::Tree;
+use teardown::{Kept, Tree};
 
 #[derive(Numbered)]
 pub struct CoreTag;
@@ -307,7 +307,9 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     /// to end, after the layer ended while they opened a request stream.
     opening: Vec<Waker>,
     /// What the operation that runs leaves for when it is over.
-    released: Released<T>,
+    released: Kept<T>,
+    /// Whether a part may have something to do later ([`TrackRequestStreams::Later`]).
+    parts_later: bool,
     /// Whether an operation runs whose caller takes `released`.
     entered: bool,
     /// How many [`HeldWakes`](crate::shared::HeldWakes) there are. While there
@@ -398,7 +400,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             role,
             outer: None,
             opening: Vec::new(),
-            released: Released::new(wakes),
+            released: Kept::new(wakes),
+            parts_later: false,
             entered: false,
             held: 0,
             unwound: false,
@@ -661,7 +664,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return;
         }
         if self.try_enter(|_| ()).is_some() {
-            self.close_layer();
+            self.close_layer(ErrorCode::H3_INTERNAL_ERROR);
             let _ = self.teardown_clean(ConnectionEnd::DriverDropped);
         }
     }
@@ -751,6 +754,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             }
             Poll::Pending => match this.take_end() {
                 Some(end) => {
+                    match &end {
+                        ConnectionEnd::Failed { error } => this.close_layer(error.code()),
+                        ConnectionEnd::Closed { code } => this.close_layer(*code),
+                        // A layer that ended is not closed.
+                        _ => {}
+                    }
                     let actual = this.teardown_clean(end);
                     this.completed = true;
                     Poll::Ready(actual)

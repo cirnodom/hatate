@@ -3,6 +3,8 @@
 //! once, or be all that keeps the task, and the handles in the task borrow
 //! the connection.
 mod common;
+#[path = "let_go/quic.rs"]
+mod quic;
 #[path = "let_go/session.rs"]
 mod session;
 
