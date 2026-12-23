@@ -14,7 +14,8 @@ use std::{
 };
 
 use hatate_connection::{Client, SharedConnection as _, SharedConnectionDriver, quic::QuicLayer};
-use hatate_connection_web_transport::{OpenError, StreamAccessError};
+use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_web_transport::{OpenError, Session, StreamAccessError};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
 use nitori_io::{ReadChunkHostExt as _, prelude::*};
@@ -22,7 +23,9 @@ use sakuya_var_int::VarInt;
 
 use super::{
     BORROW, DROPPED, GONE, Owner, TASK, Task, WOKEN,
-    common::{EstablishedPair, WtSession, poll},
+    common::{
+        EstablishedPair, WtSession, complete, default_pair, poll, response, settle, wire_connect,
+    },
     reset, run, wait,
 };
 
@@ -364,4 +367,28 @@ fn a_task_that_panics_leaves_no_other_stream_of_the_session_open() {
     assert_eq!(first_peer.reset_code(), Some(WT_SESSION_GONE));
     assert_eq!(second_peer.reset_code(), Some(WT_SESSION_GONE));
     drop(second);
+}
+
+#[test]
+fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
+    let (client, server) = default_pair();
+    settle(&client, &server);
+    let ends = [&client, &server];
+    let peer = client.layer.open_bidirectional();
+    peer.send.write(&wire_connect());
+    let mut request = complete(&ends, server.handle.accept_request()).unwrap();
+    let head = complete(&ends, request.receive.next_frame::<RequestStreamFrame<_>>());
+    assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
+    peer.receive.limit_new_response(1);
+    let mut session = Session::declare(request).unwrap();
+    let shared = server.shared.clone();
+    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    let mut responding = pin!(session.write_response(response(200)));
+    // The layer keeps the last waker, and has nothing else of the first.
+    wait(0, responding.as_mut());
+    reset();
+    wait(1, responding.as_mut());
+    assert_eq!(DROPPED.get(), 1);
+    peer.receive.grant_write(100);
+    assert!(matches!(poll(responding), Poll::Ready(Ok(()))));
 }

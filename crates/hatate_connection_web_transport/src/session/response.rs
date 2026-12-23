@@ -1,4 +1,6 @@
 //! The session drives one response at a time until the final one.
+mod relay;
+
 use super::{
     ConnectWriter, MetadataOf, ReceiveErrorOf, SendErrorOf, Session, SessionState,
     TerminatedSessionError, WebTransportConnection,
@@ -364,15 +366,20 @@ impl<S: WebTransportConnection> Session<S, Server> {
         }
         let write = checked.encode()?;
         let mut send = pin!(write);
+        let mut relay = relay::Relay::default();
+        // The last write and what it settles are one operation on the
+        // connection: whoever sees the whole response finds it settled.
         let sent = poll_fn(|cx| {
-            commit(
-                &self.datagram_receiver,
-                stream,
-                &mut self.phase,
-                status,
-                || send.as_mut().poll(cx),
-                |poll| matches!(poll,Poll::Ready(done) if done.complete()),
-            )
+            relay.poll(cx, |cx| {
+                commit(
+                    &self.datagram_receiver,
+                    stream,
+                    &mut self.phase,
+                    status,
+                    || send.as_mut().poll(cx),
+                    |poll| matches!(poll, Poll::Ready(done) if done.complete()),
+                )
+            })
         })
         .await;
         sent.into_result().map_err(Into::into)
