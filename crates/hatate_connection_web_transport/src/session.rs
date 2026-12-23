@@ -31,6 +31,7 @@ pub use response::{
     ForbiddenSessionStatusError, HandshakeError, ReadResponseError, ResponseHeaders,
     WriteResponseError,
 };
+use running::WriterEnd;
 pub use running::{RunningSession, SessionDriver, SessionReader, SessionWriter, StartSessionError};
 
 pub use close::{CloseSessionError, RequestDrainError, WriteCloseSessionCapsuleError};
@@ -176,6 +177,9 @@ enum ConnectWriter<S: WebTransportConnection, R: RequestStreamRole> {
     /// One poll of an application encoder owns the writer. If the other
     /// task terminates the session, apply its action on return from that poll.
     Polling(AfterPoll),
+    /// The session is done with it. The operation that borrows the session
+    /// ends the stream when it no longer does.
+    Ending(RequestStreamWriter<S, R>, WriterEnd),
     /// The session finished the stream: after its WT_CLOSE_SESSION capsule,
     /// in response to the end of the session that the peer sent, or for the
     /// application ([`Session::finish`]).
@@ -205,16 +209,36 @@ impl<S: WebTransportConnection, R: RequestStreamRole> ConnectWriter<S, R> {
         writer
     }
 
+    /// Takes the sending end back after a poll, to be ended if the session
+    /// ended meanwhile.
     fn returned(&mut self, writer: RequestStreamWriter<S, R>) {
         let Self::Polling(after) = core::mem::replace(self, Self::Open(writer)) else {
             unreachable!("only the current poll can return the sending end")
         };
         match after {
             AfterPoll::Return => {}
-            AfterPoll::Finish => {
-                let _ = self.finish();
-            }
-            AfterPoll::Reset(code) => self.reset(code),
+            AfterPoll::Finish => self.finish_later(),
+            AfterPoll::Reset(code) => self.reset_later(code),
+        }
+    }
+
+    /// Has the operation finish the stream when it no longer borrows the
+    /// session, if it is open.
+    fn finish_later(&mut self) {
+        *self = match core::mem::replace(self, Self::Finished) {
+            Self::Open(writer) => Self::Ending(writer, WriterEnd::Finish),
+            Self::Polling(AfterPoll::Return) => Self::Polling(AfterPoll::Finish),
+            done => done,
+        }
+    }
+
+    /// Has the operation reset the stream with `code` when it no longer
+    /// borrows the session, if it is open.
+    fn reset_later(&mut self, code: ErrorCode) {
+        *self = match core::mem::replace(self, Self::Reset) {
+            Self::Open(writer) => Self::Ending(writer, WriterEnd::Reset(code)),
+            Self::Polling(_) => Self::Polling(AfterPoll::Reset(code)),
+            done => done,
         }
     }
 

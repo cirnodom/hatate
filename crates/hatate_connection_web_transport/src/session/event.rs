@@ -429,7 +429,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
             match result {
                 Poll::Pending => {
                     if matches!(self.life, Life::PeerClose) {
-                        let _ = self.writer.finish();
+                        self.writer.finish_later();
                     }
                     return Poll::Pending;
                 }
@@ -453,7 +453,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                     match end {
                         Ok(End::AtEnd(close)) => {
                             self.close_directions();
-                            let _ = self.writer.finish();
+                            self.writer.finish_later();
                             self.done(Outcome::PeerClose(Ok(close)));
                         }
                         Ok(End::TrailingData(close)) => self

@@ -30,13 +30,13 @@ use super::{
     reset, wait,
 };
 
-const DRIVING: usize = 0;
-const READING: usize = 1;
+pub(super) const DRIVING: usize = 0;
+pub(super) const READING: usize = 1;
 const ACCEPTING: usize = 2;
 
 thread_local! {
     /// Whether the state of a session is borrowed.
-    static BORROWED: Cell<bool> = const { Cell::new(false) };
+    pub(super) static BORROWED: Cell<bool> = const { Cell::new(false) };
     /// How the connection panics when an operation of a session uses it.
     static PANICS: Cell<Option<Panics>> = const { Cell::new(None) };
     /// How many uses of the connection come before the one that panics.
@@ -57,7 +57,7 @@ enum Panics {
 }
 
 /// Notes while the state of a session is borrowed.
-enum Noting {}
+pub(super) enum Noting {}
 
 impl Synchronization for Noting {
     type SharedState<T> = Noted<T>;
@@ -68,7 +68,7 @@ impl Synchronization for Noting {
     }
 }
 
-struct Noted<T>(Rc<RefCell<T>>);
+pub(super) struct Noted<T>(Rc<RefCell<T>>);
 
 impl<T> Clone for Noted<T> {
     fn clone(&self) -> Self {
@@ -94,7 +94,7 @@ impl<T> SharedState for Noted<T> {
 }
 
 #[derive(Clone)]
-struct Connection(common::Shared<Wt>);
+pub(super) struct Connection(pub(super) common::Shared<Wt>);
 
 impl SharedConnection for Connection {
     type Choices = LayerChoices<MemoryLayer>;

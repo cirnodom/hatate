@@ -21,8 +21,11 @@ use iku_capsule::CapsuleHeader;
 use nitori_sync::{SharedState as _, Synchronization};
 use snafu::Snafu;
 
+mod given_up;
 mod tree;
 mod waits;
+use given_up::GivenUpConnect;
+pub(super) use given_up::WriterEnd;
 use tree::Resident;
 pub(super) use waits::{Task, Waits};
 
@@ -149,23 +152,29 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
 // A poll of the capsule payload may call application code. While the
 // poll holds the reader, the driver can still accept a termination and
 // record which STOP_SENDING to issue on return.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "each session keeps its reader inline except during a synchronous payload poll"
-)]
 pub(super) enum BodyReader<S: WebTransportConnection, R: RequestStreamRole> {
     Ready(RequestStreamReader<S, R>),
     Polling {
         id: StreamId,
         stop: Option<ErrorCode>,
     },
+    /// The session ended. The operation that borrows it stops the peer when
+    /// it no longer does.
+    Stopping {
+        reader: RequestStreamReader<S, R>,
+        code: ErrorCode,
+    },
+    /// The peer was stopped.
+    Stopped {
+        id: StreamId,
+    },
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
     fn id(&self) -> StreamId {
         match self {
-            Self::Ready(reader) => reader.id(),
-            Self::Polling { id, .. } => *id,
+            Self::Ready(reader) | Self::Stopping { reader, .. } => reader.id(),
+            Self::Polling { id, .. } | Self::Stopped { id } => *id,
         }
     }
 
@@ -187,21 +196,30 @@ impl<S: WebTransportConnection, R: RequestStreamRole> BodyReader<S, R> {
         reader
     }
 
-    pub(super) fn returned(&mut self, mut reader: RequestStreamReader<S, R>) {
+    /// Takes the reader back after a poll, to be stopped if the session ended
+    /// meanwhile.
+    pub(super) fn returned(&mut self, reader: RequestStreamReader<S, R>) {
         let Self::Polling { stop, .. } = self else {
             unreachable!("only the current poll can return the reader")
         };
-        if let Some(code) = *stop {
-            reader.stop_sending(code);
-        }
-        *self = Self::Ready(reader);
+        *self = match *stop {
+            Some(code) => Self::Stopping { reader, code },
+            None => Self::Ready(reader),
+        };
     }
 
-    pub(super) fn stop_sending(&mut self, code: ErrorCode) {
-        match self {
-            Self::Ready(reader) => reader.stop_sending(code),
-            Self::Polling { stop, .. } => *stop = Some(code),
-        }
+    /// Has the operation stop the peer with `code` when it no longer borrows
+    /// the session. The session ends, and reads no more.
+    pub(super) fn stop_later(&mut self, code: ErrorCode) {
+        let stopped = Self::Stopped { id: self.id() };
+        *self = match core::mem::replace(self, stopped) {
+            Self::Ready(reader) => Self::Stopping { reader, code },
+            Self::Polling { id, .. } => Self::Polling {
+                id,
+                stop: Some(code),
+            },
+            done => done,
+        };
     }
 }
 
@@ -273,8 +291,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     }
     pub(super) fn interrupt(&mut self, result: Outcome<S>, code: ErrorCode) {
         self.close_directions();
-        self.reader.stop_sending(code);
-        self.writer.reset(code);
+        self.reader.stop_later(code);
+        self.writer.reset_later(code);
         self.done(result);
     }
 }
@@ -305,6 +323,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 
 /// What an operation leaves to do when nothing borrows the session.
 struct Later<'a, S: WebTransportConnection + 'static, R: RequestStreamRole> {
+    /// The ends of the CONNECT stream, to stop, finish or reset.
+    connect: GivenUpConnect<S, R>,
     /// What the connection keeps for later.
     held: Option<HeldWakes<'a, S>>,
     /// The tree of a session that ended, to drop.
@@ -317,9 +337,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 {
     /// Waking a task may run it there and then, and dropping a waker may drop
     /// its task, which uses the session. So neither happens while the session
-    /// is borrowed.
+    /// is borrowed, nor does what has the QUIC layer wake a task.
     fn with<'a, T>(&'a self, op: impl FnOnce(&mut State<S, R>, &mut Later<'a, S, R>) -> T) -> T {
         let mut later = Later {
+            connect: GivenUpConnect::new(),
             held: None,
             tree: None,
             wakes: Wakes::of_connection(),
@@ -330,8 +351,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             // once the tree is gone.
             later.wakes.wake_all(tree.take_outer());
         }
-        drop(later);
-        output.unwrap_or_else(|panic| panic.resume())
+        let connect = later.connect;
+        let ended = catch(|| drop(connect));
+        drop((later.held, later.tree, later.wakes));
+        let output = output.unwrap_or_else(|panic| panic.resume());
+        ended.unwrap_or_else(|panic| panic.resume());
+        output
     }
 
     /// As [`with`](Self::with), for an operation that uses the connection,
@@ -401,6 +426,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
                     None
                 };
                 later.wakes.collect(work.waits.wakes_mut());
+                later.connect.take_from(work);
                 (value, finished)
             });
             if let Some((value, done)) = result {

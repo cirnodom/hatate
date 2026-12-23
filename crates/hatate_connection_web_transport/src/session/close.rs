@@ -239,8 +239,10 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
 
     fn finish_local(&mut self) -> Result<(), FinishRequestStreamError<SendErrorOf<S>>> {
         self.close_directions();
+        // It wakes nobody: only the writer waits on this direction, and this is
+        // its operation.
         let result = self.writer.finish();
-        self.reader.stop_sending(WT_SESSION_GONE);
+        self.reader.stop_later(WT_SESSION_GONE);
         self.done(Outcome::End(if result.is_ok() {
             SessionEnd::LocallyClosed
         } else {
