@@ -55,8 +55,9 @@ pub trait ResetStreamAt: SendStream {
     ///
     /// # Errors
     ///
-    /// Returns the transport's refusal, including a change of code or an
-    /// increase of a previously chosen reliable size.
+    /// Returns the transport's refusal, including a change of code, an
+    /// increase of a previously chosen reliable size, or a reliable size past
+    /// what was written.
     fn reset_stream_at(
         &mut self,
         code: ErrorCode,

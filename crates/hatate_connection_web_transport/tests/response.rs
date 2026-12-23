@@ -8,6 +8,7 @@ mod response {
     mod release;
     mod send_and_stop;
     mod teardown;
+    pub(super) mod unwritten;
 }
 
 use nitori_sync::IsExclusive;
@@ -51,6 +52,7 @@ type Window = Rc<RefCell<Credit>>;
 struct LimitedSend {
     inner: MemorySendStream,
     window: Option<Window>,
+    script: Option<Rc<RefCell<response::unwritten::Script>>>,
 }
 
 family_receiver!(impl [] for LimitedSend);
@@ -69,6 +71,11 @@ impl Write<()> for LimitedSend {
         Self: 'v,
     {
         let this = host.get_pin_mut().get_mut();
+        if let Some(script) = &this.script
+            && let Some(result) = script.borrow_mut().poll_write(cx, input.has_remaining())
+        {
+            return result;
+        }
         let mut view = Pin::new(&mut this.inner).view();
         let Some(window) = &this.window else {
             return MemorySendStream::poll_write(Pin::new(&mut view), cx, input, options);
@@ -119,7 +126,11 @@ type Bidi = BidirectionalStream<MemoryReceiveStream, LimitedSend>;
 impl LimitedLayer {
     fn wrap(&self, inner: MemorySendStream) -> LimitedSend {
         let window = (inner.stream_id() == self.target).then(|| self.window.clone());
-        LimitedSend { inner, window }
+        LimitedSend {
+            inner,
+            window,
+            script: None,
+        }
     }
 }
 
@@ -146,7 +157,9 @@ impl QuicLayer for LimitedLayer {
                 stream.finish().expect("a new stream");
             }
             held.send = held.write.then(|| stream.clone());
-            Ok(self.wrap(stream))
+            let mut stream = self.wrap(stream);
+            stream.script = held.script.clone();
+            Ok(stream)
         }
     }
 
@@ -436,6 +449,9 @@ impl hatate_connection::quic::ResetStreamAt for LimitedSend {
         code: ErrorCode,
         size: sakuya_var_int::VarInt,
     ) -> Result<(), Self::ResetError> {
+        if let Some(script) = &self.script {
+            script.borrow_mut().resets.push(size);
+        }
         self.inner.reset_stream_at(code, size)
     }
 }

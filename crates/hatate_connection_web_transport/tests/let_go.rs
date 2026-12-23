@@ -21,7 +21,9 @@ use std::{
 
 use common::{EstablishedPair, poll, var_int};
 use hatate_connection::{SharedConnection as _, SharedConnectionDriver};
-use nitori_io::ReadChunkHostExt as _;
+use hatate_wire_web_transport::StreamErrorCode;
+use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
+use sakuya_var_int::VarInt;
 
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -193,5 +195,59 @@ fn a_read_of_a_stream_is_woken_or_let_go_outside_the_connection() {
             (WOKEN.get(), DROPPED.get()),
             ([usize::from(ended), 0, 0], 1)
         );
+    }
+}
+
+#[test]
+fn what_waits_for_a_stream_header_is_woken_outside_the_connection() {
+    enum Waits {
+        Write,
+        Finish,
+        Reset,
+    }
+    for waits in [Waits::Write, Waits::Finish, Waits::Reset] {
+        let pair = EstablishedPair::new();
+        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+        let shared = pair.client.shared.clone();
+        BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+        let streams = pair.client_session.share();
+        pair.client.layer.limit_next_write(1);
+        let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
+            panic!("only stream credit delays an open");
+        };
+        let peer = pair.server.layer.accept_unidirectional().unwrap();
+        assert!(poll(pin!(&mut driver)).is_pending());
+        match waits {
+            Waits::Write => {}
+            Waits::Finish => stream.finish().unwrap(),
+            Waits::Reset => stream
+                .reset_at(StreamErrorCode::new(3), VarInt::ZERO)
+                .unwrap(),
+        }
+        let mut waiting: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async {
+            if let Waits::Write = waits {
+                stream
+                    .write_all_unpin(b"data".as_slice(), ())
+                    .await
+                    .unwrap();
+            } else {
+                stream.all_data_committed().await.unwrap();
+            }
+        });
+        wait(0, waiting.as_mut());
+        reset();
+        peer.grant_write(2);
+        assert_eq!(WOKEN.get(), [0; 3]);
+        assert!(poll(pin!(&mut driver)).is_pending());
+        assert_eq!(WOKEN.get(), [1, 0, 0]);
+        // It waits for the transport now, and still ends.
+        wait(0, waiting.as_mut());
+        peer.grant_write(4);
+        let _ = match waits {
+            Waits::Write => true,
+            Waits::Finish => peer.acknowledge_fin(),
+            Waits::Reset => peer.acknowledge_reset(VarInt::from_u32(3)),
+        };
+        assert!(poll(waiting.as_mut()).is_ready());
     }
 }

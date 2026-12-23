@@ -11,6 +11,8 @@ pub(crate) struct Held {
     pub(crate) write: bool,
     /// The sending direction ends before the header can be required.
     pub(crate) ended: bool,
+    /// What becomes of the writes of the next unidirectional stream.
+    pub(crate) script: Option<Rc<RefCell<super::unwritten::Script>>>,
     pub(crate) receive: Option<MemoryReceiveStream>,
     pub(crate) send: Option<MemorySendStream>,
 }

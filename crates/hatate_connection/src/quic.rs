@@ -325,8 +325,9 @@ pub trait ReceiveStream:
 /// end it holds, it finishes or resets, except that a driver dropped before
 /// the connection ended, which is a `ConnectionDriver` the host drops itself
 /// and not through a [`SharedConnectionDriver`](crate::SharedConnectionDriver),
-/// does not close the layer, and drops the sending ends of the requests that
-/// wait to be taken as they are.
+/// does not close the layer, and drops as they are the sending ends of the
+/// requests that wait to be taken, and of the WebTransport data streams whose
+/// header is not whole yet.
 ///
 /// # Write failures
 ///

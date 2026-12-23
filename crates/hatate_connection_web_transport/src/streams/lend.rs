@@ -167,13 +167,17 @@ impl<S: WebTransportConnection> Send<S> {
             let Some(slot) = b.live.writes.get_mut(&stream) else {
                 return Poll::Ready(None);
             };
-            // Nothing is written before the header. An empty write is no
-            // exception, but it does not wait either.
-            if heading
-                && !empty
-                && let Some(Sending { end, .. }) = slot
-            {
-                return end.observe(cx, Poll::Pending, &mut b.live.wakes);
+            // Nothing is written before the header. An empty write writes
+            // nothing, so it goes on at once, and without the copy of the
+            // session: if the session ends meanwhile, that copy must not be
+            // reset before the header is whole.
+            if heading {
+                if empty {
+                    return Poll::Ready(None);
+                }
+                if let Some(Sending { end, .. }) = slot {
+                    return end.observe(cx, Poll::Pending, &mut b.live.wakes);
+                }
             }
             Poll::Ready(slot.take())
         });

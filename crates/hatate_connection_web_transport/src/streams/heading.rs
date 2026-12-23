@@ -107,9 +107,9 @@ impl<W, O> Duty for Heading<W, O>
 where
     W: ResetStreamAt<Family: Write<O>>,
 {
-    /// Writes the rest of the header, and then does what follows it. It is
-    /// done too once the transport takes no more: the operations of the
-    /// application then find out why from the transport.
+    /// Writes the rest of the header, and then does what follows it. If the
+    /// transport takes no more, it resets the stream instead: the operations
+    /// of the application then find out why from the transport.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         while self.written < self.header.length {
             let mut rest = &self.header.bytes[self.written.into()..self.header.length.into()];
@@ -124,13 +124,13 @@ where
             match polled {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(_))) => self.written = self.header.length - left,
-                Poll::Ready(Ok(None)) => {
-                    // A sink that takes no byte. Nothing may go out in place
-                    // of the header.
+                Poll::Ready(Ok(None) | Err(_)) => {
+                    // The rest never goes out, and nothing may go out in its
+                    // place. The reset does nothing if the direction is over,
+                    // which is the usual reason.
                     self.writer.reset(ErrorCode::H3_INTERNAL_ERROR);
                     return Poll::Ready(());
                 }
-                Poll::Ready(Err(_)) => return Poll::Ready(()),
             }
         }
         // The transport refuses either if a STOP_SENDING came before the
