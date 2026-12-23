@@ -1,0 +1,5 @@
+toolchain rc=0 secs=23
+check rc=0 secs=398
+check passed=3353 failed=0
+all checks ok
+DONE
