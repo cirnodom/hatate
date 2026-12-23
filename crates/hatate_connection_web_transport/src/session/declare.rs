@@ -59,7 +59,8 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
     ///
     /// Both ends are also returned unchanged if the connection ended,
     /// the request is not an extended CONNECT request, the final response
-    /// was reached, the request included a field the Capsule Protocol
+    /// was reached, the `:scheme` of the request is not `https`
+    /// ([draft §3.2]), the request included a field the Capsule Protocol
     /// forbids, the application declined or rejected HTTP datagrams,
     /// another holder can operate either direction or its datagrams, or
     /// the peer's SETTINGS have not arrived. A shared request retains
@@ -97,6 +98,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
         }
         let stream = request.send.id();
         let extended_connect = request.send.request_is_extended_connect();
+        let https = request.send.request_scheme_is_https();
         let content = request.send.request_content_field();
         // We hold the complete pair. Once exclusive, neither end can be
         // shared again unless we issue another handle ourselves. Check
@@ -118,6 +120,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 let final_response = R::response_reached(&request.receive, &request.send);
                 if final_response {
                     return Err(Refusal::FinalResponseReached);
+                }
+                if !https {
+                    return Err(Refusal::SchemeNotHttps);
                 }
                 if let Some(field) = content {
                     return Err(Refusal::ForbiddenField(super::response::prohibited(field)));
@@ -196,6 +201,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Session<S, R> {
                 Refusal::FinalResponseReached => {
                     error::FinalResponseReachedSnafu { request }.build()
                 }
+                Refusal::SchemeNotHttps => error::SchemeNotHttpsSnafu { request }.build(),
                 Refusal::ForbiddenField(source) => {
                     error::ForbiddenFieldSnafu { request }.into_error(source)
                 }
@@ -288,6 +294,7 @@ enum Refusal {
     ConnectionEnded(ConnectionEndedError),
     NotExtendedConnect,
     FinalResponseReached,
+    SchemeNotHttps,
     ForbiddenField(iku_capsule::CapsuleMessageFieldError),
     DatagramsDeclined(TakeDatagramsError),
     SharedRequest,
@@ -400,6 +407,17 @@ pub enum DeclareSessionError<S: WebTransportConnection, R: RequestStreamRole> {
         /// The two ends of the stream.
         request: Request<S, R>,
     },
+    /// The `:scheme` of the request is not `https`, which a WebTransport
+    /// session requires ([draft §3.2]). The draft names no response to such a
+    /// request: a server can answer with an error status, or reset the
+    /// stream.
+    ///
+    /// [draft §3.2]: https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17#section-3.2
+    #[snafu(display("the scheme of the request is not https"))]
+    SchemeNotHttps {
+        /// The two ends unchanged.
+        request: Request<S, R>,
+    },
     /// The request would enable the Capsule Protocol with a prohibited
     /// field (RFC 9297 §3.2). Handle it as a malformed message.
     #[snafu(display("the CONNECT request carries a prohibited field"))]
@@ -509,6 +527,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> fmt::Debug for DeclareSess
             Self::FinalResponseReached { .. } => f
                 .debug_struct("FinalResponseReached")
                 .finish_non_exhaustive(),
+            Self::SchemeNotHttps { .. } => f.debug_struct("SchemeNotHttps").finish_non_exhaustive(),
             Self::ForbiddenField { source, .. } => f
                 .debug_struct("ForbiddenField")
                 .field("source", source)

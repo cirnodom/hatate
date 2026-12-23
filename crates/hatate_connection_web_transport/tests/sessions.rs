@@ -6,9 +6,9 @@ mod common;
 
 use bytes::Bytes;
 use common::{
-    CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, default_pair, get,
-    pair, read_response, request_streams, reset_code, response, settle, wire_connect,
-    write_response,
+    CLIENT_CONTROL, End, Locals, NoWt, Shared, Wt, bytes, complete, connect, connect_with_scheme,
+    default_pair, get, pair, read_response, request_streams, reset_code, response, settle,
+    wire_connect, write_response,
 };
 use hatate_connection::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, Http, LayerChoices,
@@ -24,6 +24,7 @@ use hatate_connection_web_transport::{
 };
 use hatate_wire::{Role, error_code::ErrorCode};
 use hatate_wire_web_transport::WtEnabled;
+use iku_uri::Scheme;
 
 struct DatagramsFirst;
 hatate_connection::composition!(
@@ -390,6 +391,46 @@ fn a_request_that_is_not_extended_connect_is_not_a_session() {
     let Err(DeclareSessionError::NotExtendedConnect { .. }) = Session::declare(request) else {
         panic!("expected a request without a head");
     };
+}
+
+#[test]
+fn a_request_of_another_scheme_than_https_is_not_a_session() {
+    for scheme in ["http", "HTTP", "coap"] {
+        let (client, server) = default_pair();
+        let request = connect_with_scheme(Scheme::new(scheme.into()).unwrap(), "/session");
+        let mut streams = request_streams(&client, &server, request);
+        let Err(DeclareSessionError::SchemeNotHttps { request: refused }) =
+            Session::declare(streams.server)
+        else {
+            panic!("{scheme}: expected the server to refuse the scheme");
+        };
+        let Err(DeclareSessionError::SchemeNotHttps { request }) = Session::declare(streams.client)
+        else {
+            panic!("{scheme}: expected the client to refuse the scheme");
+        };
+        // Both ends come back as they were: the server can still answer.
+        (streams.server, streams.client) = (refused, request);
+        complete(
+            &[&client, &server],
+            streams.server.send.write_headers(response(400)),
+        )
+        .unwrap();
+        let head = complete(
+            &[&client, &server],
+            streams.client.receive.next_frame::<RequestStreamFrame<_>>(),
+        )
+        .unwrap();
+        assert!(matches!(head, Some(RequestStreamFrame::Headers(_))));
+    }
+}
+
+#[test]
+fn the_scheme_of_a_session_is_https_in_any_case() {
+    let (client, server) = default_pair();
+    let request = connect_with_scheme(Scheme::new("HttpS".into()).unwrap(), "/session");
+    let streams = request_streams(&client, &server, request);
+    let _server = Session::declare(streams.server).unwrap();
+    let _client = Session::declare(streams.client).unwrap();
 }
 
 #[test]

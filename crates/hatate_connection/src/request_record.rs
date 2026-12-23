@@ -54,7 +54,13 @@ pub(crate) enum MethodClass {
     /// CONNECT.
     ///
     /// [RFC 9220 §3]: https://www.rfc-editor.org/rfc/rfc9220.html#section-3
-    ExtendedConnect(Option<ContentField>),
+    ExtendedConnect {
+        /// Whether `:scheme` is `https`, for an extension that takes no
+        /// other.
+        https: bool,
+        /// The content field of the request, if any.
+        content: Option<ContentField>,
+    },
     /// HEAD: the response has no content.
     Head,
     /// Any other method.
@@ -78,7 +84,7 @@ impl MethodClass {
     ///
     /// [RFC 9114 §4.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4
     pub(crate) const fn starts_tunnel(self) -> bool {
-        matches!(self, Self::Connect | Self::ExtendedConnect(_))
+        matches!(self, Self::Connect | Self::ExtendedConnect { .. })
     }
 
     const fn code(self) -> u8 {
@@ -86,22 +92,31 @@ impl MethodClass {
             Self::Connect => 1,
             Self::Head => 2,
             Self::Other => 3,
-            Self::ExtendedConnect(None) => 4,
-            Self::ExtendedConnect(Some(ContentField::Length)) => 5,
-            Self::ExtendedConnect(Some(ContentField::Type)) => 6,
+            Self::ExtendedConnect { https, content } => {
+                let content = match content {
+                    None => 0,
+                    Some(ContentField::Length) => 1,
+                    Some(ContentField::Type) => 2,
+                };
+                if https { 4 + content } else { 7 + content }
+            }
         }
     }
 
     const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::Connect),
-            2 => Some(Self::Head),
-            3 => Some(Self::Other),
-            4 => Some(Self::ExtendedConnect(None)),
-            5 => Some(Self::ExtendedConnect(Some(ContentField::Length))),
-            6 => Some(Self::ExtendedConnect(Some(ContentField::Type))),
-            _ => None,
-        }
+        let (https, content) = match code {
+            1 => return Some(Self::Connect),
+            2 => return Some(Self::Head),
+            3 => return Some(Self::Other),
+            4 => (true, None),
+            5 => (true, Some(ContentField::Length)),
+            6 => (true, Some(ContentField::Type)),
+            7 => (false, None),
+            8 => (false, Some(ContentField::Length)),
+            9 => (false, Some(ContentField::Type)),
+            _ => return None,
+        };
+        Some(Self::ExtendedConnect { https, content })
     }
 }
 
@@ -213,6 +228,21 @@ impl RequestRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_class_is_read_back_from_its_code() {
+        let extended = [true, false].into_iter().flat_map(|https| {
+            [None, Some(ContentField::Length), Some(ContentField::Type)]
+                .map(|content| MethodClass::ExtendedConnect { https, content })
+        });
+        let classes = [MethodClass::Connect, MethodClass::Head, MethodClass::Other]
+            .into_iter()
+            .chain(extended);
+        for class in classes {
+            assert_eq!(MethodClass::from_code(class.code()), Some(class));
+        }
+        assert_eq!(MethodClass::from_code(0), None);
+    }
 
     #[test]
     fn a_notification_belongs_to_its_request_and_direction() {

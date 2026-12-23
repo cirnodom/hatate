@@ -130,10 +130,14 @@ pub(crate) fn method_class<L: Field>(
     pseudo: &WireRequest,
     fields: &FieldSection<L>,
 ) -> MethodClass {
-    let WireRequest::Http(pseudo) = pseudo else {
-        return MethodClass::ExtendedConnect(crate::request_record::ContentField::in_section(
-            fields,
-        ));
+    let pseudo = match pseudo {
+        WireRequest::Http(pseudo) => pseudo,
+        WireRequest::ExtendedConnect { scheme, .. } => {
+            return MethodClass::ExtendedConnect {
+                https: scheme.value == iku_uri::Scheme::HTTPS,
+                content: crate::request_record::ContentField::in_section(fields),
+            };
+        }
     };
     match pseudo {
         RequestPseudoHeaders::Standard { method, .. } => MethodClass::of(&method.value),

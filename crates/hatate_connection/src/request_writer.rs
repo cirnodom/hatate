@@ -314,8 +314,18 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
         (R::ROLE == hatate_wire::Role::Server || self.past_head())
             && matches!(
                 self.stream.send.request.get(),
-                Some(MethodClass::ExtendedConnect(_))
+                Some(MethodClass::ExtendedConnect { .. })
             )
+    }
+
+    /// Whether the `:scheme` of the extended CONNECT request is `https`.
+    /// Only consult this after checking the request form and completion.
+    #[doc(hidden)]
+    pub fn request_scheme_is_https(&self) -> bool {
+        matches!(
+            self.stream.send.request.get(),
+            Some(MethodClass::ExtendedConnect { https: true, .. })
+        )
     }
 
     /// A content field of the extended CONNECT request, if present.
@@ -323,7 +333,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
     #[doc(hidden)]
     pub fn request_content_field(&self) -> Option<crate::protocol::ContentField> {
         match self.stream.send.request.get() {
-            Some(MethodClass::ExtendedConnect(field)) => field,
+            Some(MethodClass::ExtendedConnect { content, .. }) => content,
             _ => None,
         }
     }

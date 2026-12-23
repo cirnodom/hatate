@@ -264,7 +264,7 @@ where
         }
         // Check the wire names even if the builder ignores this line or
         // already returned a local error. Keep only the field kind.
-        if let Message::Request(MethodClass::ExtendedConnect(content))
+        if let Message::Request(MethodClass::ExtendedConnect { content, .. })
         | Message::Response { content, .. } = &mut ordinary.message
         {
             if name == FieldName::CONTENT_LENGTH {

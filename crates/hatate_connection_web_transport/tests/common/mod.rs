@@ -234,11 +234,16 @@ pub fn allow<T>(value: T) -> WithIndexing<T> {
 
 /// An extended CONNECT request for a WebTransport session at `path`.
 pub fn connect(path: &'static str) -> Headers {
+    connect_with_scheme(Scheme::HTTPS, path)
+}
+
+/// As [`connect`], with `scheme` in `:scheme`.
+pub fn connect_with_scheme(scheme: Scheme, path: &'static str) -> Headers {
     Headers {
         pseudo: PseudoHeaders::Request(Sum2::V1(ExtendedConnect {
             method_indexing: FieldIndexing::Allow,
             protocol: allow(Protocol::from_static("webtransport-h3").unwrap()),
-            scheme: allow(Scheme::HTTPS),
+            scheme: allow(scheme),
             authority: Some(allow(Authority::new(b"example.com").unwrap())),
             path: allow(PathAndQuery::from_static(path).unwrap()),
         })),

@@ -80,7 +80,10 @@ impl<S: Storage> RequestInfo<S> {
         authority: Option<&Authority<AuthorityData<S>>>,
     ) -> Self {
         Self {
-            class: MethodClass::ExtendedConnect(None),
+            class: MethodClass::ExtendedConnect {
+                https: scheme == &Scheme::HTTPS,
+                content: None,
+            },
             explicit: authority.cloned(),
             needs_authority: scheme.is_http_or_https(),
             extended: true,
