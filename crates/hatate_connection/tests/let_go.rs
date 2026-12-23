@@ -1,19 +1,32 @@
 //! Every waker the connection wakes or drops for the application, and the
 //! waker of its driving future, is woken and dropped when nothing borrows the
 //! connection.
+mod common;
+
 use std::{
     cell::{Cell, RefCell},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Wake, Waker},
 };
 
+use common::{
+    played, poll_once,
+    qpack::{Peer, opened_request, trailer_entry, with_trailer_entry},
+    read_frame,
+};
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection, SharedConnectionDriver,
+    driver_declarations::Closing,
+    error::{ConnectionEnd, ConnectionError},
+    protocol::StreamSide,
+    quic::StreamId,
     test_support::{MemoryLayer, memory_layers},
 };
 use hatate_wire::{Role, error_code::ErrorCode, frame::GoawayId};
+use nitori_driver::need::Mut;
 use sakuya_var_int::VarInt;
 
 type Choices = LayerChoices<MemoryLayer>;
@@ -37,20 +50,27 @@ impl SharedConnection for Wrapped {
 }
 
 thread_local! {
-    static CONNECTION: RefCell<Option<Wrapped>> = const { RefCell::new(None) };
-    static WOKEN: Cell<usize> = const { Cell::new(0) };
+    /// Borrows the connection of the test.
+    static BORROW: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    /// How often each task was woken.
+    static WOKEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    static DROPPED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A waker that needs the connection when it is woken and when it is dropped.
-struct Probe;
+const DRIVING: usize = 0;
+const FIRST: usize = 1;
+const SECOND: usize = 2;
+
+/// The waker of a task, by its index in [`WOKEN`]. It needs the connection
+/// when it is woken and when it is dropped.
+struct Probe(usize);
 
 impl Probe {
     fn borrow() {
-        CONNECTION.with_borrow(|connection| {
-            if let Some(connection) = connection {
-                connection.with(|_| ());
-            }
-        });
+        let borrow = BORROW.with_borrow(Clone::clone);
+        if let Some(borrow) = borrow {
+            borrow();
+        }
     }
 }
 
@@ -61,21 +81,37 @@ impl Wake for Probe {
 
     fn wake_by_ref(self: &Arc<Self>) {
         Self::borrow();
-        WOKEN.set(WOKEN.get() + 1);
+        let mut woken = WOKEN.get();
+        woken[self.0] += 1;
+        WOKEN.set(woken);
     }
 }
 
 impl Drop for Probe {
     fn drop(&mut self) {
         Self::borrow();
+        DROPPED.set(DROPPED.get() + 1);
     }
 }
 
-fn probe<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
-    future.poll(&mut Context::from_waker(&Waker::from(Arc::new(Probe))))
+fn woken(task: usize) -> usize {
+    WOKEN.get()[task]
+}
+
+fn reset() {
+    WOKEN.set([0; 3]);
+    DROPPED.set(0);
+}
+
+/// Polls `future` with a new waker of `task`.
+fn probe<F: Future + ?Sized>(task: usize, future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(&Waker::from(Arc::new(Probe(
+        task,
+    )))))
 }
 
 struct Case {
+    connection: Wrapped,
     handle: ConnectionHandle<Wrapped>,
     driver: SharedConnectionDriver<Wrapped>,
     peer: MemoryLayer,
@@ -84,26 +120,47 @@ struct Case {
 impl Case {
     /// A server that waits for its peer, driven by a task with a [`Probe`].
     fn new() -> Self {
+        let mut case = Self::undriven();
+        for _ in 0..4 {
+            assert!(probe(DRIVING, pin!(&mut case.driver)).is_pending());
+        }
+        reset();
+        case
+    }
+
+    /// The same, driven by a task that nothing wakes. The driver wakes its
+    /// task itself when an operation unwinds, inside the borrow.
+    fn unwinding() -> Self {
+        let mut case = Self::undriven();
+        for _ in 0..4 {
+            assert!(poll_once(&mut case.driver).is_pending());
+        }
+        reset();
+        case
+    }
+
+    fn undriven() -> Self {
         let (peer, layer) = memory_layers();
         let connection = Wrapped {
             shared: Rc::new(RefCell::new(Driver::new(layer, Role::Server))),
             outer: Rc::default(),
         };
-        CONNECTION.set(Some(connection.clone()));
-        let mut case = Self {
+        let borrowed = connection.clone();
+        BORROW.set(Some(Rc::new(move || borrowed.with(|_| ()))));
+        Self {
             handle: ConnectionHandle::new(connection.clone()),
-            driver: SharedConnectionDriver::new(connection),
+            driver: SharedConnectionDriver::new(connection.clone()),
+            connection,
             peer,
-        };
-        case.drive();
-        case
+        }
     }
 
-    fn drive(&mut self) {
-        for _ in 0..4 {
-            assert!(probe(pin!(&mut self.driver)).is_pending());
-        }
-        WOKEN.set(0);
+    fn panic_in_an_operation(&self) {
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            self.handle
+                .with_peer_control(|_| panic!("in the operation"));
+        }));
+        assert!(unwound.is_err());
     }
 }
 
@@ -113,11 +170,11 @@ fn an_operation_of_a_handle_wakes_the_driving_future_outside_the_connection() {
     case.handle
         .send_goaway(GoawayId::new(VarInt::from_u32(0)))
         .unwrap();
-    assert_ne!(WOKEN.get(), 0);
+    assert_ne!(woken(DRIVING), 0);
 
     let case = Case::new();
     case.handle.close(ErrorCode::H3_NO_ERROR).unwrap();
-    assert_ne!(WOKEN.get(), 0);
+    assert_ne!(woken(DRIVING), 0);
 }
 
 #[test]
@@ -126,13 +183,13 @@ fn the_settings_wake_the_tasks_that_wait_for_them_outside_the_connection() {
     let handle = case.handle.clone();
     let mut settings = pin!(handle.peer_settings(|_| ()));
     // Another waker replaces nothing: each task that polled is woken.
-    assert!(probe(settings.as_mut()).is_pending());
-    assert!(probe(settings.as_mut()).is_pending());
+    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    assert!(probe(SECOND, settings.as_mut()).is_pending());
     case.peer.open_unidirectional().write(&[0, 4, 0]);
-    WOKEN.set(0);
-    assert!(probe(pin!(&mut case.driver)).is_pending());
-    assert!(WOKEN.get() >= 2);
-    assert!(matches!(probe(settings), Poll::Ready(Ok(()))));
+    reset();
+    assert!(probe(DRIVING, pin!(&mut case.driver)).is_pending());
+    assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
+    assert!(matches!(probe(FIRST, settings), Poll::Ready(Ok(()))));
 }
 
 #[test]
@@ -141,11 +198,128 @@ fn a_dropped_driver_wakes_the_tasks_that_wait_outside_the_connection() {
     let handle = case.handle.clone();
     let mut settings = pin!(handle.peer_settings(|_| ()));
     let mut request = pin!(handle.accept_request());
-    assert!(probe(settings.as_mut()).is_pending());
-    assert!(probe(request.as_mut()).is_pending());
+    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    assert!(probe(SECOND, request.as_mut()).is_pending());
     drop(case.driver);
-    // The driving future as well, which the layer wakes.
-    assert!(WOKEN.get() >= 2);
-    assert!(probe(settings).is_ready());
-    assert!(probe(request).is_ready());
+    assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
+    assert!(probe(FIRST, settings).is_ready());
+    assert!(probe(SECOND, request).is_ready());
+}
+
+#[test]
+fn what_follows_a_panic_wakes_the_tasks_that_wait_outside_the_connection() {
+    for by_handle in [false, true] {
+        let mut case = Case::unwinding();
+        let handle = case.handle.clone();
+        let mut settings = pin!(handle.peer_settings(|_| ()));
+        let mut request = pin!(handle.accept_request());
+        assert!(probe(FIRST, settings.as_mut()).is_pending());
+        assert!(probe(SECOND, request.as_mut()).is_pending());
+        case.panic_in_an_operation();
+        if by_handle {
+            assert!(matches!(case.handle.end(), Some(ConnectionEnd::Panicked)));
+        } else {
+            assert!(matches!(
+                poll_once(&mut case.driver),
+                Poll::Ready(ConnectionEnd::Panicked)
+            ));
+        }
+        assert_eq!((woken(FIRST), woken(SECOND)), (1, 1));
+    }
+}
+
+#[test]
+fn a_panic_after_the_connection_failed_wakes_the_driving_future() {
+    let mut case = Case::new();
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        case.connection.shared.with(|driver| {
+            driver.lend::<Mut<Closing>, _>(|closing| {
+                closing.fail(ConnectionError::SharedStream {
+                    stream: StreamId::new(VarInt::from_u32(3)),
+                    side: StreamSide::Send,
+                });
+            });
+            panic!("in the operation");
+        });
+    }));
+    assert!(unwound.is_err());
+    assert_ne!(woken(DRIVING), 0);
+    // The layer wakes the task itself when the driver closes it.
+    BORROW.set(None);
+    assert!(probe(DRIVING, pin!(&mut case.driver)).is_ready());
+}
+
+/// A wrapper that panics when an operation on it panicked before.
+#[derive(Clone)]
+struct Poisoned(Arc<Mutex<Driver>>);
+
+impl SharedConnection for Poisoned {
+    type Choices = Choices;
+
+    fn with<R>(&self, op: impl FnOnce(&mut Driver) -> R) -> R {
+        op(&mut self.0.lock().unwrap())
+    }
+}
+
+#[test]
+fn a_panic_unwinds_through_a_wrapper_that_cannot_be_borrowed_again() {
+    let (_peer, layer) = memory_layers();
+    let driver = Driver::new(layer, Role::Server);
+    let handle = ConnectionHandle::new(Poisoned(Arc::new(Mutex::new(driver))));
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        handle.with_peer_control(|_| panic!("in the operation"));
+    }));
+    assert!(unwound.is_err());
+}
+
+/// What becomes of a read that waits for the dynamic table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocked {
+    Inserted,
+    Ended,
+    PolledByAnother,
+    Dropped,
+}
+
+#[test]
+fn a_blocked_read_is_woken_or_let_go_outside_the_connection() {
+    for then in [
+        Blocked::Inserted,
+        Blocked::Ended,
+        Blocked::PolledByAnother,
+        Blocked::Dropped,
+    ] {
+        let mut played = played(Role::Client);
+        let peer = Peer::open(&played);
+        let (mut reader, _writer, raw) = opened_request(&mut played);
+        raw.send.write(&with_trailer_entry(&[0xd9]));
+        played.settle();
+        let handle = played.driver.handle();
+        BORROW.set(Some(Rc::new(move || {
+            handle.end();
+        })));
+        let mut reading = Box::pin(read_frame(&mut reader));
+        assert!(probe(FIRST, reading.as_mut()).is_pending());
+        reset();
+        match then {
+            Blocked::Inserted => {
+                peer.send(&trailer_entry());
+                played.settle();
+            }
+            Blocked::Ended => {
+                played.driver.close(ErrorCode::H3_NO_ERROR).unwrap();
+                played.settle();
+            }
+            Blocked::PolledByAnother => {
+                assert!(probe(SECOND, reading.as_mut()).is_pending());
+            }
+            Blocked::Dropped => {
+                drop(reading);
+                drop(reader);
+            }
+        }
+        let wakes = matches!(then, Blocked::Inserted | Blocked::Ended);
+        assert_eq!(woken(FIRST) != 0, wakes, "{then:?}");
+        assert_eq!(DROPPED.get(), 1, "{then:?}");
+    }
 }

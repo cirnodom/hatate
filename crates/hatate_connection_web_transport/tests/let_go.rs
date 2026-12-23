@@ -6,13 +6,16 @@ mod common;
 
 use std::{
     cell::{Cell, RefCell},
+    num::NonZeroUsize,
     pin::{Pin, pin},
+    rc::Rc,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
 };
 
 use common::{EstablishedPair, poll, var_int};
-use hatate_connection::SharedConnectionDriver;
+use hatate_connection::{SharedConnection as _, SharedConnectionDriver};
+use nitori_io::ReadChunkHostExt as _;
 
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -83,5 +86,95 @@ fn an_arrival_and_the_end_wake_what_waits_for_a_stream_outside_the_connection() 
             }
             assert!(GONE.get());
         }
+    }
+}
+
+thread_local! {
+    /// Borrows the connection of the test.
+    static BORROW: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static WOKEN: Cell<usize> = const { Cell::new(0) };
+    static DROPPED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A waker that needs the connection when it is woken and when it is dropped.
+struct Probe;
+
+impl Probe {
+    fn borrow() {
+        let borrow = BORROW.with_borrow(Clone::clone);
+        if let Some(borrow) = borrow {
+            borrow();
+        }
+    }
+}
+
+impl Wake for Probe {
+    fn wake(self: Arc<Self>) {
+        Self::borrow();
+        WOKEN.set(WOKEN.get() + 1);
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        Self::borrow();
+        DROPPED.set(DROPPED.get() + 1);
+    }
+}
+
+/// Polls `future`, which waits, with a new [`Probe`].
+fn wait<F: Future + ?Sized>(future: Pin<&mut F>) {
+    let waker = Waker::from(Arc::new(Probe));
+    assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+}
+
+#[test]
+fn several_tasks_that_wait_for_a_stream_are_woken_outside_the_connection() {
+    let pair = EstablishedPair::new();
+    let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
+    let shared = pair.server.shared.clone();
+    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    let session = pair.server_session.id();
+    let streams = pair.server_session.share();
+    let mut first = pin!(streams.accept_unidirectional());
+    let mut second = pin!(streams.accept_unidirectional());
+    wait(first.as_mut());
+    wait(second.as_mut());
+    let stream = pair.client.layer.open_unidirectional();
+    stream.write(&[0x40, 0x54]);
+    stream.write(&var_int(session.get().get()));
+    assert!(poll(pin!(&mut driver)).is_pending());
+    assert_eq!((WOKEN.get(), DROPPED.get()), (2, 2));
+}
+
+#[test]
+fn a_read_of_a_stream_is_woken_or_let_go_outside_the_connection() {
+    for ended in [false, true] {
+        let pair = EstablishedPair::new();
+        let mut driver = SharedConnectionDriver::new(pair.server.shared.clone());
+        let shared = pair.server.shared.clone();
+        BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+        let session = pair.server_session.id();
+        let streams = pair.server_session.share();
+        let peer = pair.client.layer.open_unidirectional();
+        peer.write(&[0x40, 0x54]);
+        peer.write(&var_int(session.get().get()));
+        assert!(poll(pin!(&mut driver)).is_pending());
+        let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.accept_unidirectional())) else {
+            panic!("the stream arrived");
+        };
+        let mut read = Box::pin(stream.read_chunk_unpin(NonZeroUsize::MIN));
+        wait(read.as_mut());
+        // The stream drops its waker, and the connection has the last.
+        peer.write(&[0]);
+        WOKEN.set(0);
+        DROPPED.set(0);
+        if ended {
+            drop(driver);
+        } else {
+            drop(read);
+            drop(stream);
+        }
+        assert_eq!((WOKEN.get(), DROPPED.get()), (usize::from(ended), 1));
     }
 }

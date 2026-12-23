@@ -1,11 +1,11 @@
 //! The connection wakes the tasks of the application, and drops the wakers it
 //! kept, when nothing borrows it: a waker may run its task at once, or be all
 //! that keeps the task, and the handles in the task borrow the connection.
-use std::{cell::Cell, sync::Arc, task::Wake};
+use std::{cell::Cell, pin::Pin, sync::Arc, task::Wake};
 
 use super::{waiting::requesting, *};
 
-type Task = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+type Task = Pin<Box<dyn Future<Output = ()>>>;
 
 thread_local! {
     /// The task of the test, which its [`Owner`] keeps.
@@ -124,4 +124,58 @@ fn a_request_and_the_end_wake_what_waits_for_a_request_outside_the_connection() 
             assert!(GONE.get());
         }
     }
+}
+
+thread_local! {
+    /// Borrows the connection of the test.
+    static BORROW: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static WOKEN: Cell<usize> = const { Cell::new(0) };
+    static DROPPED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A waker that needs the connection when it is woken and when it is dropped.
+struct Probe;
+
+impl Probe {
+    fn borrow() {
+        let borrow = BORROW.with_borrow(Clone::clone);
+        if let Some(borrow) = borrow {
+            borrow();
+        }
+    }
+}
+
+impl Wake for Probe {
+    fn wake(self: Arc<Self>) {
+        Self::borrow();
+        WOKEN.set(WOKEN.get() + 1);
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        Self::borrow();
+        DROPPED.set(DROPPED.get() + 1);
+    }
+}
+
+/// Polls `future`, which waits, with a new [`Probe`].
+fn wait<F: Future + ?Sized>(future: Pin<&mut F>) {
+    let waker = Waker::from(Arc::new(Probe));
+    assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+}
+
+#[test]
+fn a_read_that_is_given_up_lets_go_of_its_waker_outside_the_connection() {
+    let (mut case, mut stream, peer) = requesting(OK);
+    read_head(&mut case, &mut stream);
+    let shared = case.shared.clone();
+    BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+    let mut read = Box::pin(stream.receive.next_frame::<RequestStreamFrame<_>>());
+    wait(read.as_mut());
+    // The stream drops its waker, and the connection has the last.
+    peer.send.write(&[0]);
+    assert_eq!(DROPPED.get(), 0);
+    drop(read);
+    assert_eq!(DROPPED.get(), 1);
 }

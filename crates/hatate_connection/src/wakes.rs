@@ -73,9 +73,10 @@ impl Wakes {
         }
     }
 
-    /// Wakes a call of the driver. While the driver runs, that only marks the
-    /// call, which then gets its turn before the driver is done; at any other
-    /// time it wakes the task that drives the connection.
+    /// Wakes a call of the driver, which can also wake the task that drives
+    /// the connection, but no other task. While the driver runs, the call is
+    /// woken at once, to get its turn before the driver is done. At any other
+    /// time it is woken when nothing borrows the connection.
     pub(crate) fn wake_call(&mut self, waker: Waker) {
         match &self.connection {
             Some(marks) if !marks.driving.load(Ordering::Relaxed) => self.wake(waker),

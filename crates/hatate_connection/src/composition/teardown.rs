@@ -92,6 +92,8 @@ impl<T: ConnectionComposition> Drop for Released<T> {
 struct UnwindNotice<'a> {
     outer: Option<&'a Waker>,
     wakes: &'a mut Wakes,
+    /// [`ConnectionDriver::unwound`].
+    unwound: &'a mut bool,
 }
 
 impl UnwindNotice<'_> {
@@ -102,6 +104,7 @@ impl UnwindNotice<'_> {
 
 impl Drop for UnwindNotice<'_> {
     fn drop(&mut self) {
+        *self.unwound = true;
         if let Some(outer) = self.outer {
             self.wakes.wake(outer.clone());
         }
@@ -207,12 +210,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         &mut self,
         op: impl FnOnce(&mut Driver<T::Driver>) -> Result<R, OperateError>,
     ) -> Option<R> {
+        // The driver would drop its tree at once, while the connection is
+        // borrowed.
+        if self.unwound {
+            self.teardown_panicked();
+        }
         let Tree::Running(driver) = &mut self.tree else {
             return None;
         };
         let notice = UnwindNotice {
             outer: self.outer.as_ref(),
             wakes: &mut self.released.wakes,
+            unwound: &mut self.unwound,
         };
         let out = op(driver);
         notice.disarm();
@@ -253,9 +262,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.released.take()
     }
 
-    /// Ends an operation that unwound. The tree is not entered again here: the
-    /// next operation tears it down.
+    /// Ends an operation that unwound. When it unwound through the driver, the
+    /// tree is not entered again here: the next operation tears it down.
     pub(crate) fn leave_unwound(&mut self) -> Released<T> {
+        if !self.unwound {
+            return self.leave();
+        }
         self.entered = false;
         self.released.take()
     }

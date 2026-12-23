@@ -489,7 +489,7 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// keeps them until then in the
     /// [`Wakes`](crate::driver_declarations::Wakes) that
     /// [`ConnectionStart::wakes`](crate::driver_declarations::ConnectionStart::wakes)
-    /// gives.
+    /// gives. Called only when [`TRACKS`](Self::TRACKS) is set.
     fn collect_wakes(_driver: &mut ConnectionDriver<T>, _wakes: &mut Wakes) {}
 }
 

@@ -310,6 +310,9 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     released: Released<T>,
     /// Whether an operation runs whose caller takes `released`.
     entered: bool,
+    /// Whether an operation unwound through the driver, whose tree is to be
+    /// torn down and not entered again.
+    unwound: bool,
     /// Whether `Future::poll` has already returned `Poll::Ready(ConnectionEnd)`.
     completed: bool,
 }
@@ -394,6 +397,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             opening: Vec::new(),
             released: Released::new(wakes),
             entered: false,
+            unwound: false,
             completed: false,
         }
     }
@@ -715,6 +719,9 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     fn drive(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
         let this = self;
         assert!(!this.completed, "a connection is not polled after it ended");
+        if this.unwound {
+            this.teardown_panicked();
+        }
         let driver = match &mut this.tree {
             Tree::Ended(outside) => {
                 this.completed = true;
@@ -726,9 +733,12 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             Some(outer) => this.released.wakes.replace(outer, cx.waker()),
             outer @ None => *outer = Some(cx.waker().clone()),
         }
+        // Until the driver returns.
+        this.unwound = true;
         this.released.wakes.set_driving(true);
         let polled = Pin::new(driver).poll(cx);
         this.released.wakes.set_driving(false);
+        this.unwound = false;
         match polled {
             Poll::Ready(()) => {
                 this.teardown_panicked();

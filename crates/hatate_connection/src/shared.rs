@@ -10,7 +10,6 @@
 //! ([`nitori_sync::SharedState`]). The host spawns the future on the wrapper,
 //! not on the connection itself.
 use core::{
-    cell::Cell,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -19,7 +18,8 @@ use core::{
 use nitori_sync::SharedState;
 
 use crate::{
-    ConnectionComposition, ConnectionDriver, config::ConnectionChoices, error::ConnectionEnd,
+    ConnectionComposition, ConnectionDriver, composition::Released, config::ConnectionChoices,
+    error::ConnectionEnd,
 };
 
 /// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
@@ -99,20 +99,22 @@ impl<S: SharedConnection> Borrow for Connection<'_, S> {
     }
 }
 
-/// Takes what an operation left for later when it unwound: the borrow it had
-/// ended with it.
-struct Unwound<'a, B: Borrow> {
-    shared: &'a B,
-    /// Whether the operation runs. It does not when the connection could not
-    /// be borrowed, which panics and must not be tried again.
-    runs: &'a Cell<bool>,
+/// Ends an operation while its borrow lasts, and gives what it left for later
+/// to the caller, also when it unwinds: borrowing again then could panic, as a
+/// poisoned mutex does.
+struct Leaving<'a, T: ConnectionComposition> {
+    driver: &'a mut ConnectionDriver<T>,
+    released: &'a mut Option<Released<T>>,
+    completed: bool,
 }
 
-impl<B: Borrow> Drop for Unwound<'_, B> {
+impl<T: ConnectionComposition> Drop for Leaving<'_, T> {
     fn drop(&mut self) {
-        if self.runs.get() {
-            drop(self.shared.borrow(ConnectionDriver::leave_unwound));
-        }
+        *self.released = Some(if self.completed {
+            self.driver.leave()
+        } else {
+            self.driver.leave_unwound()
+        });
     }
 }
 
@@ -120,17 +122,17 @@ fn operate_through<B: Borrow, R>(
     shared: &B,
     op: impl FnOnce(&mut ConnectionDriver<B::Composition>) -> R,
 ) -> R {
-    let runs = Cell::new(false);
-    let _unwound = Unwound {
-        shared,
-        runs: &runs,
-    };
-    let (output, released) = shared.borrow(|driver| {
+    let mut released = None;
+    let output = shared.borrow(|driver| {
         driver.enter();
-        runs.set(true);
-        let output = op(driver);
-        runs.set(false);
-        (output, driver.leave())
+        let mut leaving = Leaving {
+            driver,
+            released: &mut released,
+            completed: false,
+        };
+        let output = op(leaving.driver);
+        leaving.completed = true;
+        output
     });
     drop(released);
     output
