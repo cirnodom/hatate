@@ -1,0 +1,120 @@
+//! The same for the start of a stream: the QUIC layer may wake the peer that
+//! accepts or reads it, a task of the same thread, from the call that opens it
+//! or writes its header.
+use std::{
+    cell::RefCell,
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    rc::Rc,
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+};
+
+use hatate_connection::{SharedConnection as _, quic::QuicLayer};
+use hatate_connection_web_transport::{OpenError, StreamAccessError};
+use hatate_wire::error_code::ErrorCode;
+use hatate_wire_web_transport::WT_SESSION_GONE;
+use nitori_io::ReadChunkHostExt as _;
+
+use super::{
+    BORROW, WOKEN,
+    common::{EstablishedPair, poll},
+    reset, wait,
+};
+
+/// Does once what the test asks for, when it is woken.
+struct Does;
+
+thread_local! {
+    static WHAT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+impl Wake for Does {
+    fn wake(self: Arc<Self>) {
+        if let Some(what) = WHAT.take() {
+            what();
+        }
+    }
+}
+
+/// Has the peer do `what` when the client opens a stream.
+fn when_it_opens<F: Future>(accepting: Pin<&mut F>, what: impl FnOnce() + 'static) {
+    WHAT.set(Some(Box::new(what)));
+    let waker = Waker::from(Arc::new(Does));
+    let cx = &mut Context::from_waker(&waker);
+    assert!(accepting.poll(cx).is_pending());
+}
+
+#[test]
+fn the_header_of_a_stream_wakes_its_reader_outside_the_connection() {
+    for taken in [1, 3] {
+        let pair = EstablishedPair::new();
+        let shared = pair.client.shared.clone();
+        BORROW.set(Some(Rc::new(move || shared.with(|_| ()))));
+        reset();
+        let layer = pair.server.layer.clone();
+        let mut accepting = pin!(QuicLayer::accept_unidirectional(&layer));
+        let peer = layer.clone();
+        when_it_opens(accepting.as_mut(), move || {
+            let mut stream = peer.accept_unidirectional().expect("the client opened it");
+            wait(0, pin!(stream.read_chunk_unpin(NonZeroUsize::MIN)));
+            // The waker stays with the layer.
+            core::mem::forget(stream);
+        });
+        pair.client.layer.limit_next_write(taken);
+        let streams = pair.client_session.share();
+        assert!(poll(pin!(streams.open_unidirectional())).is_ready());
+        assert_eq!(WOKEN.get(), [1, 0, 0]);
+    }
+}
+
+#[test]
+fn a_session_that_ends_while_a_stream_opens_leaves_the_header_to_the_driver() {
+    for bidirectional in [false, true] {
+        for taken in 0..3 {
+            let pair = EstablishedPair::new();
+            let streams = pair.client_session.share();
+            let mut session = Box::pin(pair.client_session);
+            let end = move || {
+                let session = session.as_mut();
+                session.abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap();
+            };
+            pair.client.layer.limit_next_write(taken);
+            let layer = &pair.server.layer;
+            let (ended, peer) = if bidirectional {
+                let mut accepting = pin!(QuicLayer::accept_bidirectional(layer));
+                when_it_opens(accepting.as_mut(), end);
+                let ended = is_ended(poll(pin!(streams.open_bidirectional())));
+                let Poll::Ready(Ok(stream)) = poll(accepting) else {
+                    panic!("the stream opened");
+                };
+                assert_eq!(stream.send.stopped(), Some(WT_SESSION_GONE));
+                (ended, stream.receive)
+            } else {
+                let mut accepting = pin!(QuicLayer::accept_unidirectional(layer));
+                when_it_opens(accepting.as_mut(), end);
+                let ended = is_ended(poll(pin!(streams.open_unidirectional())));
+                let Poll::Ready(Ok(stream)) = poll(accepting) else {
+                    panic!("the stream opened");
+                };
+                (ended, stream)
+            };
+            assert!(ended);
+            assert_eq!(peer.reset_code(), None);
+            peer.grant_write(3);
+            pair.client.poll_driver();
+            assert_eq!(peer.read_available().len(), 3);
+            assert_eq!(peer.reset_code(), Some(WT_SESSION_GONE));
+            assert_eq!(peer.sending_handles(), 0);
+        }
+    }
+}
+
+fn is_ended<T, L, H, P>(opened: Poll<Result<T, OpenError<L, H, P>>>) -> bool {
+    matches!(
+        opened,
+        Poll::Ready(Err(OpenError::Access {
+            source: StreamAccessError::Ended { .. }
+        }))
+    )
+}

@@ -476,3 +476,35 @@ fn the_driver_goes_on_with_a_header_when_the_transport_wakes_it() {
         assert_eq!(peer.reset_code(), None);
     }
 }
+
+#[test]
+fn the_driver_writes_a_header_that_joins_one_that_waits() {
+    let pair = EstablishedPair::new();
+    let handle = pair.client_session.share();
+    let signal = Arc::new(Signal::default());
+    let drive = || {
+        let mut driver = pair.client.shared.borrow_mut();
+        assert!(signal.poll(Pin::new(&mut *driver)).is_pending());
+    };
+    let open = || {
+        pair.client.layer.limit_next_write(1);
+        let Poll::Ready(Ok(send)) = poll(pin!(handle.open_unidirectional())) else {
+            panic!("only stream credit delays an open")
+        };
+        (send, pair.server.layer.accept_unidirectional().unwrap())
+    };
+    let (_first, waits) = open();
+    drive();
+    signal.take();
+    let (_second, peer) = open();
+    // The transport has no waker of the driver for the second one yet.
+    peer.grant_write(HEADER.len());
+    assert!(signal.take());
+    drive();
+    assert_eq!(peer.read_available(), HEADER);
+    assert_eq!(waits.read_available(), HEADER[..1]);
+    waits.grant_write(HEADER.len());
+    assert!(signal.take());
+    drive();
+    assert_eq!(waits.read_available(), HEADER[1..]);
+}
