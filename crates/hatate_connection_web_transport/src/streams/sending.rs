@@ -135,7 +135,10 @@ pub(super) fn catch_up<W: ResetStreamAt>(
     let ending = match header {
         HeaderState::Waits => return,
         HeaderState::Whole => asked.take(),
-        HeaderState::Refused => Some(Ending::Abandon),
+        HeaderState::Refused => {
+            *asked = None;
+            Some(Ending::Abandon)
+        }
     };
     if let Some(ending) = ending {
         ending.end(writer);

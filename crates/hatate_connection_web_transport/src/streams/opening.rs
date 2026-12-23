@@ -125,9 +125,16 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             mut writer,
             size,
             header,
-            // Dropped outside the connection, if it has ended.
-            mut rest,
         } = begun;
+        let (whole, refused) = (
+            matches!(header, FirstWrite::Whole),
+            matches!(header, FirstWrite::Refused),
+        );
+        // Dropped outside the connection, if it has ended.
+        let mut rest = match header {
+            FirstWrite::Waits(heading) => Some(heading),
+            FirstWrite::Whole | FirstWrite::Refused => None,
+        };
         let kept = lend_sessions(&self.connection, |loan| {
             let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan else {
                 return None;
@@ -141,14 +148,11 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 book.live.keep_heading(writer.stream_id(), heading);
             }
             live.then(|| {
-                let send = self.send(book, writer.clone(), size);
-                if let Some(Some(sending)) = book.live.writes.get_mut(&writer.stream_id()) {
-                    sending.refused = header == HeaderState::Refused;
-                }
+                let send = self.send(book, writer.clone(), size, refused);
                 keep(book, send)
             })
         });
-        if kept.is_none() && header == HeaderState::Whole {
+        if kept.is_none() && whole {
             let _ = writer.reset_stream_at(WT_SESSION_GONE, size);
         }
         kept.ok_or(StreamAccessError::Ended {
@@ -181,14 +185,22 @@ impl<R: ReceiveStream> Drop for Untaken<R> {
     }
 }
 
+/// What the first write of a header left.
+enum FirstWrite<W, O> {
+    /// The rest of it, for the driver.
+    Waits(Heading<W, O>),
+    /// Nothing.
+    Whole,
+    /// The transport took no more of it.
+    Refused,
+}
+
 /// A new sending direction, of whose header the transport took what it had
 /// room for.
 struct Begun<S: WebTransportConnection> {
     writer: Writer<S>,
     size: VarInt,
-    header: HeaderState,
-    /// The header, if it waits.
-    rest: Option<Heading<Writer<S>, Options<S>>>,
+    header: FirstWrite<Writer<S>, Options<S>>,
 }
 
 impl<S: WebTransportConnection> Begun<S> {
@@ -212,20 +224,19 @@ impl<S: WebTransportConnection> Begun<S> {
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending();
         let header = if waits {
-            HeaderState::Waits
+            FirstWrite::Waits(heading)
         } else if heading.reset_kind().is_some() {
-            HeaderState::Refused
+            FirstWrite::Refused
         } else {
-            HeaderState::Whole
+            FirstWrite::Whole
         };
-        if header != HeaderState::Refused {
+        if !matches!(header, FirstWrite::Refused) {
             unwritten.0 = None;
         }
         Ok(Self {
             writer,
             size,
             header,
-            rest: waits.then_some(heading),
         })
     }
 }

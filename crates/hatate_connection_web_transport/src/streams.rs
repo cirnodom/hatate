@@ -155,7 +155,7 @@ struct Sending<W> {
     end: End<W>,
     header_len: VarInt,
     /// The transport took no more of the header. The stream is reset, or is
-    /// about to be, and nothing can keep the header in a reset.
+    /// about to be, and no reset can keep the header.
     refused: bool,
 }
 
@@ -408,7 +408,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                         let header = stream.receive.header;
                         BidirectionalStream {
                             receive: self.receive(b, stream.receive.io, Some(header)),
-                            send: self.send(b, stream.send.into_shared(), VarInt::ZERO),
+                            send: self.send(b, stream.send.into_shared(), VarInt::ZERO, false),
                         }
                     })
             })?;
@@ -437,6 +437,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         b: &mut SessionStreams<Layer<S>, Share<S>>,
         io: Writer<S>,
         head: VarInt,
+        refused: bool,
     ) -> Send<S> {
         let id = io.stream_id();
         b.live.writes.insert(
@@ -444,7 +445,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             Some(Sending {
                 end: End::new(io.clone()),
                 header_len: head,
-                refused: false,
+                refused,
             }),
         );
         Send {

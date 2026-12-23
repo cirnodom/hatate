@@ -207,54 +207,78 @@ impl std::task::Wake for Does {
 }
 
 #[test]
-fn a_reset_after_a_header_that_was_refused_does_not_go_before_the_end_of_the_stream() {
-    let rig = established();
-    let (first_script, mut first, mut first_peer) = stalled(&rig);
-    let (script, mut send, peer) = stalled(&rig);
-    first
-        .reset_at(StreamErrorCode::new(1), VarInt::ZERO)
-        .unwrap();
-    // The end of the first stream wakes a task that resets the second.
-    let result = Rc::new(RefCell::new(None));
-    let what = {
-        let (result, peer) = (result.clone(), peer.clone());
-        move || {
-            assert_eq!(peer.reset_code(), None);
-            let reset = send.reset_at(StreamErrorCode::new(9), VarInt::ZERO);
-            *result.borrow_mut() = Some(reset.is_err());
-            assert_eq!(peer.reset_code(), Some(ErrorCode::H3_INTERNAL_ERROR));
+fn what_follows_a_header_that_was_refused_does_not_go_before_the_end_of_the_stream() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Uses {
+        Writes,
+        Finishes,
+        Resets,
+        Commits,
+    }
+    for then in [Uses::Writes, Uses::Finishes, Uses::Resets, Uses::Commits] {
+        let rig = established();
+        let (first_script, mut first, mut first_peer) = stalled(&rig);
+        let (script, mut send, peer) = stalled(&rig);
+        first
+            .reset_at(StreamErrorCode::new(1), VarInt::ZERO)
+            .unwrap();
+        if then == Uses::Commits {
+            send.finish().unwrap();
         }
-    };
-    let waker = Waker::from(std::sync::Arc::new(Does));
-    let mut driver = pin!(SharedConnectionDriver::new(rig.driver.clone()));
-    // The header of the first is whole before that of the second is refused.
-    wake(&script, Then::TakesNothing);
-    wake(&first_script, Then::Writes);
-    // The rest of the header wakes the reader of the first as well, while the
-    // driver has the connection. It reads on.
-    let again = waker.clone();
-    let mut read = Box::pin(async move {
-        use nitori_io::ReadChunkHostExt as _;
-        while let Ok(Some(_)) = first_peer
-            .read_chunk_unpin(std::num::NonZeroUsize::MIN)
-            .await
-        {}
-    });
-    assert!(
-        read.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    WOKEN.set(Some(Box::new(move || {
-        WOKEN.set(Some(Box::new(what)));
+        // The end of the first stream wakes a task that uses the second.
+        let result = Rc::new(RefCell::new(None));
+        let what = {
+            let (result, peer) = (result.clone(), peer.clone());
+            move || {
+                assert_eq!(peer.reset_code(), None);
+                *result.borrow_mut() = Some(match then {
+                    Uses::Writes => {
+                        let write = poll(pin!(send.write_all_unpin(&b"late"[..], ())));
+                        matches!(write, Poll::Ready(Err(_)))
+                    }
+                    Uses::Finishes => send.finish().is_err(),
+                    Uses::Resets => send
+                        .reset_at(StreamErrorCode::new(9), VarInt::ZERO)
+                        .is_err(),
+                    Uses::Commits => {
+                        let committed = poll(pin!(send.all_data_committed()));
+                        matches!(committed, Poll::Ready(Err(_)))
+                    }
+                });
+                assert_eq!(peer.reset_code(), Some(ErrorCode::H3_INTERNAL_ERROR));
+            }
+        };
+        let waker = Waker::from(std::sync::Arc::new(Does));
+        let mut driver = pin!(SharedConnectionDriver::new(rig.driver.clone()));
+        // The header of the first is whole before that of the second is refused.
+        wake(&script, Then::TakesNothing);
+        wake(&first_script, Then::Writes);
+        // The rest of the header wakes the reader of the first as well, while the
+        // driver has the connection. It reads on.
+        let again = waker.clone();
+        let mut read = Box::pin(async move {
+            use nitori_io::ReadChunkHostExt as _;
+            while let Ok(Some(_)) = first_peer
+                .read_chunk_unpin(std::num::NonZeroUsize::MIN)
+                .await
+            {}
+        });
         assert!(
             read.as_mut()
-                .poll(&mut Context::from_waker(&again))
+                .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-    })));
-    assert!(poll(driver.as_mut()).is_pending());
-    assert_eq!(result.take(), Some(true));
+        WOKEN.set(Some(Box::new(move || {
+            WOKEN.set(Some(Box::new(what)));
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(&again))
+                    .is_pending()
+            );
+        })));
+        assert!(poll(driver.as_mut()).is_pending());
+        assert_eq!(result.take(), Some(true), "{then:?}");
+    }
 }
 
 #[test]
