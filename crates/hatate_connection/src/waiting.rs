@@ -6,6 +6,7 @@ use crate::{
     ConnectionComposition, ConnectionDriver, SharedConnection,
     protocol::{StreamSide, TrackRequestStreams},
     quic::StreamId,
+    shared::Operate as _,
 };
 
 /// Whether the protocol parts keep the waker of one operation, and where.
@@ -29,7 +30,7 @@ impl<S: SharedConnection> Waiting<S> {
         if !ConnectionDriver::<S::Composition>::TRACKS {
             return;
         }
-        let kept = shared.with(|driver| {
+        let kept = shared.operate(|driver| {
             <S::Composition as ConnectionComposition>::Protocol::waits(
                 driver,
                 stream,
@@ -47,7 +48,7 @@ impl<S: SharedConnection> Waiting<S> {
     /// The operation is over: the parts drop its waker, if they keep it.
     pub(crate) fn over(&mut self) {
         if let Some((shared, stream, side)) = self.0.take() {
-            shared.with(|driver| {
+            shared.operate(|driver| {
                 <S::Composition as ConnectionComposition>::Protocol::waits_no_more(
                     driver, stream, side,
                 );

@@ -286,6 +286,7 @@ mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod waiting;
+mod wakes;
 
 /// What [`composition!`] writes for [`Http`].
 #[doc(hidden)]
@@ -357,6 +358,7 @@ pub mod driver_declarations {
             Connection, ConnectionStart, PeerStart, PeerUnidirectional, RequestStart,
             RequestStream, WakePriority,
         },
+        wakes::Wakes,
     };
 
     #[nitori_driver::reexport_declarations(part)]

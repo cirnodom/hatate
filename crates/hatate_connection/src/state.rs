@@ -21,6 +21,7 @@ use crate::{
     origins::CounterOf,
     protocol::{SettingList, streams::Wires},
     quic::{Metadata, QuicLayer, SendStream as _, StreamId},
+    wakes::Wakes,
 };
 
 #[derive(Numbered)]
@@ -121,9 +122,21 @@ pub struct Closing {
     /// How the connection ended, which the driver takes to complete with.
     pub(crate) end: Option<ConnectionEnd>,
     waker: Option<Waker>,
+    wakes: Wakes,
 }
 
 impl Closing {
+    pub(crate) fn new(wakes: Wakes) -> Self {
+        Self {
+            wakes,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
+    }
+
     /// Records the failure that ends the connection, unless an earlier
     /// reason does, and wakes the call that closes the layer. For the driver
     /// parts of extensions; not stable.
@@ -144,7 +157,7 @@ impl Closing {
             self.reason = Some(reason);
         }
         if let Some(waker) = self.waker.take() {
-            waker.wake();
+            self.wakes.wake_call(waker);
         }
     }
 
@@ -170,6 +183,7 @@ pub struct PeerSide<T: crate::ConnectionComposition> {
     /// The wakers of the tasks waiting for the peer's SETTINGS frame: one for
     /// each task, and so no more than there are tasks.
     settings_wakers: Vec<Waker>,
+    wakes: Wakes,
 }
 
 impl<T: crate::ConnectionComposition> Numbered for PeerSide<T> {
@@ -184,8 +198,9 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
         self.received.settings()
     }
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(wakes: Wakes) -> Self {
         Self {
+            wakes,
             control: false,
             qpack_encoder: false,
             qpack_decoder: false,
@@ -199,11 +214,13 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
         self.received.view()
     }
 
+    pub(crate) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
+    }
+
     /// Extracts the peer's settings and identifiers to keep outside the tree
-    /// after it ends, and moves every waiting task's waker into `out` to be
-    /// woken once `Tree::Ended` is settled.
-    pub(crate) fn take_summary_and_wakers(&mut self, out: &mut Vec<Waker>) -> PeerSummary<T> {
-        out.append(&mut self.settings_wakers);
+    /// after it ends.
+    pub(crate) fn take_summary(&mut self) -> PeerSummary<T> {
         core::mem::replace(&mut self.received, PeerSummary::empty())
     }
 
@@ -225,9 +242,7 @@ impl<T: crate::ConnectionComposition> PeerSide<T> {
     /// application are; a task that dropped its wait leaves its waker until
     /// the next wake.
     pub(crate) fn wake_settings_waiters(&mut self) {
-        for waker in self.settings_wakers.drain(..) {
-            waker.wake();
-        }
+        self.wakes.wake_all(self.settings_wakers.drain(..));
     }
 }
 
@@ -363,9 +378,21 @@ pub struct LocalSide {
     waker: Option<Waker>,
     /// Opening progress of local unidirectional critical streams.
     stream_stage: LocalStreamStage,
+    wakes: Wakes,
 }
 
 impl LocalSide {
+    pub(crate) fn new(wakes: Wakes) -> Self {
+        Self {
+            wakes,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
+    }
+
     /// Whether this endpoint's SETTINGS frame was sent: its control stream
     /// is open, and the frame is the first written to it. For the driver
     /// parts of extensions; not stable.
@@ -413,7 +440,7 @@ impl LocalSide {
         self.requested = Some(id);
         self.unsent = true;
         if let Some(waker) = self.waker.take() {
-            waker.wake();
+            self.wakes.wake_call(waker);
         }
         Ok(())
     }
@@ -445,7 +472,7 @@ impl LocalSide {
             } => {
                 self.stream_stage = LocalStreamStage::OpeningEncoder { decoder_waker };
                 if let Some(waker) = encoder_waker {
-                    waker.wake();
+                    self.wakes.wake_call(waker);
                 }
             }
             other => {
@@ -474,7 +501,7 @@ impl LocalSide {
         match prev {
             LocalStreamStage::OpeningEncoder { decoder_waker } => {
                 if let Some(waker) = decoder_waker {
-                    waker.wake();
+                    self.wakes.wake_call(waker);
                 }
             }
             other => {
@@ -568,6 +595,7 @@ pub struct Incoming<T: ConnectionComposition> {
     /// The highest stream of a request that was queued, if one was: the
     /// application has taken it, or it waits to be taken.
     dispatched: Option<StreamId>,
+    wakes: Wakes,
 }
 
 impl<T: ConnectionComposition> Numbered for Incoming<T> {
@@ -575,8 +603,9 @@ impl<T: ConnectionComposition> Numbered for Incoming<T> {
 }
 
 impl<T: ConnectionComposition> Incoming<T> {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(wakes: Wakes) -> Self {
         Self {
+            wakes,
             queue: VecDeque::new(),
             wakers: Vec::new(),
             dispatched: None,
@@ -629,15 +658,11 @@ impl<T: ConnectionComposition> Incoming<T> {
     /// which no more than the tasks of the application are; a task that
     /// dropped its wait leaves its waker until the next wake.
     pub(crate) fn wake_all(&mut self) {
-        for waker in self.wakers.drain(..) {
-            waker.wake();
-        }
+        self.wakes.wake_all(self.wakers.drain(..));
     }
 
-    /// Moves all waiting task wakers into `out` to be woken once `Tree::Ended`
-    /// is settled.
-    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
-        out.append(&mut self.wakers);
+    pub(crate) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
     }
 
     /// Whether the request stream `stream` waits in the queue for the

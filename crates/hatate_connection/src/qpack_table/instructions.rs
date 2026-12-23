@@ -31,7 +31,7 @@ use nitori_call::{ReceiverAccess, call};
 use nitori_io::{Value, Write};
 use snafu::Snafu;
 
-use crate::quic::StreamId;
+use crate::{quic::StreamId, wakes::Wakes};
 
 /// More instructions wait to be written than the connection puts up with,
 /// while the write of the earlier ones is held up: the peer does not let the
@@ -86,17 +86,19 @@ pub(crate) struct DecoderInstructions {
     told: u64,
     /// The call that writes the instructions.
     writer: Writer,
+    wakes: Wakes,
 }
 
 impl DecoderInstructions {
     /// No instruction waits, and `maximum` may while the write is held up.
     /// The call that writes starts busy, for it has the stream to open.
-    pub(crate) const fn new(maximum: usize) -> Self {
+    pub(crate) const fn new(maximum: usize, wakes: Wakes) -> Self {
         Self {
             maximum,
             queue: VecDeque::new(),
             told: 0,
             writer: Writer::Busy,
+            wakes,
         }
     }
 
@@ -142,13 +144,17 @@ impl DecoderInstructions {
         self.push(Queued::Cancellation { stream })
     }
 
+    pub(super) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
+    }
+
     /// Wakes the call that writes: there is something to write, or there may
     /// be, as the table received insertions.
     pub(crate) fn wake(&mut self) {
         if let Writer::Waiting(waker) = &mut self.writer
             && let Some(waker) = waker.take()
         {
-            waker.wake();
+            self.wakes.wake_call(waker);
         }
     }
 
@@ -261,13 +267,13 @@ mod tests {
 
     #[test]
     fn nothing_is_written_while_nothing_is_queued_or_inserted() {
-        let mut instructions = DecoderInstructions::new(8);
+        let mut instructions = DecoderInstructions::new(8, Wakes::default());
         assert_eq!(octets(&mut instructions, 0), None);
     }
 
     #[test]
     fn the_queued_instructions_are_written_in_order() {
-        let mut instructions = DecoderInstructions::new(8);
+        let mut instructions = DecoderInstructions::new(8, Wakes::default());
         instructions.acknowledge(stream(4), 1).unwrap();
         instructions.cancel(stream(8)).unwrap();
         // RFC 9204 Appendix B.2 and B.4: acknowledge stream 4, cancel stream 8;
@@ -278,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_insertions_the_encoder_was_not_told_of_are_an_increment() {
-        let mut instructions = DecoderInstructions::new(8);
+        let mut instructions = DecoderInstructions::new(8, Wakes::default());
         assert_eq!(octets(&mut instructions, 2), Some(vec![0x02]));
         assert_eq!(octets(&mut instructions, 2), None);
         assert_eq!(octets(&mut instructions, 5), Some(vec![0x03]));
@@ -286,7 +292,7 @@ mod tests {
 
     #[test]
     fn an_acknowledgment_counts_the_insertions_it_required() {
-        let mut instructions = DecoderInstructions::new(8);
+        let mut instructions = DecoderInstructions::new(8, Wakes::default());
         instructions.acknowledge(stream(0), 3).unwrap();
         // Three of the four insertions are told by the acknowledgment.
         assert_eq!(octets(&mut instructions, 4), Some(vec![0x80, 0x01]));
@@ -294,7 +300,7 @@ mod tests {
 
     #[test]
     fn more_instructions_than_the_maximum_do_not_queue_while_the_write_is_held_up() {
-        let mut instructions = DecoderInstructions::new(2);
+        let mut instructions = DecoderInstructions::new(2, Wakes::default());
         instructions.cancel(stream(0)).unwrap();
         instructions.cancel(stream(4)).unwrap();
         assert_eq!(
@@ -316,7 +322,7 @@ mod tests {
 
     #[test]
     fn more_instructions_than_the_maximum_queue_while_nothing_is_held_up() {
-        let mut instructions = DecoderInstructions::new(2);
+        let mut instructions = DecoderInstructions::new(2, Wakes::default());
         // The call that writes waits for instructions: it is not held up.
         assert_eq!(octets(&mut instructions, 0), None);
         for number in 0..5 {
@@ -337,7 +343,7 @@ mod tests {
 
     #[test]
     fn the_stream_that_is_yet_to_be_opened_holds_up_the_write() {
-        let mut instructions = DecoderInstructions::new(2);
+        let mut instructions = DecoderInstructions::new(2, Wakes::default());
         instructions.cancel(stream(0)).unwrap();
         instructions.cancel(stream(4)).unwrap();
         assert!(instructions.cancel(stream(8)).is_err());

@@ -148,6 +148,7 @@ fn closing_a_waiting_receiver_discards_its_queue_and_wakes_it() {
 #[test]
 fn teardown_keeps_only_deliverable_queues_and_wakes_after_extraction() {
     let (mut datagrams, first) = waiting();
+    datagrams.wakes = super::Wakes::of_connection();
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(wakes.clone());
     receive(&mut datagrams, 0, b"early");

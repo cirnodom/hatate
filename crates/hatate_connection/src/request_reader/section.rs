@@ -24,6 +24,7 @@ use crate::{
     protocol::{ReadRequest, Selected},
     qpack_table::DecodeFailure,
     quic::{ReceiveError, StreamId},
+    shared::Operate as _,
     state::RequestFrames,
 };
 
@@ -152,7 +153,7 @@ where
         }
     };
     let ready =
-        poll_fn(|cx| shared.with(|driver| driver.poll_section_ready(cx, stream, prefix.value)))
+        poll_fn(|cx| shared.operate(|driver| driver.poll_section_ready(cx, stream, prefix.value)))
             .await;
     match ready {
         Ok(Ok(())) => {}

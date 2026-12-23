@@ -12,6 +12,7 @@
 use crate::{
     ConnectionDriver, SharedConnection,
     protocol::{RequestAbort, StreamSide},
+    shared::Operate as _,
 };
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -210,7 +211,7 @@ impl RequestRecord {
         let reason = self.0.take(side)?;
         // Only a signalled end needs to consult the connection. Once it
         // has ended, late notifications lose to the connection outcome.
-        shared.with(|driver| driver.end_mut().is_none().then_some(reason))
+        shared.operate(|driver| driver.end_mut().is_none().then_some(reason))
     }
 
     /// Whether an abort of `side` is left for its end to act on.

@@ -21,6 +21,7 @@ use crate::{
     protocol::streams::{Delivery, ItemOf, StreamReady},
     quic::{QuicLayer, StreamId},
     state::Quic,
+    wakes::Wakes,
 };
 
 /// The priorities calls are woken at, the highest first: what the streams
@@ -56,6 +57,7 @@ pub struct ConnectionStart<T: ConnectionComposition> {
     pub(crate) role: Role,
     pub(crate) settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
     pub(crate) qpack: Option<QpackConfigOf<T::Choices>>,
+    wakes: Wakes,
 }
 
 impl<T: ConnectionComposition> ConnectionStart<T> {
@@ -64,6 +66,7 @@ impl<T: ConnectionComposition> ConnectionStart<T> {
         role: Role,
         qpack: QpackConfigOf<T::Choices>,
         settings: alloc::vec::Vec<crate::protocol::FrameSetting<T>>,
+        wakes: Wakes,
     ) -> Self {
         let layer_for_parts = layer.clone();
         Self {
@@ -72,7 +75,17 @@ impl<T: ConnectionComposition> ConnectionStart<T> {
             role,
             qpack: Some(qpack),
             settings,
+            wakes,
         }
+    }
+
+    /// Where a root component of an extension driver part puts the wakers it
+    /// is done with, which it gives in
+    /// [`collect_wakes`](crate::protocol::TrackRequestStreams::collect_wakes);
+    /// not stable.
+    #[doc(hidden)]
+    pub fn wakes(&self) -> Wakes {
+        self.wakes.sibling()
     }
 
     /// Clones the QUIC layer for root component constructors of extension

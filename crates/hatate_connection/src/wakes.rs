@@ -1,0 +1,130 @@
+//! What an operation on a connection leaves to do once the connection is not
+//! borrowed: tasks to wake, and wakers to drop.
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::Waker,
+};
+
+/// The wakers that one component of a connection is done with: of tasks to
+/// wake, and of tasks that wait no more.
+///
+/// Waking a task may run it there and then, and dropping a waker may drop its
+/// task. Either way the handles in the task borrow the connection, which is
+/// borrowed while a component changes. So a component puts the wakers here,
+/// and the operation that borrowed the connection takes them, and wakes and
+/// drops them after it gave the borrow back.
+///
+/// What is left here when it is dropped is woken then. One that belongs to no
+/// connection ([`Default`]) wakes and drops at once. Not stable.
+#[derive(Debug, Default)]
+pub struct Wakes {
+    connection: Option<Arc<Marks>>,
+    woken: Vec<Waker>,
+    dropped: Vec<Waker>,
+}
+
+/// What the components of one connection share. They are reached only while
+/// the connection is borrowed, which orders the accesses.
+#[derive(Debug, Default)]
+struct Marks {
+    /// A component has wakers for the operation to take.
+    any: AtomicBool,
+    /// The calls of the driver run.
+    driving: AtomicBool,
+}
+
+impl Wakes {
+    /// For the first component of a connection. For tests of the parts of
+    /// extensions; not stable.
+    #[doc(hidden)]
+    pub fn of_connection() -> Self {
+        Self::marking(Some(Arc::default()))
+    }
+
+    const fn marking(connection: Option<Arc<Marks>>) -> Self {
+        Self {
+            connection,
+            woken: Vec::new(),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// For another component of the same connection.
+    pub(crate) fn sibling(&self) -> Self {
+        Self::marking(self.connection.clone())
+    }
+
+    /// Wakes the task of `waker`.
+    pub fn wake(&mut self, waker: Waker) {
+        match &self.connection {
+            Some(marks) => {
+                marks.any.store(true, Ordering::Relaxed);
+                self.woken.push(waker);
+            }
+            None => waker.wake(),
+        }
+    }
+
+    /// Wakes the tasks of `wakers`.
+    pub fn wake_all(&mut self, wakers: impl IntoIterator<Item = Waker>) {
+        for waker in wakers {
+            self.wake(waker);
+        }
+    }
+
+    /// Wakes a call of the driver. While the driver runs, that only marks the
+    /// call, which then gets its turn before the driver is done; at any other
+    /// time it wakes the task that drives the connection.
+    pub(crate) fn wake_call(&mut self, waker: Waker) {
+        match &self.connection {
+            Some(marks) if !marks.driving.load(Ordering::Relaxed) => self.wake(waker),
+            _ => waker.wake(),
+        }
+    }
+
+    /// Drops `waker`, whose task waits no more.
+    pub fn discard(&mut self, waker: Waker) {
+        if let Some(marks) = &self.connection {
+            marks.any.store(true, Ordering::Relaxed);
+            self.dropped.push(waker);
+        }
+    }
+
+    /// Replaces `kept` by `waker`, unless both wake the same task.
+    pub fn replace(&mut self, kept: &mut Waker, waker: &Waker) {
+        if !kept.will_wake(waker) {
+            self.discard(core::mem::replace(kept, waker.clone()));
+        }
+    }
+
+    /// Takes over the wakers of `other`, of another component of the same
+    /// connection.
+    pub fn collect(&mut self, other: &mut Self) {
+        self.woken.append(&mut other.woken);
+        self.dropped.append(&mut other.dropped);
+    }
+
+    /// Whether a component of the connection may have wakers, since this was
+    /// asked last.
+    pub(crate) fn take_any(&self) -> bool {
+        self.connection.as_ref().is_some_and(|marks| {
+            marks.any.load(Ordering::Relaxed) && marks.any.swap(false, Ordering::Relaxed)
+        })
+    }
+
+    /// Notes whether the calls of the driver run.
+    pub(crate) fn set_driving(&self, driving: bool) {
+        if let Some(marks) = &self.connection {
+            marks.driving.store(driving, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Wakes {
+    fn drop(&mut self) {
+        for waker in self.woken.drain(..) {
+            waker.wake();
+        }
+    }
+}

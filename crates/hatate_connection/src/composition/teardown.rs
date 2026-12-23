@@ -1,8 +1,8 @@
 //! Tree lifecycle, unwind detection, and clean or panicked teardown of a
 //! [`ConnectionDriver`](super::ConnectionDriver).
 
-use alloc::vec::Vec;
 use core::{
+    mem,
     ops::{Deref, DerefMut},
     task::Waker,
 };
@@ -12,11 +12,12 @@ use nitori_driver::driver::{Driver, OperateError};
 
 use super::ConnectionDriver;
 use crate::{
-    ConnectionComposition,
+    ConnectionComposition, LayerOf,
     error::ConnectionEnd,
     protocol::{FindPartKept, PartKeeps, PartListKeeps, TrackRequestStreams},
     quic::QuicLayer as _,
     state::PeerSummary,
+    wakes::Wakes,
 };
 
 /// The state kept outside the live connection tree once the connection ends
@@ -45,21 +46,85 @@ pub(super) enum Tree<T: ConnectionComposition> {
     Ended(EndedOutside<T>),
 }
 
+/// What an operation leaves for when nothing borrows the connection: dropping
+/// it does that. The layer is closed, the tree that ended is dropped, and the
+/// tasks that wait are woken; each may run code of the application, whose
+/// handles borrow the connection.
+pub(crate) struct Released<T: ConnectionComposition> {
+    layer: Option<LayerOf<T::Choices>>,
+    // Dropped in this order.
+    tree: Option<Driver<T::Driver>>,
+    pub(super) wakes: Wakes,
+}
+
+impl<T: ConnectionComposition> Released<T> {
+    pub(super) const fn new(wakes: Wakes) -> Self {
+        Self {
+            layer: None,
+            tree: None,
+            wakes,
+        }
+    }
+
+    /// What was put here so far.
+    fn take(&mut self) -> Self {
+        let mut wakes = Wakes::default();
+        wakes.collect(&mut self.wakes);
+        Self {
+            layer: self.layer.take(),
+            tree: self.tree.take(),
+            wakes,
+        }
+    }
+}
+
+impl<T: ConnectionComposition> Drop for Released<T> {
+    fn drop(&mut self) {
+        if let Some(layer) = self.layer.take() {
+            layer.close(ErrorCode::H3_INTERNAL_ERROR);
+        }
+    }
+}
+
 /// Wakes the driving future when dropped armed: an operation unwound through
 /// the driver, so the driving future wakes on its next turn to finish with
 /// [`ConnectionEnd::Panicked`] unless a handle entry tears down the tree first.
-struct UnwindNotice<'a>(Option<&'a Waker>);
+struct UnwindNotice<'a> {
+    outer: Option<&'a Waker>,
+    wakes: &'a mut Wakes,
+}
 
 impl UnwindNotice<'_> {
-    fn disarm(self) {
-        core::mem::forget(self);
+    const fn disarm(self) {
+        mem::forget(self);
     }
 }
 
 impl Drop for UnwindNotice<'_> {
     fn drop(&mut self) {
-        if let Some(outer) = self.0 {
-            outer.wake_by_ref();
+        if let Some(outer) = self.outer {
+            self.wakes.wake(outer.clone());
+        }
+    }
+}
+
+/// An operation of a caller that has the driver itself, not a shared
+/// connection. Unless it is part of an operation on a shared connection, what
+/// it leaves for later is done when it is over.
+struct Direct<'a, T: ConnectionComposition> {
+    driver: &'a mut ConnectionDriver<T>,
+    outermost: bool,
+    completed: bool,
+}
+
+impl<T: ConnectionComposition> Drop for Direct<'_, T> {
+    fn drop(&mut self) {
+        if self.outermost {
+            drop(if self.completed {
+                self.driver.leave()
+            } else {
+                self.driver.leave_unwound()
+            });
         }
     }
 }
@@ -110,18 +175,6 @@ impl<T: ConnectionComposition> Drop for CleanTeardownGuard<'_, T> {
     }
 }
 
-/// Drains and wakes collected wakers on scope exit even if an earlier drop
-/// unwinds.
-struct WakeOnDrop(Vec<Waker>);
-
-impl Drop for WakeOnDrop {
-    fn drop(&mut self) {
-        for waker in self.0.drain(..) {
-            waker.wake();
-        }
-    }
-}
-
 impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// How the connection ended, if its tree has already been torn down.
     ///
@@ -157,7 +210,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         let Tree::Running(driver) = &mut self.tree else {
             return None;
         };
-        let notice = UnwindNotice(self.outer.as_ref());
+        let notice = UnwindNotice {
+            outer: self.outer.as_ref(),
+            wakes: &mut self.released.wakes,
+        };
         let out = op(driver);
         notice.disarm();
         match out {
@@ -169,36 +225,94 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         }
     }
 
-    /// Drops the live tree after an earlier panic, closes the underlying QUIC
-    /// layer so in-flight `open_request()` futures wake and fail, and wakes any
-    /// tasks waiting on the end of the connection.
+    /// Begins an operation, which ends with [`leave`](Self::leave).
+    pub(crate) fn enter(&mut self) {
+        self.entered = true;
+    }
+
+    /// Ends an operation: gives what is left to do when nothing borrows the
+    /// connection any more.
+    pub(crate) fn leave(&mut self) -> Released<T> {
+        self.released.wakes.set_driving(false);
+        // An operation inside this one may have ended it, also by unwinding.
+        if self.entered && self.released.wakes.take_any() {
+            let mut wakes = Wakes::default();
+            let _ = self.try_enter(|core| {
+                wakes.collect(core.closing.wakes_mut());
+                wakes.collect(core.peer.wakes_mut());
+                wakes.collect(core.local.wakes_mut());
+                wakes.collect(core.incoming.wakes_mut());
+                core.tables.give_wakes(&mut wakes);
+            });
+            if Self::TRACKS {
+                <T::Protocol as TrackRequestStreams<T>>::collect_wakes(self, &mut wakes);
+            }
+            self.released.wakes.collect(&mut wakes);
+        }
+        self.entered = false;
+        self.released.take()
+    }
+
+    /// Ends an operation that unwound. The tree is not entered again here: the
+    /// next operation tears it down.
+    pub(crate) fn leave_unwound(&mut self) -> Released<T> {
+        self.entered = false;
+        self.released.take()
+    }
+
+    /// Runs `op` for a caller that has the driver itself.
+    pub(super) fn direct<R>(&mut self, op: impl FnOnce(&mut Self) -> R) -> R {
+        let outermost = !mem::replace(&mut self.entered, true);
+        let mut direct = Direct {
+            driver: self,
+            outermost,
+            completed: false,
+        };
+        let output = op(&mut *direct.driver);
+        direct.completed = true;
+        output
+    }
+
+    /// Settles `outside` as what is left of the connection. The tree is
+    /// dropped, and what waits is woken, when nothing borrows the connection.
+    fn settle(&mut self, outside: EndedOutside<T>) {
+        if let Some(outer) = self.outer.take() {
+            self.released.wakes.discard(outer);
+        }
+        self.released.wakes.wake_all(self.opening.drain(..));
+        if let Tree::Running(tree) = mem::replace(&mut self.tree, Tree::Ended(outside)) {
+            self.released.tree = Some(tree);
+        }
+    }
+
+    /// Has the layer closed with H3_INTERNAL_ERROR once nothing borrows the
+    /// connection.
+    pub(super) fn close_layer(&mut self) {
+        if let Some(layer) = self.layer.take() {
+            self.released.layer = Some(layer);
+        }
+    }
+
+    /// Takes the live tree away after an earlier panic, and has the underlying
+    /// QUIC layer closed so in-flight `open_request()` futures wake and fail,
+    /// and the tasks waiting on the end of the connection woken.
     pub(super) fn teardown_panicked(&mut self) {
         if matches!(self.tree, Tree::Ended(_)) {
             return;
         }
-        self.outer = None;
-        let _wake_opening = WakeOnDrop(core::mem::take(&mut self.opening));
-        let old_tree = core::mem::replace(&mut self.tree, Tree::Ended(EndedOutside::panicked()));
-        if let Some(layer) = self.layer.take() {
-            layer.close(ErrorCode::H3_INTERNAL_ERROR);
-        }
-        drop(old_tree);
+        self.close_layer();
+        self.settle(EndedOutside::panicked());
     }
 
     /// Extracts the peer summary and per-part kept records, settles
-    /// `Tree::Ended`, drops the live tree cleanly, and only then wakes all
-    /// waiting tasks. Returns the actual settled [`ConnectionEnd`].
+    /// `Tree::Ended`, and has the live tree dropped and all waiting tasks
+    /// woken. Returns the actual settled [`ConnectionEnd`].
     pub(super) fn teardown_clean(&mut self, end: ConnectionEnd) -> ConnectionEnd {
         if let Tree::Ended(outside) = &self.tree {
             return outside.end.clone();
         }
-        let mut wakers = WakeOnDrop(Vec::new());
         let mut guard = CleanTeardownGuard::new(self);
-        let Some(peer) = guard.try_enter(|core| {
-            core.incoming.take_wakers(&mut wakers.0);
-            core.tables.take_wakers(&mut wakers.0);
-            core.peer.take_summary_and_wakers(&mut wakers.0)
-        }) else {
+        let Some(peer) = guard.try_enter(|core| core.peer.take_summary()) else {
             guard.disarm();
             return ConnectionEnd::Panicked;
         };
@@ -216,21 +330,14 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             guard.disarm();
             return actual;
         }
-        guard.outer = None;
         guard.layer = None;
-        wakers.0.append(&mut guard.opening);
-        let old_tree = core::mem::replace(
-            &mut guard.tree,
-            Tree::Ended(EndedOutside {
-                end: end.clone(),
-                peer,
-                parts,
-                unit: (),
-            }),
-        );
+        guard.settle(EndedOutside {
+            end: end.clone(),
+            peer,
+            parts,
+            unit: (),
+        });
         guard.disarm();
-        drop(old_tree);
-        drop(wakers);
         end
     }
 

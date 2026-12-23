@@ -2,7 +2,9 @@ use alloc::{vec, vec::Vec};
 use core::num::NonZeroUsize;
 
 use bytes::Bytes;
-use hatate_connection::{protocol::StreamSide, quic::StreamId, test_support::MemoryLayer};
+use hatate_connection::{
+    driver_declarations::Wakes, protocol::StreamSide, quic::StreamId, test_support::MemoryLayer,
+};
 use sakuya_var_int::VarInt;
 
 use super::StreamDatagrams;
@@ -46,6 +48,7 @@ fn kept(stream_queue: QueueBounds, unclaimed: QueueBounds) -> Datagrams {
             sent_h3_datagram: true,
         },
         layer,
+        Wakes::default(),
     )
 }
 
@@ -194,6 +197,7 @@ fn without_the_setting_sent_every_datagram_is_dropped() {
             sent_h3_datagram: false,
         },
         layer,
+        Wakes::default(),
     );
     datagrams.delivered(stream(0));
     receive(&mut datagrams, 0, b"a");

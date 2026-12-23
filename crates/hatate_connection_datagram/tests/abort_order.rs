@@ -265,6 +265,8 @@ fn each_end_applies_its_pending_abort_on_release() {
     assert_eq!(peer.receive.reset_code(), Some(H3_DATAGRAM_ERROR));
 }
 
+#[path = "abort_order/let_go.rs"]
+mod let_go;
 #[path = "abort_order/waiting.rs"]
 mod waiting;
 

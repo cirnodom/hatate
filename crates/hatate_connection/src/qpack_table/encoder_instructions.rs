@@ -32,6 +32,8 @@ use nitori_call::{ReceiverAccess, call};
 use nitori_io::{Value, Write, calls::WriteAllError};
 use sakuya_var_int::VarInt;
 
+use crate::wakes::Wakes;
+
 /// Where the call that writes encoder instructions is.
 #[derive(Debug)]
 enum Writer {
@@ -49,15 +51,17 @@ enum Writer {
 pub(crate) struct EncoderInstructions {
     pending: Vec<u8>,
     writer: Writer,
+    wakes: Wakes,
 }
 
 impl EncoderInstructions {
     /// Creates an empty instruction queue whose writer starts busy until the
     /// encoder stream has been opened and its stream type written.
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(wakes: Wakes) -> Self {
         Self {
             pending: Vec::new(),
             writer: Writer::Busy,
+            wakes,
         }
     }
 
@@ -102,12 +106,16 @@ impl EncoderInstructions {
         self.wake();
     }
 
+    pub(super) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
+    }
+
     /// Wakes the writer task if it is waiting for octets.
     pub(crate) fn wake(&mut self) {
         if let Writer::Waiting(waker) = &mut self.writer
             && let Some(waker) = waker.take()
         {
-            waker.wake();
+            self.wakes.wake_call(waker);
         }
     }
 
@@ -165,7 +173,7 @@ mod tests {
 
     #[test]
     fn backpressure_gates_can_insert_and_wakes_on_push() {
-        let mut instr = EncoderInstructions::new();
+        let mut instr = EncoderInstructions::new(Wakes::default());
         assert!(!instr.can_insert(), "starts busy before stream opens");
 
         // Opening stream completes initial stream type write.
@@ -193,7 +201,7 @@ mod tests {
 
     #[test]
     fn capacity_pushed_before_stream_opens_is_taken_when_stream_opens() {
-        let mut instr = EncoderInstructions::new();
+        let mut instr = EncoderInstructions::new(Wakes::default());
         instr.push_capacity(VarInt::from_u32(220));
         assert!(!instr.can_insert());
 
@@ -209,7 +217,7 @@ mod tests {
 
     #[test]
     fn empty_batch_does_not_wake_or_block() {
-        let mut instr = EncoderInstructions::new();
+        let mut instr = EncoderInstructions::new(Wakes::default());
         instr.finish_write();
         let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());

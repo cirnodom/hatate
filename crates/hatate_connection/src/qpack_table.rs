@@ -29,7 +29,7 @@ mod encoder_instructions;
 mod instructions;
 
 use alloc::vec::Vec;
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
 use hatate_qpack::{
@@ -56,6 +56,7 @@ use crate::{
     origins::{DecoderOrigins, EntryOf, Span},
     quic::StreamId,
     state::Closing,
+    wakes::Wakes,
 };
 
 // Compare exactly the bytes that will be written. Domain equality may
@@ -153,16 +154,25 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
     /// The state of a connection that has exchanged no instruction: the
     /// decoder's table is empty, and the encoder's dynamic table starts at 0
     /// up to `encoder_max_capacity` governed by `encoder_policy`.
-    pub(crate) fn new(encoder_max_capacity: VarInt, encoder_policy: P, decoder_origins: D) -> Self {
+    pub(crate) fn new(
+        encoder_max_capacity: VarInt,
+        encoder_policy: P,
+        decoder_origins: D,
+        wakes: &Wakes,
+    ) -> Self {
         Self {
             decoder_origins,
             decoder: DecoderTable::empty(crate::MAXIMUM_TABLE_CAPACITY),
             encoder: EncoderTable::new(encoder_max_capacity, encoder_policy),
             blocked: BlockedStreams::new(
                 usize::try_from(crate::MAXIMUM_BLOCKED_STREAMS.get()).unwrap_or(usize::MAX),
+                wakes.sibling(),
             ),
-            instructions: DecoderInstructions::new(crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS),
-            encoder_instructions: EncoderInstructions::new(),
+            instructions: DecoderInstructions::new(
+                crate::MAXIMUM_PENDING_DECODER_INSTRUCTIONS,
+                wakes.sibling(),
+            ),
+            encoder_instructions: EncoderInstructions::new(wakes.sibling()),
         }
     }
 
@@ -359,10 +369,11 @@ impl<P, S: EncoderStore, D, E> QpackTables<P, S, D, E> {
         self.blocked.len()
     }
 
-    /// Moves all blocked stream wakers into `out` to be woken once `Tree::Ended`
-    /// is settled.
-    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
-        self.blocked.take_wakers(out);
+    /// Moves the wakers the parts of this are done with into `wakes`.
+    pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
+        wakes.collect(self.blocked.wakes_mut());
+        wakes.collect(self.instructions.wakes_mut());
+        wakes.collect(self.encoder_instructions.wakes_mut());
     }
 }
 
@@ -409,6 +420,7 @@ mod tests {
             crate::MAXIMUM_TABLE_CAPACITY,
             crate::NameListPolicy::default(),
             (),
+            &Wakes::default(),
         )
     }
 

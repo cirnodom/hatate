@@ -10,7 +10,9 @@ use core::{marker::PhantomData, task::Waker};
 
 use hatate_connection::{
     ConnectionChoices, ConnectionComposition, ConnectionDriver, LayerOf,
-    driver_declarations::{Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic},
+    driver_declarations::{
+        Closing, Connection, ConnectionStart, Incoming, NotRequest, Quic, Wakes,
+    },
     error::ConnectionError,
     protocol::{FindPartKept, PartKeeps, StreamSide, TrackRequestStreams},
     quic::{DatagramLayer, StreamId},
@@ -96,7 +98,7 @@ where
         _: &ArgsOf<L>,
         _: View<'_, Self::BuildNeeds, P>,
     ) -> Self {
-        Self::new(*own, start.layer_clone())
+        Self::new(*own, start.layer_clone(), start.wakes())
     }
 }
 
@@ -242,6 +244,10 @@ where
                 remains.released(stream, side);
             });
         }
+    }
+
+    fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
+        with_datagrams(driver, |datagrams| datagrams.give_wakes(wakes));
     }
 }
 

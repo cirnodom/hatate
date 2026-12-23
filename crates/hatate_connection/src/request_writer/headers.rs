@@ -29,6 +29,7 @@ use crate::{
     qpack_table::{HeadersFrame, SectionToken},
     quic::{QuicLayer, SendError},
     request_role::{Head, Message as _},
+    shared::Operate as _,
     waiting::Waiting,
 };
 
@@ -77,7 +78,7 @@ impl<S: SharedConnection> Drop for HeaderWrite<'_, S> {
                 .writer
                 .connection
                 .shared()
-                .with(|driver| driver.rollback_headers(self.writer.id, token)),
+                .operate(|driver| driver.rollback_headers(self.writer.id, token)),
             SectionProgress::Writing(_) => {}
             SectionProgress::Written(next) => {
                 self.writer.send.complete();
@@ -217,7 +218,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamWriter<S, R> {
             .stream
             .connection
             .shared()
-            .with(|driver| driver.end_mut().cloned())
+            .operate(|driver| driver.end_mut().cloned())
         {
             return Err(ConnectionEndedError { end }.into());
         }
@@ -321,7 +322,7 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
             let id = writer.stream.id;
             state.final_response.get_or_insert(response.value);
             if ConnectionDriver::<S::Composition>::TRACKS
-                && let Some(reason) = writer.stream.connection.shared().with(|driver| {
+                && let Some(reason) = writer.stream.connection.shared().operate(|driver| {
                     driver.final_response(
                         id,
                         StreamSide::Send,
@@ -354,7 +355,7 @@ impl<'a, S: SharedConnection, R: RequestStreamRole, H: frame::IntoHeaders>
             .stream
             .connection
             .shared()
-            .with(|driver| driver.encode_headers(endpoint.stream.id, headers))
+            .operate(|driver| driver.encode_headers(endpoint.stream.id, headers))
             .map_err(|error| match error {
                 EncodeHeadersError::SettingsPending => WriteRequestStreamError::SettingsPending,
                 EncodeHeadersError::ExtendedConnectNotEnabled => {

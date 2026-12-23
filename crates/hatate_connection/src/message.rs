@@ -20,6 +20,7 @@ use crate::{
     protocol::StreamSide,
     qpack_table::{DecodeFailure, DecoderTable},
     quic::{QuicLayer, SendError, SendStream, StreamId},
+    shared::Operate as _,
     waiting::Waiting,
 };
 
@@ -73,7 +74,7 @@ enum SendEndState {
 /// read or wrote a stream that failed: the stream failed because of that.
 pub(crate) fn connection_ended<S: SharedConnection>(shared: &S) -> Option<ConnectionEndedError> {
     shared
-        .with(|driver| driver.end_mut().cloned())
+        .operate(|driver| driver.end_mut().cloned())
         .map(|end| ConnectionEndedError { end })
 }
 
@@ -278,7 +279,7 @@ impl<S: SharedConnection> Drop for CloseSendSideOnDrop<S> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
             let stream = self.stream;
-            shared.with(|driver| {
+            shared.operate(|driver| {
                 driver.request_side_closed(stream, StreamSide::Send);
                 driver.request_released(stream, StreamSide::Send);
             });
@@ -352,7 +353,7 @@ pub(crate) async fn decode_section<S: SharedConnection, T>(
     mut complete: impl FnMut(&mut ConnectionDriver<S::Composition>, &T),
 ) -> Result<Result<T, DecodeFailure>, ConnectionEnd> {
     poll_fn(|cx| {
-        shared.with(|driver| {
+        shared.operate(|driver| {
             let advertised = driver.connect_advertised();
             let decoded = driver.poll_decode_section(cx, stream, |table, origins| {
                 decode(table, origins, advertised)
@@ -466,7 +467,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
     /// nothing, nor that the receiving side closed.
     pub(crate) fn fail_connection(&mut self, error: ConnectionError) {
         self.armed = false;
-        self.shared.with(|driver| driver.fail(error));
+        self.shared.operate(|driver| driver.fail(error));
     }
 
     /// The stream was read to its end: the encoder is told nothing, and the
@@ -478,7 +479,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
             if ConnectionDriver::<S::Composition>::TRACKS {
                 let stream = self.stream;
                 self.shared
-                    .with(|driver| driver.request_side_closed(stream, StreamSide::Receive));
+                    .operate(|driver| driver.request_side_closed(stream, StreamSide::Receive));
             }
         }
     }
@@ -491,7 +492,7 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         if self.armed {
             self.armed = false;
             let stream = self.stream;
-            self.shared.with(|driver| {
+            self.shared.operate(|driver| {
                 driver.cancel_stream(stream);
                 driver.request_side_closed(stream, StreamSide::Receive);
             });
@@ -504,7 +505,7 @@ impl<S: SharedConnection> Drop for CancelOnDrop<S> {
         let cancel = core::mem::replace(&mut self.armed, false);
         if cancel || ConnectionDriver::<S::Composition>::TRACKS {
             let stream = self.stream;
-            self.shared.with(|driver| {
+            self.shared.operate(|driver| {
                 if cancel {
                     driver.cancel_stream(stream);
                     driver.request_side_closed(stream, StreamSide::Receive);

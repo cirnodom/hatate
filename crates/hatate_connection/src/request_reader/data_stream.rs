@@ -43,6 +43,7 @@ use crate::{
     error::StreamReadError,
     protocol::{ConnectionComposition, ReadRequest, Selected, TrackRequestStreams},
     quic::{ReceiveError, StreamId},
+    shared::Operate as _,
     state::RequestFrames,
 };
 
@@ -140,7 +141,7 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// issued receivers keep working. This reader cannot issue new ones.
     pub fn into_data_stream_reader(self) -> DataStreamReader<S, R> {
         if ConnectionDriver::<S::Composition>::TRACKS {
-            self.stream.connection.shared().with(|driver| {
+            self.stream.connection.shared().operate(|driver| {
                 <S::Composition as ConnectionComposition>::Protocol::reader_converted(
                     driver,
                     self.stream.id,

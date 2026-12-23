@@ -1,7 +1,7 @@
 //! A declaration permits sending immediately. A protocol that needs a
 //! successful response before delivery can hold back the receive queue.
 use super::{
-    DatagramLayer, Ends, NoDatagramSemanticsError, Side, StreamDatagrams, StreamDatagramsRemains,
+    DatagramLayer, NoDatagramSemanticsError, Side, StreamDatagrams, StreamDatagramsRemains,
     StreamId,
 };
 use crate::{
@@ -169,11 +169,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                 };
                 tracked.semantics = Semantics::Declared { delivery };
                 // Nothing aborts a request with semantics.
-                tracked.ends = Ends::default();
+                tracked.ends.let_both_go(&mut self.wakes);
                 self.unclaimed
                     .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
                 if delivery == Delivery::Immediate && !tracked.queue.is_empty() {
-                    tracked.wake_receivers();
+                    tracked.wake_receivers(&mut self.wakes);
                 }
                 self.forget_if_done(stream);
             }
@@ -187,7 +187,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                     delivery: Delivery::Immediate,
                 };
                 if !tracked.queue.is_empty() {
-                    tracked.wake_receivers();
+                    tracked.wake_receivers(&mut self.wakes);
                 }
             }
             Decide(Reject) => {
@@ -258,11 +258,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         tracked.semantics = Semantics::Without(notice);
         if received {
             self.unclaimed.extract(stream, |_, _| {});
-            tracked.abort();
+            tracked.abort(&mut self.wakes);
         } else {
             // Receivers are finished, but an arriving datagram must
             // still be judged while the request stream is open.
-            tracked.wake_receivers();
+            tracked.wake_receivers(&mut self.wakes);
         }
         true
     }
@@ -283,7 +283,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                 tracked.queue.clear();
             }
             if !tracked.semantics.waiting() || tracked.queue.is_empty() {
-                tracked.wake_receivers();
+                tracked.wake_receivers(&mut self.wakes);
             }
             self.forget_if_done(stream);
         }
@@ -298,7 +298,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         {
             *delivery = Delivery::Final;
             if !tracked.queue.is_empty() {
-                tracked.wake_receivers();
+                tracked.wake_receivers(&mut self.wakes);
             }
         }
     }

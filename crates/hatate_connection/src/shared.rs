@@ -10,6 +10,7 @@
 //! ([`nitori_sync::SharedState`]). The host spawns the future on the wrapper,
 //! not on the connection itself.
 use core::{
+    cell::Cell,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -46,9 +47,93 @@ where
     type Choices = T::Choices;
     type Composition = T;
 
+    /// What `op` leaves for later, such as waking tasks, is done after the
+    /// wrapper gave the borrow back.
     fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
-        SharedState::with(self, op)
+        operate_through(&State(self), op)
     }
+}
+
+/// An operation of this crate on a shared connection.
+pub(crate) trait Operate: SharedConnection {
+    /// Runs `op` on the connection as [`with`](SharedConnection::with) does,
+    /// and what it leaves for later ([`Released`]) once `with` returned: also
+    /// a wrapper that the host wrote has given the borrow back then.
+    fn operate<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R {
+        operate_through(&Connection(self), op)
+    }
+}
+
+impl<S: SharedConnection> Operate for S {}
+
+/// A way to borrow a shared connection.
+trait Borrow {
+    type Composition: ConnectionComposition;
+
+    fn borrow<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R;
+}
+
+/// Through the wrapper itself ([`SharedState`]).
+struct State<'a, S>(&'a S);
+
+impl<S, T> Borrow for State<'_, S>
+where
+    S: SharedState<State = ConnectionDriver<T>>,
+    T: ConnectionComposition,
+{
+    type Composition = T;
+
+    fn borrow<R>(&self, op: impl FnOnce(&mut ConnectionDriver<T>) -> R) -> R {
+        self.0.with(op)
+    }
+}
+
+/// Through [`SharedConnection::with`].
+struct Connection<'a, S>(&'a S);
+
+impl<S: SharedConnection> Borrow for Connection<'_, S> {
+    type Composition = S::Composition;
+
+    fn borrow<R>(&self, op: impl FnOnce(&mut ConnectionDriver<S::Composition>) -> R) -> R {
+        self.0.with(op)
+    }
+}
+
+/// Takes what an operation left for later when it unwound: the borrow it had
+/// ended with it.
+struct Unwound<'a, B: Borrow> {
+    shared: &'a B,
+    /// Whether the operation runs. It does not when the connection could not
+    /// be borrowed, which panics and must not be tried again.
+    runs: &'a Cell<bool>,
+}
+
+impl<B: Borrow> Drop for Unwound<'_, B> {
+    fn drop(&mut self) {
+        if self.runs.get() {
+            drop(self.shared.borrow(ConnectionDriver::leave_unwound));
+        }
+    }
+}
+
+fn operate_through<B: Borrow, R>(
+    shared: &B,
+    op: impl FnOnce(&mut ConnectionDriver<B::Composition>) -> R,
+) -> R {
+    let runs = Cell::new(false);
+    let _unwound = Unwound {
+        shared,
+        runs: &runs,
+    };
+    let (output, released) = shared.borrow(|driver| {
+        driver.enter();
+        runs.set(true);
+        let output = op(driver);
+        runs.set(false);
+        (output, driver.leave())
+    });
+    drop(released);
+    output
 }
 
 /// The future that drives a connection in a wrapper
@@ -79,7 +164,7 @@ impl<S: SharedConnection> SharedConnectionDriver<S> {
 
 impl<S: SharedConnection> Drop for SharedConnectionDriver<S> {
     fn drop(&mut self) {
-        self.connection.with(ConnectionDriver::abandon);
+        self.connection.operate(ConnectionDriver::abandon);
     }
 }
 
@@ -95,6 +180,6 @@ impl<S: SharedConnection> Future for SharedConnectionDriver<S> {
     ///
     /// When polled again after it completed.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        self.connection.with(|driver| Pin::new(driver).poll(cx))
+        self.connection.operate(|driver| Pin::new(driver).poll(cx))
     }
 }

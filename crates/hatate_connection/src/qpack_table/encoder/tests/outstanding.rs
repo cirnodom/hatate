@@ -24,7 +24,7 @@ type Tables = QpackTables<NameListPolicy, Ring>;
 fn seeded() -> Tables {
     let capacity = VarInt::from_u32(512);
     let policy = NameListPolicy::new([Bytes::from_static(b"x-known")]);
-    let mut tables = Tables::new(capacity, policy, ());
+    let mut tables = Tables::new(capacity, policy, (), &crate::wakes::Wakes::default());
     tables.apply_peer_settings(capacity);
     write_instructions(&mut tables);
     assert!(!refers(&mut tables, 0, "one", FieldIndexing::Allow));

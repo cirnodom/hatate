@@ -77,7 +77,7 @@ impl<F: FnMut(&Offer) -> bool> Encoding<F> {
             offers: offers.clone(),
             choose,
         };
-        let mut tables = QpackTables::new(capacity, policy, ());
+        let mut tables = QpackTables::new(capacity, policy, (), &crate::wakes::Wakes::default());
         tables.apply_peer_settings(capacity);
         let mut encoding = Self {
             tables,

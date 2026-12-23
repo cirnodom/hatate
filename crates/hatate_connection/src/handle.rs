@@ -18,6 +18,7 @@ use crate::{
     error::{ConnectionEnd, ConnectionEndedError, SendGoawayError, SharedBidirectionalStreamError},
     quic::{BidirectionalStream, QuicLayer as _, ReceiveStream as _, SendStream},
     request_record::RequestRecord,
+    shared::Operate as _,
     state::DispatchedRequest,
 };
 
@@ -175,11 +176,11 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         BidirectionalStream<RequestStreamReader<S, Server>, RequestStreamWriter<S, Server>>,
         AcceptRequestError,
     > {
-        if self.shared.with(|driver| driver.role()) != Role::Server {
+        if self.shared.operate(|driver| driver.role()) != Role::Server {
             return Err(AcceptRequestError::NotServer);
         }
         let DispatchedRequest { id, frames, send } =
-            poll_fn(|cx| self.shared.with(|driver| driver.poll_request(cx)))
+            poll_fn(|cx| self.shared.operate(|driver| driver.poll_request(cx)))
                 .await
                 .map_err(|end| ConnectionEndedError { end })?;
         let slot = RequestRecord::new();
@@ -243,7 +244,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         BidirectionalStream<RequestStreamReader<S, Client>, RequestStreamWriter<S, Client>>,
         OpenRequestError,
     > {
-        if self.shared.with(|driver| driver.role()) != Role::Client {
+        if self.shared.operate(|driver| driver.role()) != Role::Client {
             return Err(OpenRequestError::NotClient);
         }
         let to_error = |error| match error {
@@ -252,7 +253,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         };
         let layer = self
             .shared
-            .with(|driver| driver.request_layer())
+            .operate(|driver| driver.request_layer())
             .map_err(to_error)?;
         let BidirectionalStream {
             mut receive,
@@ -261,7 +262,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             Ok(opened) => crate::exclusive::take_bidirectional(opened)?,
             Err(_) => {
                 // The layer ended: the connection completes soon.
-                let end = poll_fn(|cx| self.shared.with(|driver| driver.poll_end(cx))).await;
+                let end = poll_fn(|cx| self.shared.operate(|driver| driver.poll_end(cx))).await;
                 return Err(ConnectionEndedError { end }.into());
             }
         };
@@ -271,7 +272,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         // [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
         let id = send.stream_id();
         // The application takes the stream over with this check.
-        let checked = self.shared.with(|driver| {
+        let checked = self.shared.operate(|driver| {
             let checked = driver.request_layer().map(drop);
             if checked.is_ok() {
                 driver.request_delivered(id);
@@ -321,7 +322,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     /// [RFC 9114 §6.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2
     pub fn send_goaway(&self, id: GoawayId) -> Result<(), SendGoawayError> {
-        self.shared.with(|driver| driver.send_goaway(id))
+        self.shared.operate(|driver| driver.send_goaway(id))
     }
 
     /// Closes the connection with the application error `code` ([RFC 9114
@@ -337,13 +338,13 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9114 §8]: https://www.rfc-editor.org/rfc/rfc9114.html#section-8
     pub fn close(&self, code: ErrorCode) -> Result<(), CloseError> {
         self.shared
-            .with(|driver| driver.close(code))
+            .operate(|driver| driver.close(code))
             .map_err(|end| ConnectionEndedError { end }.into())
     }
 
     /// How the connection ended, once it did.
     pub fn end(&self) -> Option<ConnectionEnd> {
-        self.shared.with(|driver| driver.end_mut().cloned())
+        self.shared.operate(|driver| driver.end_mut().cloned())
     }
 
     /// The identifier of the last GOAWAY frame the peer sent ([RFC 9114
@@ -351,7 +352,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// [RFC 9114 §5.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2
     pub fn peer_goaway(&self) -> Option<GoawayId> {
-        self.shared.with(|driver| driver.peer_goaway())
+        self.shared.operate(|driver| driver.peer_goaway())
     }
 
     /// The highest Push ID the peer allowed with MAX_PUSH_ID ([RFC 9114
@@ -359,7 +360,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// [RFC 9114 §7.2.7]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.7
     pub fn peer_max_push_id(&self) -> Option<hatate_wire::frame::PushId> {
-        self.shared.with(|driver| driver.peer_max_push_id())
+        self.shared.operate(|driver| driver.peer_max_push_id())
     }
 
     /// Borrow the most recently accepted control fields, including those
@@ -372,7 +373,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         ) -> R,
     ) -> R {
         self.shared
-            .with(|driver| driver.read_peer(|peer| read(peer.control)))
+            .operate(|driver| driver.read_peer(|peer| read(peer.control)))
     }
 
     /// Inspect the complete settings of this connection's protocol parts.
@@ -385,7 +386,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         ) -> R,
     ) -> Option<R> {
         self.shared
-            .with(|driver| driver.with_settings_received(|settings| settings.map(read)))
+            .operate(|driver| driver.with_settings_received(|settings| settings.map(read)))
     }
 
     /// Waits for the peer's SETTINGS frame ([RFC 9114 §7.2.4]), then runs
@@ -421,7 +422,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         let mut read = Some(read);
         poll_fn(|cx| {
             self.shared
-                .with(|driver| driver.poll_settings_received(cx, &mut read))
+                .operate(|driver| driver.poll_settings_received(cx, &mut read))
         })
         .await
         .map_err(|end| ConnectionEndedError { end })
@@ -431,7 +432,8 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     ///
     /// [RFC 9114 §7.2.4]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4
     pub fn peer_settings_received(&self) -> bool {
-        self.shared.with(|driver| driver.peer_settings_received())
+        self.shared
+            .operate(|driver| driver.peer_settings_received())
     }
 
     /// Borrows the connection once with public needs `N` at the root node, or
@@ -493,7 +495,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         K: KeptOutside<S::Composition>,
     {
         N::authorize(N::public_proof());
-        self.shared.with(|driver| {
+        self.shared.operate(|driver| {
             let mut op = Some(op);
             if let Some(done) =
                 driver.lend::<N, _>(|needs| op.take().map(|op| op(ConnectionLoan::Live(needs))))
@@ -566,7 +568,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     {
         let _ = kept_proof;
         N::authorize(proof);
-        self.shared.with(|driver| {
+        self.shared.operate(|driver| {
             let mut op = Some(op);
             if let Some(done) =
                 driver.lend::<N, _>(|needs| op.take().map(|op| op(ConnectionLoan::Live(needs))))
@@ -591,7 +593,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
             &hatate_wire::settings::set::Settings<crate::protocol::SettingList<S::Composition>>,
         ) -> R,
     ) -> R {
-        self.shared.with(|driver| read(driver.local_settings()))
+        self.shared.operate(|driver| read(driver.local_settings()))
     }
 
     /// The peer's SETTINGS_MAX_FIELD_SECTION_SIZE, if its SETTINGS frame
@@ -602,7 +604,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
         &self,
     ) -> Option<hatate_wire::settings::MaxFieldSectionSize> {
         self.shared
-            .with(|driver| driver.peer_max_field_section_size())
+            .operate(|driver| driver.peer_max_field_section_size())
     }
 
     /// The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY, if its SETTINGS frame
@@ -611,7 +613,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
     pub fn peer_qpack_max_table_capacity(&self) -> Option<QpackMaxTableCapacity> {
         self.shared
-            .with(|driver| driver.peer_qpack_max_table_capacity())
+            .operate(|driver| driver.peer_qpack_max_table_capacity())
     }
 
     /// The peer's SETTINGS_QPACK_BLOCKED_STREAMS, if its SETTINGS frame
@@ -620,7 +622,7 @@ impl<S: SharedConnection> ConnectionHandle<S> {
     /// [RFC 9204 §5]: https://www.rfc-editor.org/rfc/rfc9204.html#section-5
     pub fn peer_qpack_blocked_streams(&self) -> Option<QpackBlockedStreams> {
         self.shared
-            .with(|driver| driver.peer_qpack_blocked_streams())
+            .operate(|driver| driver.peer_qpack_blocked_streams())
     }
 }
 

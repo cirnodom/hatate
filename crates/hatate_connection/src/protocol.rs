@@ -8,7 +8,9 @@
 
 #[doc(hidden)]
 pub mod streams;
-use crate::{ConnectionChoices, ConnectionDriver, Http, quic::StreamId};
+use crate::{
+    ConnectionChoices, ConnectionDriver, Http, quic::StreamId, shared::Operate as _, wakes::Wakes,
+};
 use alloc::vec::Vec;
 use core::task::Waker;
 use hatate_wire::{
@@ -479,6 +481,16 @@ pub trait TrackRequestStreams<T: ConnectionComposition> {
     /// The connection ended: the tasks of the application that wait on the
     /// part are woken to find it.
     fn connection_ended(_driver: &mut ConnectionDriver<T>) {}
+
+    /// The operation that borrowed the connection is over: the part moves the
+    /// wakers it is done with into `wakes`, to be woken and dropped when
+    /// nothing borrows the connection. A part never does either itself, as
+    /// both may run code of the application that borrows the connection. It
+    /// keeps them until then in the
+    /// [`Wakes`](crate::driver_declarations::Wakes) that
+    /// [`ConnectionStart::wakes`](crate::driver_declarations::ConnectionStart::wakes)
+    /// gives.
+    fn collect_wakes(_driver: &mut ConnectionDriver<T>, _wakes: &mut Wakes) {}
 }
 
 /// HTTP/3 itself keeps nothing of the request streams beyond the core.
@@ -493,7 +505,7 @@ pub(crate) fn request_end_is_exclusive<S: crate::SharedConnection>(
     side: StreamSide,
 ) -> bool {
     !ConnectionDriver::<S::Composition>::TRACKS
-        || shared.with(|driver| {
+        || shared.operate(|driver| {
             <S::Composition as ConnectionComposition>::Protocol::is_exclusive(driver, stream, side)
         })
 }
@@ -564,6 +576,11 @@ macro_rules! track_request_streams {
                 $head::connection_ended(driver);
                 $($ty::connection_ended(driver);)*
                 $r::connection_ended(driver);
+            }
+            fn collect_wakes(driver: &mut ConnectionDriver<T>, wakes: &mut Wakes) {
+                $head::collect_wakes(driver, wakes);
+                $($ty::collect_wakes(driver, wakes);)*
+                $r::collect_wakes(driver, wakes);
             }
         }
     };

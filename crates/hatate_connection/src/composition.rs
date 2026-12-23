@@ -35,7 +35,7 @@ use crate::{
         streams::{NotRequest, StreamReady},
     },
     qpack_table::{QpackTables, QpackTablesOf},
-    quic::{QuicLayer, StreamId},
+    quic::StreamId,
     request::{__nitori_CallKind_ReadRequestStart, ReadRequestStart},
     session::{
         __nitori_CallKind_Accept, __nitori_CallKind_AcceptRequests, __nitori_CallKind_Closer,
@@ -49,12 +49,14 @@ use crate::{
         __nitori_HandleRequest_RequestHandler, Connection, ConnectionHandler, ConnectionStart,
         PeerHandler, PeerUnidirectional, RequestHandler, RequestStream, WakePriority,
     },
+    wakes::Wakes,
 };
 
 pub(crate) mod host;
 mod peer;
 mod qpack;
 mod teardown;
+pub(crate) use teardown::Released;
 #[cfg(test)]
 mod tests;
 pub(crate) use qpack::EncodeHeadersError;
@@ -150,6 +152,7 @@ impl<T: ConnectionComposition, L: PartList<L>> Build<Qpack<T>, L, Connection<T>>
             qpack.encoder_table_capacity,
             qpack.encoder_policy,
             qpack.decoder_origins,
+            &start.wakes(),
         )
     }
 }
@@ -162,13 +165,13 @@ impl<T: ConnectionComposition, L: PartList<L>> Component<Qpack<T>, L, Connection
 
 /// A component that starts empty, and has no behavior of its own.
 macro_rules! empty_component {
-    ($part:ident, $component:ty, $new:expr) => {
+    ($part:ident, $component:ty, |$start:ident| $new:expr) => {
         #[export_needs(export)]
         impl<T: ConnectionComposition, L: PartList<L>> Build<$part<T>, L, Connection<T>>
             for $component
         {
             fn build<P: Pos>(
-                _: &mut ConnectionStart<T>,
+                $start: &mut ConnectionStart<T>,
                 _: &(),
                 _: &ArgsOf<L>,
                 _: View<'_, Self::BuildNeeds, P>,
@@ -185,10 +188,10 @@ macro_rules! empty_component {
     };
 }
 
-empty_component!(Core, Closing, Closing::default());
-empty_component!(Core, PeerSide<T>, PeerSide::new());
-empty_component!(Core, LocalSide, LocalSide::default());
-empty_component!(Core, Incoming<T>, Incoming::new());
+empty_component!(Core, Closing, |start| Closing::new(start.wakes()));
+empty_component!(Core, PeerSide<T>, |start| PeerSide::new(start.wakes()));
+empty_component!(Core, LocalSide, |start| LocalSide::new(start.wakes()));
+empty_component!(Core, Incoming<T>, |start| Incoming::new(start.wakes()));
 
 /// The composition of the driver of an HTTP/3 connection without extensions,
 /// parameterized by `T`: what a choice of implementations on its own
@@ -303,6 +306,10 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     /// The wakers of the tasks of the application waiting for the connection
     /// to end, after the layer ended while they opened a request stream.
     opening: Vec<Waker>,
+    /// What the operation that runs leaves for when it is over.
+    released: Released<T>,
+    /// Whether an operation runs whose caller takes `released`.
+    entered: bool,
     /// Whether `Future::poll` has already returned `Poll::Ready(ConnectionEnd)`.
     completed: bool,
 }
@@ -311,8 +318,8 @@ impl<T: ConnectionComposition> Unpin for ConnectionDriver<T> {}
 
 impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
     fn drop(&mut self) {
-        self.outer = None;
-        self.wake_enders();
+        // Woken as `released` is dropped, after the tree.
+        self.released.wakes.wake_all(self.opening.drain(..));
     }
 }
 
@@ -365,18 +372,28 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             settings,
             driver_args,
         } = start_parts::<T>(local, role);
+        let wakes = Wakes::of_connection();
+        let start = ConnectionStart::new(
+            layer.clone(),
+            role,
+            config.qpack,
+            settings.frame,
+            wakes.sibling(),
+        );
         Self {
             local_settings: settings.table,
-            layer: Some(layer.clone()),
+            layer: Some(layer),
             tree: Tree::Running(Driver::new(
                 StoppedClock,
-                ConnectionStart::new(layer, role, config.qpack, settings.frame),
+                start,
                 T::Driver::driver_args(driver_args),
                 WakePriority::Ordinary,
             )),
             role,
             outer: None,
             opening: Vec::new(),
+            released: Released::new(wakes),
+            entered: false,
             completed: false,
         }
     }
@@ -450,16 +467,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// operations borrow, or gives `None` when the tree has ended or an earlier
     /// entry panicked (tearing down the tree in the latter case).
     fn try_enter<O>(&mut self, op: impl for<'a> FnOnce(CoreView<'a, T>) -> O) -> Option<O> {
-        self.lend::<CoreNeeds<T>, _>(|list_pat![quic, closing, peer, local, incoming, tables]| {
-            op(CoreView {
-                quic,
-                closing,
-                peer,
-                local,
-                incoming,
-                tables,
-            })
-        })
+        self.lend_entered::<CoreNeeds<T>, _>(
+            |list_pat![quic, closing, peer, local, incoming, tables]| {
+                op(CoreView {
+                    quic,
+                    closing,
+                    peer,
+                    local,
+                    incoming,
+                    tables,
+                })
+            },
+        )
     }
 
     /// Low-level white-box entry for callers holding `&mut ConnectionDriver`
@@ -477,6 +496,18 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// has polled, and leaves the driver to tear down its tree on the next
     /// entry.
     pub fn lend<N: Need, R>(
+        &mut self,
+        f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
+    ) -> Option<R>
+    where
+        T::Driver: Lend<RootOf<T::Driver>, N>,
+    {
+        self.direct(|this| this.lend_entered(f))
+    }
+
+    /// [`lend`](Self::lend) as part of an operation that does later what is
+    /// left for later.
+    fn lend_entered<N: Need, R>(
         &mut self,
         f: impl for<'a> FnOnce(Lent<'a, T::Driver, RootOf<T::Driver>, N>) -> R,
     ) -> Option<R>
@@ -575,6 +606,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// of the application, which waits for the stream outside the
     /// connection ([`QuicLayer::open_bidirectional`]).
     ///
+    /// [`QuicLayer::open_bidirectional`]: crate::quic::QuicLayer::open_bidirectional
+    ///
     /// # Errors
     ///
     /// [`RequestLayerError`]: the connection ended, or the peer sent GOAWAY.
@@ -604,15 +637,6 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         Poll::Pending
     }
 
-    /// Wakes the tasks waiting for the end of the connection ([`poll_end`]).
-    ///
-    /// [`poll_end`]: Self::poll_end
-    pub(crate) fn wake_enders(&mut self) {
-        for waker in self.opening.drain(..) {
-            waker.wake();
-        }
-    }
-
     /// How the connection ended, once its closing call has settled it.
     fn take_end(&mut self) -> Option<ConnectionEnd> {
         self.try_enter(|core| core.closing.end.take()).flatten()
@@ -628,10 +652,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         if !matches!(self.tree, Tree::Running(_)) {
             return;
         }
-        let closed = self.try_enter(|core| {
-            core.quic.layer().close(ErrorCode::H3_INTERNAL_ERROR);
-        });
-        if closed.is_some() {
+        if self.try_enter(|_| ()).is_some() {
+            self.close_layer();
             let _ = self.teardown_clean(ConnectionEnd::DriverDropped);
         }
     }
@@ -685,21 +707,28 @@ impl<T: ConnectionComposition> Future for ConnectionDriver<T> {
     ///
     /// When polled again after it completed.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
-        let this = self.get_mut();
+        self.get_mut().direct(|this| this.drive(cx))
+    }
+}
+
+impl<T: ConnectionComposition> ConnectionDriver<T> {
+    fn drive(&mut self, cx: &mut Context<'_>) -> Poll<ConnectionEnd> {
+        let this = self;
         assert!(!this.completed, "a connection is not polled after it ended");
         let driver = match &mut this.tree {
             Tree::Ended(outside) => {
                 this.completed = true;
-                this.outer = None;
                 return Poll::Ready(outside.end.clone());
             }
             Tree::Running(driver) => driver,
         };
         match &mut this.outer {
-            Some(outer) => outer.clone_from(cx.waker()),
+            Some(outer) => this.released.wakes.replace(outer, cx.waker()),
             outer @ None => *outer = Some(cx.waker().clone()),
         }
+        this.released.wakes.set_driving(true);
         let polled = Pin::new(driver).poll(cx);
+        this.released.wakes.set_driving(false);
         match polled {
             Poll::Ready(()) => {
                 this.teardown_panicked();

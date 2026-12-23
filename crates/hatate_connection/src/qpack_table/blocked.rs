@@ -15,7 +15,7 @@ use core::task::Waker;
 
 use snafu::Snafu;
 
-use crate::quic::StreamId;
+use crate::{quic::StreamId, wakes::Wakes};
 
 /// The peer left more streams blocked than SETTINGS_QPACK_BLOCKED_STREAMS
 /// allows ([RFC 9204 §2.1.2]).
@@ -43,12 +43,14 @@ struct Blocked {
 pub(crate) struct BlockedStreams {
     maximum: usize,
     streams: Vec<Blocked>,
+    wakes: Wakes,
 }
 
 impl BlockedStreams {
     /// No stream is blocked, and `maximum` may be.
-    pub(crate) const fn new(maximum: usize) -> Self {
+    pub(crate) const fn new(maximum: usize, wakes: Wakes) -> Self {
         Self {
+            wakes,
             maximum,
             streams: Vec::new(),
         }
@@ -75,9 +77,7 @@ impl BlockedStreams {
             .find(|blocked| blocked.stream == stream)
         {
             blocked.required_insert_count = required_insert_count;
-            if !blocked.waker.will_wake(waker) {
-                blocked.waker.clone_from(waker);
-            }
+            self.wakes.replace(&mut blocked.waker, waker);
             return Ok(());
         }
         if self.streams.len() >= self.maximum {
@@ -96,36 +96,31 @@ impl BlockedStreams {
     /// Removes `stream` from the blocked ones, if it is one: its section was
     /// read, or the stream is given up.
     pub(crate) fn unblock(&mut self, stream: StreamId) {
-        self.streams.retain(|blocked| blocked.stream != stream);
+        for blocked in self
+            .streams
+            .extract_if(.., |blocked| blocked.stream == stream)
+        {
+            self.wakes.discard(blocked.waker);
+        }
     }
 
     /// Wakes, and removes, the streams whose sections the table can read now
     /// that it has received `inserted` insertions.
     pub(crate) fn wake_ready(&mut self, inserted: u64) {
-        let mut waiting = Vec::with_capacity(self.streams.len());
-        for blocked in self.streams.drain(..) {
-            if blocked.required_insert_count <= inserted {
-                blocked.waker.wake();
-            } else {
-                waiting.push(blocked);
-            }
-        }
-        self.streams = waiting;
+        let ready = self
+            .streams
+            .extract_if(.., |blocked| blocked.required_insert_count <= inserted);
+        self.wakes.wake_all(ready.map(|blocked| blocked.waker));
     }
 
     /// Wakes, and removes, all the streams, for the connection ended.
     pub(crate) fn wake_all(&mut self) {
-        for blocked in self.streams.drain(..) {
-            blocked.waker.wake();
-        }
+        self.wakes
+            .wake_all(self.streams.drain(..).map(|blocked| blocked.waker));
     }
 
-    /// Moves all blocked stream wakers into `out` to be woken once `Tree::Ended`
-    /// is settled.
-    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
-        for blocked in self.streams.drain(..) {
-            out.push(blocked.waker);
-        }
+    pub(super) const fn wakes_mut(&mut self) -> &mut Wakes {
+        &mut self.wakes
     }
 
     #[cfg(test)]
@@ -168,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_stream_is_woken_once_its_insertions_arrived_and_no_longer_blocked() {
-        let mut blocked = BlockedStreams::new(4);
+        let mut blocked = BlockedStreams::new(4, Wakes::default());
         let (two, two_waker) = counting();
         let (five, five_waker) = counting();
         blocked.block(stream(0), 2, &two_waker).unwrap();
@@ -185,7 +180,7 @@ mod tests {
 
     #[test]
     fn a_stream_read_again_is_the_same_blocked_stream() {
-        let mut blocked = BlockedStreams::new(1);
+        let mut blocked = BlockedStreams::new(1, Wakes::default());
         let (first, first_waker) = counting();
         let (second, second_waker) = counting();
         blocked.block(stream(0), 2, &first_waker).unwrap();
@@ -199,7 +194,7 @@ mod tests {
 
     #[test]
     fn more_streams_than_the_maximum_are_refused_until_one_is_unblocked() {
-        let mut blocked = BlockedStreams::new(2);
+        let mut blocked = BlockedStreams::new(2, Wakes::default());
         let waker = Waker::noop();
         blocked.block(stream(0), 1, waker).unwrap();
         blocked.block(stream(1), 1, waker).unwrap();
@@ -213,7 +208,7 @@ mod tests {
 
     #[test]
     fn waking_all_wakes_whatever_is_required() {
-        let mut blocked = BlockedStreams::new(4);
+        let mut blocked = BlockedStreams::new(4, Wakes::default());
         let (counter, waker) = counting();
         blocked.block(stream(0), u64::MAX, &waker).unwrap();
         blocked.wake_all();

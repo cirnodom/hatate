@@ -59,7 +59,7 @@ fn aborted<F: Future>(case: &mut Case, operation: F) -> F::Output {
 
 /// A client whose request has no datagram semantics, and has the response
 /// `bytes` so far.
-fn requesting(bytes: &[u8]) -> (Case, Stream<Client>, MemoryBidirectionalStream) {
+pub(super) fn requesting(bytes: &[u8]) -> (Case, Stream<Client>, MemoryBidirectionalStream) {
     let mut case = Case::new(Role::Client);
     let shared = case.shared.clone();
     let (stream, peer) = requesting_on(&mut case, shared, bytes);

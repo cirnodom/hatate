@@ -11,6 +11,7 @@ use core::task::{Poll, Waker};
 
 use bytes::Buf;
 use hatate_connection::{
+    driver_declarations::Wakes,
     protocol::{RequestAbort, RequestAbortHandle, StreamSide},
     quic::{DatagramLayer, StreamId},
 };
@@ -79,9 +80,7 @@ pub struct StreamDatagrams<Y: DatagramLayer> {
     /// A sender submits a datagram through this layer while it still
     /// holds the connection operation that checked its sending side.
     layer: Y,
-    /// Wakers transferred by `take_remains` to be woken in `Drop` once
-    /// `Tree::Ended` has been settled.
-    ended_wakers: Vec<Waker>,
+    wakes: Wakes,
 }
 
 impl<Y: DatagramLayer> Numbered for StreamDatagrams<Y> {
@@ -94,10 +93,9 @@ impl<Y: DatagramLayer> ExternalAuthority for StreamDatagrams<Y> {
 
 impl<Y: DatagramLayer> Drop for StreamDatagrams<Y> {
     fn drop(&mut self) {
-        for waker in self.ended_wakers.drain(..) {
-            waker.wake();
+        for tracked in self.streams.values_mut() {
+            tracked.wake_receivers(&mut self.wakes);
         }
-        self.connection_ended();
     }
 }
 
@@ -148,6 +146,18 @@ impl Ends {
             StreamSide::Receive => &mut self.reader,
             StreamSide::Send => &mut self.writer,
         }
+    }
+
+    /// The task that waits with `side` is not woken by an abort any more.
+    fn let_go(&mut self, side: StreamSide, wakes: &mut Wakes) {
+        if let Some(waker) = self.end_mut(side).take() {
+            wakes.discard(waker);
+        }
+    }
+
+    fn let_both_go(&mut self, wakes: &mut Wakes) {
+        self.let_go(StreamSide::Receive, wakes);
+        self.let_go(StreamSide::Send, wakes);
     }
 }
 
@@ -300,9 +310,9 @@ impl<D> TrackedStream<D> {
         }
     }
 
-    fn close(&mut self, side: StreamSide) {
+    fn close(&mut self, side: StreamSide, wakes: &mut Wakes) {
         *self.side_mut(side) = Side::Closed;
-        *self.ends.end_mut(side) = None;
+        self.ends.let_go(side, wakes);
         if side == StreamSide::Receive {
             // An application negotiation can still be resolved by a
             // datagram handle after the HTTP reader goes away. Closing
@@ -310,14 +320,14 @@ impl<D> TrackedStream<D> {
             if self.semantics.waits_for_protocol() {
                 self.queue.clear();
             }
-            self.wake_receivers();
+            self.wake_receivers(wakes);
         }
     }
 
     /// Aborts the stream, for a datagram without semantics: the datagrams
     /// that came are dropped, and the reader and writer that still use their
     /// sides carry the abort out, those that wait as soon as they are woken.
-    fn abort(&mut self) {
+    fn abort(&mut self, wakes: &mut Wakes) {
         self.queue.clear();
         let Semantics::Without(signal) = &self.semantics else {
             unreachable!("only a request without semantics can receive this abort")
@@ -330,17 +340,15 @@ impl<D> TrackedStream<D> {
                 *state = Side::Closed;
                 signal.abort(side, RequestAbort::DatagramWithoutSemantics);
                 if let Some(waker) = self.ends.end_mut(side).take() {
-                    waker.wake();
+                    wakes.wake(waker);
                 }
             }
         }
-        self.wake_receivers();
+        self.wake_receivers(wakes);
     }
 
-    fn wake_receivers(&mut self) {
-        for waker in self.waiting.drain(..) {
-            waker.wake();
-        }
+    fn wake_receivers(&mut self, wakes: &mut Wakes) {
+        wakes.wake_all(self.waiting.drain(..));
     }
 }
 
@@ -359,7 +367,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
 
     /// Nothing kept yet, with the bounds and the setting of `bounds` and the
     /// cloned `layer`.
-    pub(crate) const fn new(bounds: DatagramDriverArgs, layer: Y) -> Self {
+    pub(crate) const fn new(bounds: DatagramDriverArgs, layer: Y, wakes: Wakes) -> Self {
         Self {
             streams: BTreeMap::new(),
             delivered: None,
@@ -367,7 +375,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             lost_before_accept: BTreeSet::new(),
             bounds,
             layer,
-            ended_wakers: Vec::new(),
+            wakes,
         }
     }
 
@@ -422,7 +430,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                     }
                 }
                 Semantics::Without(_) => {
-                    tracked.abort();
+                    tracked.abort(&mut self.wakes);
                     return Ok(());
                 }
                 Semantics::Declared { .. } => {
@@ -432,7 +440,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
                             .push_if_fits(self.bounds.stream_queue, payload, len)
                         && !tracked.semantics.waiting()
                     {
-                        tracked.wake_receivers();
+                        tracked.wake_receivers(&mut self.wakes);
                     }
                     return Ok(());
                 }
@@ -483,7 +491,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let Some(tracked) = self.streams.get_mut(&stream) else {
             return;
         };
-        tracked.close(side);
+        tracked.close(side, &mut self.wakes);
     }
 
     /// The application no longer holds the reader or the writer of the
@@ -495,7 +503,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             return;
         };
         tracked.attached.release(side);
-        tracked.close(side);
+        tracked.close(side, &mut self.wakes);
         self.forget_if_done(stream);
     }
 
@@ -507,11 +515,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         let first = !tracked.semantics.has_semantics();
         tracked.semantics.declare()?;
         if first {
-            tracked.ends = Ends::default();
+            tracked.ends.let_both_go(&mut self.wakes);
             self.unclaimed
                 .transfer(stream, &mut tracked.queue, self.bounds.stream_queue);
             if !tracked.queue.is_empty() {
-                tracked.wake_receivers();
+                tracked.wake_receivers(&mut self.wakes);
             }
             self.forget_if_done(stream);
         }
@@ -566,7 +574,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             return false;
         }
         match tracked.ends.end_mut(side) {
-            Some(kept) => kept.clone_from(waker),
+            Some(kept) => self.wakes.replace(kept, waker),
             kept => *kept = Some(waker.clone()),
         }
         true
@@ -575,7 +583,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
     /// The read or write that waited on the `side` of `stream` is over.
     pub(crate) fn end_waits_no_more(&mut self, stream: StreamId, side: StreamSide) {
         if let Some(tracked) = self.streams.get_mut(&stream) {
-            *tracked.ends.end_mut(side) = None;
+            tracked.ends.let_go(side, &mut self.wakes);
         }
     }
 
@@ -607,7 +615,7 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             return;
         };
         tracked.send = Side::Closed;
-        tracked.close(StreamSide::Receive);
+        tracked.close(StreamSide::Receive, &mut self.wakes);
         self.forget_if_done(stream);
     }
 
@@ -635,12 +643,9 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
         self.bounds.sent_h3_datagram
     }
 
-    /// The connection ended: the tasks waiting for datagrams are woken to
-    /// find it.
-    pub(crate) fn connection_ended(&mut self) {
-        for tracked in self.streams.values_mut() {
-            tracked.wake_receivers();
-        }
+    /// Moves the wakers this is done with into `wakes`.
+    pub(crate) fn give_wakes(&mut self, wakes: &mut Wakes) {
+        wakes.collect(&mut self.wakes);
     }
 
     pub(crate) fn reader_converted(&mut self, stream: StreamId) {
@@ -665,7 +670,11 @@ impl<Y: DatagramLayer> StreamDatagrams<Y> {
             }
         }
         if record.attached.released() {
-            entry.remove();
+            let mut record = entry.remove();
+            record.ends.let_both_go(&mut self.wakes);
+            for waker in record.waiting {
+                self.wakes.discard(waker);
+            }
         }
     }
 
