@@ -529,7 +529,13 @@ fn panicking_proof_on_lend_connection_with_and_on_ended_connections() {
 }
 
 #[test]
-fn poisoned_std_mutex_recovers_and_tears_down_cleanly_across_threads() {
+fn a_panic_on_another_thread_tears_down_cleanly_also_when_it_poisons_the_mutex() {
+    for poisons in [false, true] {
+        panic_on_another_thread(poisons);
+    }
+}
+
+fn panic_on_another_thread(poisons: bool) {
     let drops = Arc::new(AtomicUsize::new(0));
     let (_peer, layer) = memory_layers();
     let shared = Arc::new(Mutex::new(ConnectionDriver::<Tracked>::with_settings(
@@ -553,17 +559,22 @@ fn poisoned_std_mutex_recovers_and_tears_down_cleanly_across_threads() {
             .is_pending()
     );
 
-    let thread_handle = handle.clone();
+    let (thread_handle, thread_shared) = (handle.clone(), shared.clone());
     let joined = std::thread::spawn(move || {
-        thread_handle.lend_connection::<Ref<LocalSide>, (), _>(|_| {
-            panic!("panic across thread poisoning std::sync::Mutex");
-        });
+        if poisons {
+            let mut driver = thread_shared.lock().unwrap();
+            driver.lend::<Ref<LocalSide>, ()>(|_| panic!("while the application has the lock"));
+        } else {
+            thread_handle.lend_connection::<Ref<LocalSide>, (), _>(|_| {
+                panic!("in an operation of the handle");
+            });
+        }
     })
     .join();
     assert!(joined.is_err());
-    assert!(shared.is_poisoned());
+    assert_eq!(shared.is_poisoned(), poisons);
 
-    // nitori_sync recovers from poisoned Mutex, tears down tree cleanly, and completes with Panicked.
+    // nitori_sync takes a poisoned Mutex all the same, tears down tree cleanly, and completes with Panicked.
     assert_eq!(handle.end(), Some(ConnectionEnd::Panicked));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(layer.closed(), Some((true, ErrorCode::H3_INTERNAL_ERROR)));

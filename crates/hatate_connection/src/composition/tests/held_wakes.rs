@@ -7,7 +7,7 @@ use core::{
 };
 use std::{
     panic::{catch_unwind, resume_unwind},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     thread,
 };
 
@@ -83,12 +83,23 @@ fn hold_and_discard(shared: &Shared, all: &Arc<AtomicUsize>, unwinding: &Unwindi
     }
 }
 
+/// Without the panic hook, which would print each.
+fn panic_quietly() {
+    resume_unwind(Box::new(()));
+}
+
 fn unwind(shared: &Shared, unwinding: &Unwinding) {
     for round in 0..ROUNDS {
+        // The shared connection catches the first, which ends nothing. The
+        // second is of a caller that has the driver itself.
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            SharedConnection::with(shared, |_| panic_quietly());
+        }));
+        assert!(caught.is_err());
         unwinding.begun.fetch_add(1, SeqCst);
         let unwound = catch_unwind(AssertUnwindSafe(|| {
-            // Without the panic hook, which would print each.
-            SharedConnection::with(shared, |_| resume_unwind(Box::new(())));
+            let mut driver = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            driver.direct(|_| panic_quietly());
         }));
         assert!(unwound.is_err());
         unwinding.over.fetch_add(1, SeqCst);

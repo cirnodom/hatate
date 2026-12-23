@@ -8,7 +8,8 @@ description = "An HTTP/3 connection as a nitori driver over an interface to QUIC
 
 [features]
 default = []
-# Driver futures that are `Send` when what they hold is.
+# Driver futures that are `Send` when what they hold is, and operations that
+# let go of the connection before a panic goes on.
 std = ["nitori_driver/std", "nitori_sync/std"]
 # In-memory pair of QUIC layers for testing a connection.
 test-support = ["std"]

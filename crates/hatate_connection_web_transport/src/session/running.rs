@@ -11,7 +11,7 @@ use core::{
 };
 use hatate_connection::{
     ConnectionHandle, DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
-    driver_declarations::{HeldWakes, Wakes},
+    driver_declarations::{HeldWakes, Wakes, catch},
     quic::StreamId,
 };
 use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
@@ -324,13 +324,14 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             tree: None,
             wakes: Wakes::of_connection(),
         };
-        let output = self.state.with(|state| op(state, &mut later));
+        let output = self.state.with(|state| catch(|| op(state, &mut later)));
         if let Some(mut tree) = later.tree.take() {
             // The waker that the resident call left in the tree does nothing
             // once the tree is gone.
             later.wakes.wake_all(tree.take_outer());
         }
-        output
+        drop(later);
+        output.unwrap_or_else(|panic| panic.resume())
     }
 
     /// As [`with`](Self::with), for an operation that uses the connection,

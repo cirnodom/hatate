@@ -20,7 +20,7 @@ use common::{
 use hatate_connection::{
     ConnectionDriver, ConnectionHandle, LayerChoices, SharedConnection, SharedConnectionDriver,
     driver_declarations::Closing,
-    error::{ConnectionEnd, ConnectionError},
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError},
     protocol::StreamSide,
     quic::StreamId,
     test_support::{MemoryLayer, memory_layers},
@@ -249,7 +249,7 @@ fn a_panic_after_the_connection_failed_wakes_the_driving_future() {
     assert!(probe(DRIVING, pin!(&mut case.driver)).is_ready());
 }
 
-/// A wrapper that panics when an operation on it panicked before.
+/// A wrapper that panics when a panic unwound through it before.
 #[derive(Clone)]
 struct Poisoned(Arc<Mutex<Driver>>);
 
@@ -262,14 +262,47 @@ impl SharedConnection for Poisoned {
 }
 
 #[test]
-fn a_panic_unwinds_through_a_wrapper_that_cannot_be_borrowed_again() {
+fn a_panic_in_an_operation_ends_the_connection_but_does_not_poison_its_lock() {
+    BORROW.set(None);
     let (_peer, layer) = memory_layers();
-    let driver = Driver::new(layer, Role::Server);
-    let handle = ConnectionHandle::new(Poisoned(Arc::new(Mutex::new(driver))));
+    let connection = Poisoned(Arc::new(Mutex::new(Driver::new(layer, Role::Server))));
+    let handle = ConnectionHandle::new(connection.clone());
+    let mut driver = SharedConnectionDriver::new(connection.clone());
+    assert!(probe(DRIVING, pin!(&mut driver)).is_pending());
+    let mut settings = pin!(handle.peer_settings(|_| ()));
+    assert!(probe(FIRST, settings.as_mut()).is_pending());
+    reset();
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         handle.with_peer_control(|_| panic!("in the operation"));
+    }))
+    .unwrap_err();
+    assert_eq!(unwound.downcast_ref(), Some(&"in the operation"));
+    assert!(!connection.0.is_poisoned());
+    assert_ne!(woken(DRIVING), 0);
+    assert_eq!(
+        probe(DRIVING, pin!(&mut driver)),
+        Poll::Ready(ConnectionEnd::Panicked)
+    );
+    assert_eq!(woken(FIRST), 1);
+    assert!(matches!(
+        probe(FIRST, settings.as_mut()),
+        Poll::Ready(Err(ConnectionEndedError {
+            end: ConnectionEnd::Panicked
+        }))
+    ));
+}
+
+#[test]
+fn a_panic_unwinds_through_a_wrapper_that_cannot_be_borrowed_again() {
+    let (_peer, layer) = memory_layers();
+    let connection = Poisoned(Arc::new(Mutex::new(Driver::new(layer, Role::Server))));
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        connection.with(|driver| {
+            driver.lend::<Mut<Closing>, ()>(|_| panic!("in the application"));
+        });
     }));
     assert!(unwound.is_err());
+    assert!(connection.0.is_poisoned());
 }
 
 /// What becomes of a read that waits for the dynamic table.

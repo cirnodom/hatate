@@ -20,7 +20,7 @@ use nitori_sync::SharedState;
 
 use crate::{
     ConnectionComposition, ConnectionDriver, ConnectionHandle, composition::Released,
-    config::ConnectionChoices, error::ConnectionEnd, wakes::Wakes,
+    config::ConnectionChoices, error::ConnectionEnd, unwinding::catch, wakes::Wakes,
 };
 
 /// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
@@ -37,6 +37,13 @@ pub trait SharedConnection: Clone {
     type Composition: ConnectionComposition<Choices = Self::Choices> = Self::Choices;
 
     /// Runs `op` on the connection, borrowed for as long as it runs.
+    ///
+    /// With the `std` feature, the `op` of this crate's operations does not
+    /// unwind: a panic in an operation goes on once this returned, so that it
+    /// does not poison a lock that this holds. Without the feature, or with an
+    /// `op` of the application, the panic can unwind through this. A wrapper
+    /// that cannot be borrowed after that leaves the tasks that wait on the
+    /// connection asleep, and dropping its [`SharedConnectionDriver`] panics.
     fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Self::Composition>) -> R) -> R;
 }
 
@@ -106,15 +113,24 @@ impl<S: SharedConnection> Borrow for Connection<'_, S> {
 struct Leaving<'a, T: ConnectionComposition> {
     driver: &'a mut ConnectionDriver<T>,
     released: &'a mut Option<Released<T>>,
-    completed: bool,
+    outcome: Outcome,
+}
+
+/// How an operation is over.
+enum Outcome {
+    Completed,
+    /// It panicked, and the panic goes on after the borrow.
+    Caught,
+    /// It unwinds through the borrow.
+    Unwinds,
 }
 
 impl<T: ConnectionComposition> Drop for Leaving<'_, T> {
     fn drop(&mut self) {
-        *self.released = Some(if self.completed {
-            self.driver.leave()
-        } else {
-            self.driver.leave_unwound()
+        *self.released = Some(match self.outcome {
+            Outcome::Completed => self.driver.leave(),
+            Outcome::Caught => self.driver.leave_caught(),
+            Outcome::Unwinds => self.driver.leave_unwound(),
         });
     }
 }
@@ -129,14 +145,17 @@ fn operate_through<B: Borrow, R>(
         let mut leaving = Leaving {
             driver,
             released: &mut released,
-            completed: false,
+            outcome: Outcome::Unwinds,
         };
-        let output = op(leaving.driver);
-        leaving.completed = true;
+        let output = catch(|| op(leaving.driver));
+        leaving.outcome = match output {
+            Ok(_) => Outcome::Completed,
+            Err(_) => Outcome::Caught,
+        };
         output
     });
     drop(released);
-    output
+    output.unwrap_or_else(|panic| panic.resume())
 }
 
 /// Keeps the wakers that operations on a connection are done with, and what
@@ -145,10 +164,12 @@ fn operate_through<B: Borrow, R>(
 /// it borrows other state, which the tasks of the wakers borrow too: it lets
 /// go of that state first. Not stable.
 ///
-/// An operation on the connection that unwinds ends all of these, and wakes
-/// what was kept there and then, although the caller may still borrow its
-/// other state. To take it out later, this would borrow the connection again,
-/// which may panic after an unwind, as a poisoned mutex does.
+/// An operation that unwinds through the borrow of the connection ends all of
+/// these, and wakes what was kept there and then, although the caller may still
+/// borrow its other state. To take it out later, this would borrow the
+/// connection again, which may panic after that, as a poisoned mutex does. With
+/// the `std` feature, the operations of this crate do not unwind through the
+/// borrow, and what was kept waits for the last of these.
 #[must_use = "the wakers are kept only while this lives"]
 pub struct HeldWakes<'a, S: SharedConnection> {
     shared: &'a S,

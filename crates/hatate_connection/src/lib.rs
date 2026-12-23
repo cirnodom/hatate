@@ -242,7 +242,7 @@
 )]
 
 extern crate alloc;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 mod clock;
@@ -285,6 +285,7 @@ mod state;
 mod structure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod unwinding;
 mod waiting;
 mod wakes;
 
@@ -359,6 +360,7 @@ pub mod driver_declarations {
             Connection, ConnectionStart, PeerStart, PeerUnidirectional, RequestStart,
             RequestStream, WakePriority,
         },
+        unwinding::{Panic, catch},
         wakes::Wakes,
     };
 

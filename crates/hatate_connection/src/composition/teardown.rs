@@ -261,12 +261,17 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
         self.over()
     }
 
-    /// Ends an operation that unwound. When it unwound through the driver, the
-    /// tree is not entered again here: the next operation tears it down.
+    /// Ends an operation that unwinds through the borrow of the connection.
     pub(crate) fn leave_unwound(&mut self) -> Released<T> {
         // Who holds must not borrow the connection again to let go.
         self.released.wakes.note_unwind();
         self.held = 0;
+        self.leave_caught()
+    }
+
+    /// Ends an operation that panicked. When it unwound through the driver, the
+    /// tree is not entered again here: the next operation tears it down.
+    pub(crate) fn leave_caught(&mut self) -> Released<T> {
         if !self.unwound {
             return self.leave();
         }

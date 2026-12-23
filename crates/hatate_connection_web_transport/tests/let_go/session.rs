@@ -37,10 +37,10 @@ const ACCEPTING: usize = 2;
 thread_local! {
     /// Whether the state of a session is borrowed.
     static BORROWED: Cell<bool> = const { Cell::new(false) };
-    /// How the connection panics when an operation of a session uses it, not
-    /// counting that the operation first has it keep its wakers.
+    /// How the connection panics when an operation of a session uses it.
     static PANICS: Cell<Option<Panics>> = const { Cell::new(None) };
-    static KEEPS: Cell<bool> = const { Cell::new(false) };
+    /// How many uses of the connection come before the one that panics.
+    static PASSES: Cell<usize> = const { Cell::new(0) };
     /// Whether the connection cannot be borrowed since it panicked.
     static POISONED: Cell<bool> = const { Cell::new(false) };
 }
@@ -49,9 +49,11 @@ thread_local! {
 enum Panics {
     /// Before the operation on the connection.
     Before,
+    /// Inside it.
+    Inside,
     /// Inside it, and at every later one, as a mutex whose poison the host
     /// does not take.
-    Inside,
+    Poisons,
 }
 
 /// Notes while the state of a session is borrowed.
@@ -100,18 +102,21 @@ impl SharedConnection for Connection {
 
     fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> R) -> R {
         assert!(!POISONED.get(), "the connection is poisoned");
-        let panics = if BORROWED.get() && !KEEPS.take() {
-            PANICS.take()
-        } else {
-            None
+        let panics = match PASSES.get() {
+            _ if !BORROWED.get() => None,
+            0 => PANICS.take(),
+            passes => {
+                PASSES.set(passes - 1);
+                None
+            }
         };
         if let Some(Panics::Before) = panics {
             panic!("in an operation of the session");
         }
         SharedConnection::with(&self.0, |driver| {
             let output = op(driver);
-            if let Some(Panics::Inside) = panics {
-                POISONED.set(true);
+            if let Some(Panics::Inside | Panics::Poisons) = panics {
+                POISONED.set(matches!(panics, Some(Panics::Poisons)));
                 panic!("in an operation of the connection");
             }
             output
@@ -119,9 +124,11 @@ impl SharedConnection for Connection {
     }
 }
 
+/// Has the first operation of a session that uses the connection panic, after
+/// it had the connection keep its wakers.
 fn panic_with(panics: Panics) {
     PANICS.set(Some(panics));
-    KEEPS.set(true);
+    PASSES.set(1);
 }
 
 struct Case {
@@ -286,13 +293,38 @@ fn what_follows_a_panic_wakes_the_reader_outside_the_state_of_the_session() {
 #[test]
 fn a_panic_of_the_connection_unwinds_when_it_cannot_be_borrowed_again() {
     let Case { session, .. } = &mut Case::new();
-    panic_with(Panics::Inside);
+    panic_with(Panics::Poisons);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         let _ = session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
     }));
     assert!(unwound.is_err());
     // For the destructors, which use the connection as well.
     POISONED.set(false);
+}
+
+#[test]
+fn what_the_connection_keeps_when_it_panics_wakes_outside_the_state_of_the_session() {
+    let mut panicked = 0;
+    for passes in 1.. {
+        let Case { session, .. } = &mut Case::new();
+        let streams = session.session.clone();
+        let mut accepting = pin!(streams.accept_unidirectional());
+        wait(ACCEPTING, accepting.as_mut());
+        PANICS.set(Some(Panics::Inside));
+        PASSES.set(passes);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _ = session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
+        }));
+        if PANICS.take().is_some() {
+            // The operation does not use the connection as often.
+            break;
+        }
+        assert!(unwound.is_err());
+        panicked += 1;
+        let _ = session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
+        assert_eq!(WOKEN.get()[ACCEPTING], 1);
+    }
+    assert_ne!(panicked, 0);
 }
 
 #[test]
