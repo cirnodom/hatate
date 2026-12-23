@@ -153,9 +153,11 @@ impl<E> End<E> {
 struct Sending<W> {
     end: End<W>,
     header_len: VarInt,
-    /// The end asked for before the header was whole, which now is. The driver
-    /// carries it out once nothing borrows the connection. A write that comes
-    /// before carries it out itself, or its data would go before the end.
+    /// The end asked for while the header was not whole, once the driver is
+    /// done with the header. The driver carries it out when nothing borrows
+    /// the connection. A write or a finish that comes before carries it out
+    /// itself, or it would get ahead of that end. It is not taken out when the
+    /// driver is first: once more does nothing.
     ending: Option<heading::Ending>,
 }
 

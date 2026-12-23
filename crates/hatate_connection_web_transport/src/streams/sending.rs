@@ -248,7 +248,14 @@ impl<S: WebTransportConnection> Send<S> {
             }
             return Ok(());
         }
+        let ending = self.streams.on(|b| {
+            let sending = b.live.writes.get_mut(&id).and_then(Option::as_mut);
+            sending.and_then(|sending| sending.ending.take())
+        })?;
         // Outside the connection: the layer can wake a task at once.
+        if let Some(ending) = ending {
+            ending.end(&mut self.io);
+        }
         let finished = self.io.finish();
         let live = self.streams.on(|b| {
             if finished.is_ok()
