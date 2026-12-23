@@ -41,9 +41,6 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
         if let Some(reason) = self.stream.aborted() {
             return Err(ReadRequestStreamError::aborted(reason));
         }
-        if self.stream.payload_truncated() {
-            return Err(self.stream.fail_connection(Breach::Truncated));
-        }
         if self.stream.reading_section {
             // A read was dropped in the middle of a field section.
             return Err(self.stream.interrupted());
@@ -176,19 +173,6 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
 }
 
 impl<S: SharedConnection> MessageReader<S> {
-    /// Whether the application read the payload of a DATA frame to the end
-    /// of a stream that ended inside it: a frame cut short, which the reader
-    /// answers by failing the connection, as it does when it finds the cut
-    /// itself ([RFC 9114 §7.1]). Looked at by the next read, and when the
-    /// reader is dropped or its stream is given up.
-    ///
-    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
-    pub(super) fn payload_truncated(&mut self) -> bool {
-        self.input
-            .frames_mut()
-            .is_some_and(|frames| frames.frame_ref().into_payload().truncated())
-    }
-
     /// A DATA frame of `length` octets came.
     pub(super) fn data<T>(&mut self, length: u64) -> Result<Step<T>, ReaderError<S>> {
         match self.stage {

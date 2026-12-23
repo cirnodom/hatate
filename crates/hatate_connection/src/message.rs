@@ -10,7 +10,7 @@ use nitori_io::{Read, ReadExt as _};
 
 use crate::{
     ConnectionDriver, DecoderOriginsOf, LayerOf, SharedConnection,
-    error::{ConnectionEnd, ConnectionEndedError, StreamWriteError},
+    error::{ConnectionEnd, ConnectionEndedError, ConnectionError, StreamWriteError},
     head::{DecodeHeadError, Decoded},
     origins::{EntryOf, Reads},
     protocol::StreamSide,
@@ -409,10 +409,11 @@ impl<S: SharedConnection> CancelOnDrop<S> {
         request.pending_abort(&self.shared, StreamSide::Receive)
     }
 
-    /// The connection fails: dropping this tells the encoder nothing, nor
-    /// that the receiving side closed.
-    pub(crate) const fn disarm(&mut self) {
+    /// Fails the connection with `error`: dropping this tells the encoder
+    /// nothing, nor that the receiving side closed.
+    pub(crate) fn fail_connection(&mut self, error: ConnectionError) {
         self.armed = false;
+        self.shared.with(|driver| driver.fail(error));
     }
 
     /// The stream was read to its end: the encoder is told nothing, and the

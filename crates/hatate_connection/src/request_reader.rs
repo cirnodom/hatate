@@ -241,20 +241,13 @@ struct MessageReader<S: SharedConnection> {
     cancellation: CancelOnDrop<S>,
 }
 
-/// A reader dropped after the application read a DATA payload to the end of a
-/// stream that ended inside it fails the connection ([RFC 9114 §7.1]). One
-/// dropped with an abort for an HTTP datagram to carry out stops the peer
-/// with H3_DATAGRAM_ERROR ([RFC 9297 §2]).
+/// A reader dropped with an abort for an HTTP datagram to carry out stops the
+/// peer with H3_DATAGRAM_ERROR ([RFC 9297 §2]).
 ///
-/// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
 impl<S: SharedConnection> Drop for MessageReader<S> {
     fn drop(&mut self) {
-        if self.payload_truncated() {
-            drop(self.fail_connection(Breach::Truncated));
-        } else {
-            let _ = self.aborted();
-        }
+        let _ = self.aborted();
     }
 }
 
@@ -448,17 +441,14 @@ impl<S: SharedConnection, R: RequestStreamRole> RequestStreamReader<S, R> {
     /// one to acknowledge what comes on it. The peer is not stopped.
     ///
     /// It is `None` when the reader has no stream any more: it was stopped,
-    /// or it failed, or the stream ended. It is `None` as well when the
-    /// application read the payload of a DATA frame to the end of a stream that
-    /// ended inside it, which fails the connection with H3_FRAME_ERROR
-    /// ([RFC 9114 §7.1]), and when a read of the first frame was dropped in
-    /// the middle of its head: the stream is inside a frame head, and is
-    /// given up as when the reader is dropped, which stops the peer.
+    /// or it failed, or the stream ended. It is `None` as well when a read of
+    /// the first frame was dropped in the middle of its head: the stream is
+    /// inside a frame head, and is given up as when the reader is dropped,
+    /// which stops the peer.
     ///
     /// A stream that a protocol part aborted for an HTTP datagram is stopped
     /// with H3_DATAGRAM_ERROR ([RFC 9297 §2]), and `None`.
     ///
-    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
     /// [RFC 9297 §2]: https://www.rfc-editor.org/rfc/rfc9297.html#section-2
     pub fn into_stream(mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
         self.stream.take_stream()
@@ -480,14 +470,9 @@ impl<S: SharedConnection> MessageReader<S> {
     /// [`RequestStreamReader::into_stream`] does, and keeps the reader, which
     /// has no stream after it.
     fn take_stream(&mut self) -> Option<crate::protocol::streams::Released<S::Composition>> {
-        // An abort during a DATA loan stops the stream in place.
+        // An abort, or the end of the stream, during a DATA loan leaves the
+        // stream in place.
         if self.stage == Stage::Failed {
-            return None;
-        }
-        if self.payload_truncated() {
-            // The frame was cut short: the connection fails, and the stream
-            // is not given.
-            drop(self.fail_connection(Breach::Truncated));
             return None;
         }
         if self.aborted().is_some() {
@@ -535,13 +520,11 @@ impl<S: SharedConnection> MessageReader<S> {
     /// The peer broke a rule that ends the connection: fails it.
     fn fail_connection(&mut self, breach: Breach) -> ReaderError<S> {
         self.stage = Stage::Failed;
-        self.cancellation.disarm();
         // The connection closes, and with it the stream.
         if let Some(io) = self.input.take_io() {
             io.done();
         }
-        let error = breach.connection_error();
-        self.connection.shared().with(|driver| driver.fail(error));
+        self.cancellation.fail_connection(breach.connection_error());
         breach.into_error()
     }
 

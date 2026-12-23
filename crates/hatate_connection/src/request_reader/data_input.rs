@@ -12,12 +12,13 @@ use bytes::BufMut;
 use nitori_call::{Receiver, ReceiverFamily};
 use nitori_io::{ChunkResult, Min, Read, ReadChunk, ReadResult, Skip};
 
-use super::{ReaderError, Stage};
+use super::{Breach, ReaderError, Stage};
 use crate::{
     LayerOf, SharedConnection,
     codeless::Codeless,
+    error::StreamReadError,
     message::CancelOnDrop,
-    quic::QuicLayer,
+    quic::{QuicLayer, ReceiveError},
     request_record::RequestRecord,
     state::{PositionOf, RequestIo},
 };
@@ -79,7 +80,31 @@ impl<S: SharedConnection> DataInput<'_, S> {
         }
         Ok(Pin::new(&mut *self.stream).view())
     }
+
+    /// What `polled`, a read of the stream with room for an octet, says to
+    /// the payload. The payload reads the stream only while octets of the
+    /// frame are left, so an end of the stream cuts the frame short, which
+    /// fails the connection now ([RFC 9114 §7.1]): the application may keep
+    /// the payload, and read no more. The payload reports it as truncated.
+    ///
+    /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
+    fn read<T>(
+        &mut self,
+        polled: Poll<StreamResult<S, T>>,
+    ) -> Poll<Result<Option<T>, ReaderError<S>>> {
+        if let Poll::Ready(Ok(None)) = polled {
+            *self.stage = Stage::Failed;
+            self.stream.done_borrowed();
+            self.cancellation
+                .fail_connection(Breach::Truncated.connection_error());
+        }
+        polled.map_err(Into::into)
+    }
 }
+
+/// What a read of the stream beneath the payload gives.
+type StreamResult<S, T> =
+    Result<Option<T>, StreamReadError<ReceiveError<LayerOf<<S as SharedConnection>::Choices>>>>;
 
 impl<S: SharedConnection> Read for DataSource<S> {
     type Error = ReaderError<S>;
@@ -93,8 +118,14 @@ impl<S: SharedConnection> Read for DataSource<S> {
     where
         Self: 'v,
     {
-        <Source<S> as Read>::poll_read(pin!(view.get_mut().source()?), cx, destination)
-            .map_err(Into::into)
+        let this = view.get_mut();
+        let room = destination.remaining_mut() > 0;
+        let polled = <Source<S> as Read>::poll_read(pin!(this.source()?), cx, destination);
+        if room {
+            this.read(polled)
+        } else {
+            polled.map_err(Into::into)
+        }
     }
 }
 
@@ -109,8 +140,9 @@ impl<S: SharedConnection> ReadChunk for DataSource<S> {
     where
         Self: 'v,
     {
-        <Source<S> as ReadChunk>::poll_read_chunk(pin!(view.get_mut().source()?), cx, maximum)
-            .map_err(Into::into)
+        let this = view.get_mut();
+        let polled = <Source<S> as ReadChunk>::poll_read_chunk(pin!(this.source()?), cx, maximum);
+        this.read(polled)
     }
 }
 
@@ -126,7 +158,8 @@ impl<S: SharedConnection> Skip for DataSource<S> {
         Self: 'v,
         M: Min<Self::Count, Output = Self::Count> + Clone,
     {
-        <Source<S> as Skip>::poll_skip(pin!(view.get_mut().source()?), cx, maximum)
-            .map_err(Into::into)
+        let this = view.get_mut();
+        let polled = <Source<S> as Skip>::poll_skip(pin!(this.source()?), cx, maximum);
+        this.read(polled)
     }
 }

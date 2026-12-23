@@ -562,9 +562,6 @@ impl<S: SharedConnection> MessageReader<S> {
         if let Some(reason) = self.aborted() {
             return Err(ReadRequestStreamError::aborted(reason));
         }
-        if self.payload_truncated() {
-            return Err(self.fail_connection(super::Breach::Truncated));
-        }
         if self.reading_section {
             return Err(self.interrupted());
         }

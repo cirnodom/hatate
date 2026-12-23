@@ -205,6 +205,12 @@ impl<S: ReceiveStream, P: Position> StoppedOnDrop<S, P> {
     /// Gives the stream up without stopping the peer: it sent all it had, or
     /// the connection is closing.
     pub(crate) fn done(mut self) {
+        self.done_borrowed();
+    }
+
+    /// Does what [`done`](Self::done) does while the frame payload still
+    /// holds the stream.
+    pub(crate) const fn done_borrowed(&mut self) {
         self.on_drop = None;
     }
 

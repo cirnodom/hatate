@@ -221,10 +221,8 @@ impl<T, M: Clone> FrameHeader<T, &M> {
 /// ([RFC 9114 §7.1]): the error of the payload says so, and has the code of
 /// the failure of the connection, H3_FRAME_ERROR
 /// ([`ErrorCodeOf::error_code`](hatate_wire::error_code::ErrorCodeOf::error_code)).
-/// The reader fails the connection with it when the application reads on, or
-/// gives up the reader ([`RequestStreamReader`](crate::RequestStreamReader),
-/// dropped or [`into_stream`](crate::RequestStreamReader::into_stream)): the
-/// application need not.
+/// The read or skip that finds it fails the connection, which the application
+/// need not do, and the reader reads no more.
 ///
 /// [RFC 9114 §7.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1
 pub struct DataPayload<'a, S: SharedConnection> {
