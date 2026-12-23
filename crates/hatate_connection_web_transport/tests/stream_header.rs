@@ -239,6 +239,16 @@ fn letting_go_of_the_writer_resets_after_the_header() {
 }
 
 #[test]
+fn a_writer_that_is_dropped_after_its_reset_leaves_nothing_of_the_stream() {
+    let mut opened = Opened::new(1);
+    opened.send.reset_at(app_code(8), VarInt::ZERO).unwrap();
+    opened.complete_header();
+    opened.assert_reset(app_code(8).http_code());
+    drop(opened.send);
+    assert_eq!(opened.peer.sending_handles(), 0);
+}
+
+#[test]
 fn a_stop_is_answered_after_the_header_and_only_then_seen() {
     enum Asked {
         Nothing,

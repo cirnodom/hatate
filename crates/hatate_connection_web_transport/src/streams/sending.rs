@@ -141,9 +141,9 @@ impl<S: WebTransportConnection> Send<S> {
             key: Registration::new(&mut ticket),
         };
         let observed = poll_fn(|cx| {
-            // The driver ends a direction whose header is not whole while the
-            // connection is borrowed, also after the session. The transport
-            // must not have this task to wake then.
+            // The driver ends a direction whose header is not whole after it,
+            // and wakes this task then. The transport has nothing to confirm
+            // before.
             let after_header = self.streams.on(|b| {
                 if b.live.headings.get_mut(id).is_none() {
                     return false;
@@ -159,10 +159,8 @@ impl<S: WebTransportConnection> Send<S> {
             // Outside the connection: a waker can be dropped at once.
             let status = match after_header {
                 Ok(true) => return Poll::Pending,
-                Ok(false) => self.io.poll_committed(cx),
-                Err(_) => self
-                    .io
-                    .poll_committed(&mut Context::from_waker(Waker::noop())),
+                // The result of a session that ended may be there already.
+                Ok(false) | Err(_) => self.io.poll_committed(cx),
             };
             self.awaited = status.is_pending();
             let ready = if status.is_ready() {

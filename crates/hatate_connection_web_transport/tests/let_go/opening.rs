@@ -108,9 +108,11 @@ fn what_follows_a_header_wakes_a_task_outside_the_connection() {
             Ends::Drop => drop(send),
             Ends::Session => drop(pair.client_session),
         }
+        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+        // With nothing left to do but the header.
+        assert!(poll(pin!(&mut driver)).is_pending());
         peer.grant_write(2);
         assert!(!GONE.get(), "{ends:?}: the header is not whole");
-        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
         assert!(poll(pin!(&mut driver)).is_pending());
         assert!(GONE.get(), "{ends:?}: the stream ended");
     }
