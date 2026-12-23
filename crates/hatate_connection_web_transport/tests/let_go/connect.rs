@@ -2,25 +2,33 @@
 //! the layer wakes them from the very call that ends the stream, which comes
 //! after the borrow of the state of the session.
 use std::{
+    cell::RefCell,
     num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     rc::Rc,
+    sync::Arc,
     task::Poll,
 };
 
-use hatate_connection::{Client, ConnectionHandle, Server, SharedConnection};
+use hatate_connection::{
+    Client, ConnectionHandle, Data, RequestStreamReader, Server, SharedConnection,
+};
 use hatate_connection_extended_connect::RequestStreamFrame;
 use hatate_connection_web_transport::{
     ResponseHeaders, RunningSession, Session, SessionEnd, SessionEvent,
 };
 use hatate_wire::error_code::ErrorCode;
+use iku_web_transport::{ApplicationErrorMessage, CloseSession};
 use nitori_call::DirectAccess;
 use nitori_io::{ReadChunkHostExt as _, prelude::*};
 
 use super::{
-    BORROW, WOKEN,
-    common::{End, Request, Wt, capsule, complete, connect, default_pair, poll, response, settle},
-    reset,
+    BORROW, GONE, Owner, Probe, TASK, WOKEN,
+    common::{
+        self, End, Request, Wt, capsule, complete, connect, default_pair, poll, response, settle,
+    },
+    reset, run,
     session::{BORROWED, Connection, DRIVING, Noting, READING},
     wait,
 };
@@ -177,4 +185,146 @@ fn an_abort_wakes_a_blocked_data_stream_outside_the_state_of_the_session() {
         .abort(ErrorCode::H3_REQUEST_CANCELLED)
         .unwrap();
     assert_ne!(WOKEN.get()[WRITING], 0);
+}
+
+/// Reads what the session writes on the CONNECT stream, until it ends.
+async fn read_to_end(
+    receive: &mut RequestStreamReader<common::Shared<Wt>, Server>,
+) -> Result<(), ()> {
+    loop {
+        let frame = receive.next_frame::<RequestStreamFrame<_>>().await;
+        let Some(frame) = frame.map_err(drop)? else {
+            return Ok(());
+        };
+        let RequestStreamFrame::Data(Data(mut payload)) = frame else {
+            panic!("the session writes DATA");
+        };
+        let mut body = Vec::new();
+        let read = Pin::new(&mut payload).read_to_end(&mut body).await;
+        read.map_err(drop)?;
+    }
+}
+
+/// How the application ends the session.
+#[derive(Clone, Copy, Debug)]
+enum Closes {
+    Finish,
+    Close,
+}
+
+/// Has a task of this thread read the side of the peer to its end. It runs in
+/// each wake, there and then: `first` each time, and `last` at the end.
+fn read_there_and_then(
+    request: Request<Wt, Server>,
+    first: impl Fn() + 'static,
+    last: impl FnOnce() + 'static,
+) {
+    let mut receive = request.receive;
+    let mut reading = Box::pin(async move {
+        read_to_end(&mut receive).await.unwrap();
+        last();
+    });
+    GONE.set(false);
+    TASK.set(Some(Box::pin(std::future::poll_fn(move |cx| {
+        first();
+        reading.as_mut().poll(cx)
+    }))));
+    run(Arc::new(Owner { runs: true }));
+    assert!(!GONE.get(), "the peer reads");
+}
+
+#[test]
+fn the_end_of_the_connect_stream_wakes_a_task_outside_the_state_of_the_session() {
+    for closes in [Closes::Finish, Closes::Close] {
+        let Case {
+            client: _client,
+            server: _server,
+            request,
+            mut session,
+        } = Case::new();
+        read_there_and_then(request, Probe::borrow, || ());
+        match closes {
+            Closes::Finish => session.writer.finish().unwrap(),
+            Closes::Close => {
+                let close = CloseSession::new(7, ApplicationErrorMessage::default());
+                let closed = poll(pin!(session.writer.close(&close)));
+                assert!(matches!(closed, Poll::Ready(Ok(()))));
+            }
+        }
+        assert!(GONE.get(), "{closes:?}: the peer read the end");
+        assert_eq!(
+            poll(pin!(&mut session.driver)),
+            Poll::Ready(SessionEnd::LocallyClosed)
+        );
+    }
+}
+
+#[test]
+fn a_driver_that_is_dropped_while_the_connect_stream_finishes_does_not_reset_it() {
+    for closes in [Closes::Finish, Closes::Close] {
+        let Case {
+            client: _client,
+            server: _server,
+            request,
+            session,
+        } = Case::new();
+        let RunningSession {
+            driver,
+            mut reader,
+            mut writer,
+            ..
+        } = session;
+        BORROW.set(None);
+        let reading = Rc::new(RefCell::new(Box::pin(async move {
+            let ended = reader.next_event().await;
+            assert!(ended.is_err());
+        })));
+        let waiting = reading.clone();
+        read_there_and_then(
+            request,
+            || (),
+            move || {
+                drop(driver);
+                // The stream is still being finished.
+                wait(READING, waiting.borrow_mut().as_mut());
+                reset();
+            },
+        );
+        match closes {
+            Closes::Finish => writer.finish().unwrap(),
+            Closes::Close => {
+                let close = CloseSession::new(7, ApplicationErrorMessage::default());
+                let closed = poll(pin!(writer.close(&close)));
+                assert!(matches!(closed, Poll::Ready(Ok(()))));
+            }
+        }
+        assert!(GONE.get(), "{closes:?}: the peer read the end");
+        assert_eq!(WOKEN.get()[READING], 1, "{closes:?}");
+        assert!(poll(reading.borrow_mut().as_mut()).is_ready());
+        let ended = writer.abort(ErrorCode::H3_NO_ERROR).unwrap_err();
+        assert_eq!(ended.end, SessionEnd::DriverDropped, "{closes:?}");
+    }
+}
+
+#[test]
+fn a_task_that_panics_while_the_connect_stream_finishes_leaves_the_session_ended() {
+    let Case {
+        client: _client,
+        server: _server,
+        request,
+        mut session,
+    } = Case::new();
+    BORROW.set(None);
+    read_there_and_then(request, || (), || panic!("the task panics"));
+    let mut reading = pin!(session.reader.next_event());
+    wait(READING, reading.as_mut());
+    reset();
+    let writer = &mut session.writer;
+    let finished = catch_unwind(AssertUnwindSafe(|| writer.finish()));
+    assert!(finished.is_err(), "the panic goes on to the caller");
+    assert_eq!(WOKEN.get()[READING], 1);
+    assert_eq!(
+        poll(pin!(&mut session.driver)),
+        Poll::Ready(SessionEnd::WriteFailed)
+    );
 }

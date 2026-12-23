@@ -111,8 +111,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             false,
             |source| WriteCapsuleError::Terminated { source },
             |source| WriteCapsuleError::Write { source },
-            |_| Ok(()),
         )
         .await
+        .map(|(output, _)| output)
     }
 }
