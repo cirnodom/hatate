@@ -110,6 +110,14 @@ pub enum DecoderInstructionError {
     /// An Insert Count Increment that raises the Known Received Count above
     /// the number of entries this endpoint inserted ([RFC 9204 §4.4.3]).
     ///
+    /// An entry counts once it is inserted, even while its instruction still
+    /// waits to be written to the encoder stream. RFC 9204 asks for a
+    /// connection error when an increment goes beyond what was sent, so also
+    /// for one that comes before the instruction is written; this endpoint
+    /// does not detect that case and accepts the increment. It harms only the
+    /// peer that sent it, which may then receive references to entries it does
+    /// not have yet.
+    ///
     /// [RFC 9204 §4.4.3]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4.3
     #[snafu(display("an insert count increment beyond the {inserted} entries inserted"))]
     IncrementBeyondInserted {
@@ -268,7 +276,7 @@ impl<P, S: EncoderStore> EncoderTable<P, S> {
     /// # Errors
     ///
     /// [`DecoderInstructionError`] when the instruction refers to more than
-    /// was sent or acknowledges a stream with no outstanding section.
+    /// was inserted or acknowledges a stream with no outstanding section.
     ///
     /// [RFC 9204 §4.4]: https://www.rfc-editor.org/rfc/rfc9204.html#section-4.4
     pub(crate) fn apply<M>(
