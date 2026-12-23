@@ -8,8 +8,9 @@
 //! a bidirectional one after any reserved frames
 //! ([`codec::ReceivedBidirectionalStream`]). The parts of the connection give
 //! their verdicts on it ([`part`]), and the part that claims it reads the
-//! stream up to where it can be used: a stream that carries frames comes back
-//! as a [`FrameStream`] at its first frame, a push stream with its Push ID.
+//! stream up to where the connection decides something about it: a request
+//! stream comes back as a [`FrameStream`] at its first frame, a unidirectional
+//! stream of HTTP/3 at the byte after its type ([`http3`]).
 //! A stream no part claims comes back as an [`UnknownStream`], to be
 //! discarded.
 //!

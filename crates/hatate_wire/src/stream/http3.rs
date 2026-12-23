@@ -1,43 +1,50 @@
 //! The streams of RFC 9114 and QPACK: what the HTTP/3 part reads at the
 //! start of a stream, and the streams it gives.
+//!
+//! A unidirectional stream is given as soon as its type is read, before
+//! anything after the type: a control stream as an
+//! [`UnreadControlStream`], a push stream as an [`UnreadPushStream`]. What
+//! the type alone decides, such as that the peer has a control stream
+//! already, thus does not wait for bytes the peer may never send, and comes
+//! before the failures of those bytes.
 use super::{
     FrameStream, TypedStream, UnidirectionalStream,
     class::{
         ClientInitiatedBidirectional, ClientInitiatedUnidirectional, ServerInitiatedBidirectional,
         ServerInitiatedUnidirectional, StreamClass,
     },
-    kind::{ControlStreamKind, PushStreamKind, RequestStreamKind},
+    kind::RequestStreamKind,
     part::{StreamPart, StreamVerdict},
 };
 use crate::{
     Part, Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
-        FrameType, Http3FrameType, PushId,
+        FrameType, Http3FrameType,
         codec::{ReadFrameHeadError, UnexpectedFrameTypeError, check_frame_type},
         set::FrameSetOn,
     },
-    registry::ClaimedValue,
     stream_type::Http3StreamType,
 };
 use hatate_wire_qpack::{
     QpackStreamType,
-    stream::{CriticalStream, CriticalStreamError, QpackDecoderStream, QpackEncoderStream},
+    stream::{CriticalStreamError, QpackDecoderStream, QpackEncoderStream},
 };
 use nitori_call::ReceiverAccess;
-use nitori_codec::{prelude::*, staged::MapIo};
+use nitori_codec::staged::MapIo;
 use nitori_hetero::sum::Sum0;
 use nitori_io::{Combine, Read, Value};
-use sakuya_var_int::{VarInt, VarIntField, stream::ReadVarIntError};
-use snafu::{ResultExt, Snafu};
+use sakuya_var_int::{VarInt, VarIntField};
 
 mod control;
+mod push;
 mod qpack_error_code;
 
 pub use control::{
     ControlFrame, ControlStream, ControlStreamError, ControlStreamErrorOf, NextControlFrame,
-    NextKnownControlFrame,
+    NextKnownControlFrame, ReadFirstControlFrameError, UnreadControlStream,
 };
+pub use push::{PushStream, ReadPushId, ReadPushIdError, UnreadPushStream};
 
 /// A unidirectional stream of the HTTP/3 part, one of its four types. The
 /// type of each kind of stream is a parameter, so that the `transpose` of a
@@ -76,10 +83,11 @@ where
 }
 
 /// The unidirectional stream of the HTTP/3 part on the access or receiver `I`, whose
-/// bytes carry the metadata `M`, in a connection whose list of parts is `L`.
+/// bytes carry the metadata `M`, in a connection whose list of parts is `L`,
+/// at the byte after its type.
 pub type Http3UnidirectionalStreamOf<L, I, M = ()> = Http3UnidirectionalStream<
-    ControlStream<L, I, M>,
-    PushStream<L, I, M>,
+    UnreadControlStream<L, I, M>,
+    UnreadPushStream<L, I, M>,
     QpackEncoderStream<I>,
     QpackDecoderStream<I>,
 >;
@@ -163,184 +171,25 @@ impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for CriticalStreamError<E
     }
 }
 
-/// A push stream ([RFC 9114 §6.2.2]): its Push ID, and its frames.
-///
-/// [RFC 9114 §6.2.2]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.2
-pub struct PushStream<L: FrameSetOn<PushStreamKind>, I, M = ()> {
-    push_id: Value<VarIntField<PushId>, M>,
-    frames: FrameStream<L, PushStreamKind, I, M>,
-}
-
-impl<L: FrameSetOn<PushStreamKind>, I, M> MapIo for PushStream<L, I, M> {
-    type Io = I;
-    type With<U> = PushStream<L, U, M>;
-
-    fn map_io<U>(self, f: impl FnOnce(I) -> U) -> Self::With<U> {
-        PushStream {
-            push_id: self.push_id,
-            frames: self.frames.map_io(f),
-        }
-    }
-}
-
-impl<L: FrameSetOn<PushStreamKind>, I, M: core::fmt::Debug> core::fmt::Debug for PushStream<L, I, M>
-where
-    L::FrameType: core::fmt::Debug,
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PushStream")
-            .field("push_id", &self.push_id)
-            .field("frames", &self.frames)
-            .finish()
-    }
-}
-
-impl<L: FrameSetOn<PushStreamKind>, I, M> PushStream<L, I, M> {
-    /// The Push ID, at the width it had on the wire. Whether it is within
-    /// the permitted range is a question for the connection.
-    pub const fn push_id(&self) -> VarIntField<PushId> {
-        self.push_id.value
-    }
-
-    /// The metadata of the bytes of the Push ID.
-    pub const fn push_id_metadata(&self) -> &M {
-        &self.push_id.metadata
-    }
-
-    /// The frames of the stream.
-    pub fn frames(&mut self) -> &mut FrameStream<L, PushStreamKind, I, M> {
-        &mut self.frames
-    }
-
-    /// The Push ID, with the metadata of its bytes, and the frames of the
-    /// stream.
-    #[allow(clippy::type_complexity)] // The Push ID with its metadata, and the frames.
-    pub fn into_parts(
-        self,
-    ) -> (
-        Value<VarIntField<PushId>, M>,
-        FrameStream<L, PushStreamKind, I, M>,
-    ) {
-        (self.push_id, self.frames)
-    }
-}
-
-impl<L: FrameSetOn<PushStreamKind>, I, M> TypedStream for PushStream<L, I, M> {
-    fn stream_type(&self) -> VarInt {
-        Http3StreamType::Push.value()
-    }
-}
-
-/// Failures of reading the start of a unidirectional stream of the HTTP/3
-/// part, after its type.
-#[derive(Debug, Snafu)]
-#[snafu(module)]
-pub enum Http3UnidirectionalStreamError<E> {
-    /// The first frame of a control stream could not be read.
-    #[snafu(display("could not read the first frame of a control stream"))]
-    Control {
-        /// The failure of reading its head; the end of the stream is a
-        /// failure of the stream, [`CriticalStreamError::Closed`].
-        source: ReadFrameHeadError<CriticalStreamError<E>>,
-    },
-    /// The first frame of a control stream is not SETTINGS ([RFC 9114
-    /// §6.2.1]).
-    ///
-    /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
-    #[snafu(display(
-        "the first frame of a control stream has the type {frame_type:?}, not SETTINGS"
-    ))]
-    MissingSettings {
-        /// The type of the first frame.
-        frame_type: VarInt,
-    },
-    /// The Push ID of a push stream could not be read.
-    #[snafu(display("could not read the push ID of a push stream"))]
-    PushId {
-        /// The failure of reading the integer.
-        source: ReadVarIntError<E>,
-    },
-    /// The first frame of a push stream could not be read.
-    #[snafu(display("could not read the first frame of a push stream"))]
-    Push {
-        /// The failure of reading its head.
-        source: ReadFrameHeadError<E>,
-    },
-    /// A push stream ended after its Push ID, before any frame.
-    #[snafu(display("the push stream ended before its first frame"))]
-    PushEnded,
-}
-
-/// H3_CLOSED_CRITICAL_STREAM for a control stream that ended, and
-/// H3_MISSING_SETTINGS for one whose first frame is not SETTINGS; the code of
-/// a frame head that was rejected or cut short. `None` when the stream fails,
-/// or a push stream ends before its frames, which a receiver tolerates.
-impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for Http3UnidirectionalStreamError<E> {
-    fn error_code(&self) -> Option<ErrorCode> {
-        match self {
-            Self::Control { source } => source.error_code(),
-            Self::MissingSettings { .. } => Some(ErrorCode::H3_MISSING_SETTINGS),
-            Self::Push { source } => source.error_code(),
-            Self::PushId { source } => source.host_error().and_then(ErrorCodeOf::error_code),
-            Self::PushEnded => None,
-        }
-    }
-}
-
-/// Reads what follows the type `stream_type` of a unidirectional stream
-/// received by an endpoint of role `role`.
-async fn read_unidirectional<L, I, M>(
+/// The unidirectional stream of type `stream_type` received by an endpoint of
+/// role `role`, whose type has been read from `io`.
+fn unidirectional<L, I, M>(
     stream_type: Http3StreamType,
     role: Role,
-    mut io: I,
-) -> Result<
-    Http3UnidirectionalStreamOf<L, I, M>,
-    Http3UnidirectionalStreamError<<I::Family as Read>::Error>,
->
-where
-    L: FrameSetOn<ControlStreamKind> + FrameSetOn<PushStreamKind>,
-    I: ReceiverAccess<Family: Read<Metadata = M>>,
-    M: Combine + Unpin,
-{
-    use http3_unidirectional_stream_error::{
-        ControlSnafu, MissingSettingsSnafu, PushIdSnafu, PushSnafu,
-    };
-    Ok(match stream_type {
+    io: I,
+) -> Http3UnidirectionalStreamOf<L, I, M> {
+    match stream_type {
         Http3StreamType::Control => {
-            // invariant: a critical stream reports its end as a failure.
-            let frames =
-                FrameStream::<L, ControlStreamKind, _, M>::start(CriticalStream::new(io), role)
-                    .await
-                    .context(ControlSnafu)?
-                    .expect("a critical stream does not end");
-            // The first frame is SETTINGS; a reserved or unknown one is not.
-            let settings = Http3FrameType::Settings.value();
-            let frame_type = frames.frame_type();
-            if !matches!(frame_type, FrameType::Known(known) if known.value() == settings) {
-                return MissingSettingsSnafu {
-                    frame_type: frame_type.value(),
-                }
-                .fail();
-            }
-            Http3UnidirectionalStream::Control(ControlStream { frames })
+            Http3UnidirectionalStream::Control(UnreadControlStream::new(io, role))
         }
-        Http3StreamType::Push => {
-            let push_id = Value::<VarIntField<PushId>, M>::decode_from(&mut io)
-                .await
-                .context(PushIdSnafu)?;
-            let frames = FrameStream::<L, PushStreamKind, _, M>::start(io, role)
-                .await
-                .context(PushSnafu)?
-                .ok_or(Http3UnidirectionalStreamError::PushEnded)?;
-            Http3UnidirectionalStream::Push(PushStream { push_id, frames })
-        }
+        Http3StreamType::Push => Http3UnidirectionalStream::Push(UnreadPushStream::new(io, role)),
         Http3StreamType::Qpack(QpackStreamType::Encoder) => {
             Http3UnidirectionalStream::QpackEncoder(QpackEncoderStream::new(io))
         }
         Http3StreamType::Qpack(QpackStreamType::Decoder) => {
             Http3UnidirectionalStream::QpackDecoder(QpackDecoderStream::new(io))
         }
-    })
+    }
 }
 
 /// A push stream that a client opened: only servers push ([RFC 9114
@@ -390,14 +239,13 @@ impl ErrorCodeOf<ErrorCode> for ServerBidirectionalStreamError {
 
 macro_rules! unidirectional_part {
     ($class:ty, $rejection:ty, $judge:expr) => {
-        impl<L> StreamPart<$class, L> for Part
-        where
-            L: FrameSetOn<ControlStreamKind> + FrameSetOn<PushStreamKind>,
-        {
+        /// Every stream is given at the byte after its type, so reading
+        /// what follows the type does not fail here.
+        impl<L> StreamPart<$class, L> for Part {
             type Claimed = Http3StreamType;
             type Rejection = $rejection;
             type Stream<I, M> = Http3UnidirectionalStreamOf<L, I, M>;
-            type ReadError<E> = Http3UnidirectionalStreamError<E>;
+            type ReadError<E> = !;
 
             fn map_stream_io<I, U, M>(
                 stream: Self::Stream<I, M>,
@@ -419,11 +267,12 @@ macro_rules! unidirectional_part {
                 claimed: Http3StreamType,
                 _field: Value<VarIntField<VarInt>, M>,
                 io: I,
-            ) -> Result<
-                Self::Stream<I, M>,
-                Http3UnidirectionalStreamError<<I::Family as Read>::Error>,
-            > {
-                read_unidirectional(claimed, <$class as StreamClass>::RECEIVER, io).await
+            ) -> Result<Self::Stream<I, M>, !> {
+                Ok(unidirectional(
+                    claimed,
+                    <$class as StreamClass>::RECEIVER,
+                    io,
+                ))
             }
         }
     };

@@ -9,7 +9,7 @@ use hatate_qpack::decoder_instruction::DecoderInstruction;
 use hatate_wire::test_support::{PacedSlice, PacedSliceError};
 use hatate_wire::{
     Part,
-    error_code::{ErrorCode, ErrorCodeOf as _},
+    error_code::{ErrorCode, ErrorCodeOf},
     frame::{Frame, FrameType},
     registry::ClaimedValue,
     stream::{
@@ -84,18 +84,27 @@ enum Failed {
         code: ErrorCode,
         reason: String,
     },
-    /// The part that claims the type could not read the start: the code, if
-    /// any, and the name of the failure.
-    Part {
+    /// What follows the type could not be read: the code, if any, and the
+    /// name of the failure.
+    AfterType {
         code: Option<ErrorCode>,
         name: String,
     },
+    /// A push stream ended before its first frame.
+    PushEnded,
+}
+
+fn after_type<E: ErrorCodeOf<ErrorCode> + core::fmt::Debug>(error: E) -> Failed {
+    Failed::AfterType {
+        code: error.error_code(),
+        name: format!("{error:?}"),
+    }
 }
 
 fn failed<
-    E: hatate_wire::error_code::ErrorCodeOf<ErrorCode>,
-    P: hatate_wire::error_code::ErrorCodeOf<ErrorCode> + core::fmt::Debug,
-    R: hatate_wire::error_code::ErrorCodeOf<ErrorCode> + core::fmt::Debug,
+    E: ErrorCodeOf<ErrorCode>,
+    P: ErrorCodeOf<ErrorCode> + core::fmt::Debug,
+    R: ErrorCodeOf<ErrorCode> + core::fmt::Debug,
 >(
     error: &ReadUnidirectionalStreamError<E, P, R>,
 ) -> Failed {
@@ -119,10 +128,9 @@ fn failed<
             code: error.error_code().expect("a rejection has a code"),
             reason: format!("{:?}", source.get()),
         },
-        ReadUnidirectionalStreamError::Part { source } => Failed::Part {
-            code: error.error_code(),
-            name: format!("{source:?}"),
-        },
+        ReadUnidirectionalStreamError::Part { source } => {
+            panic!("HTTP/3 reads nothing after the type: {source:?}")
+        }
     }
 }
 
@@ -198,15 +206,28 @@ macro_rules! start {
                     Sum1::V0(http3) => match http3.transpose() {
                         Http3UnidirectionalStream::Control(stream) => {
                             let type_field = field_bytes(stream.type_field());
-                            let mut control = stream.into_stream();
+                            let mut control = stream
+                                .into_stream()
+                                .read_first_frame()
+                                .await
+                                .map_err(after_type)?;
                             let first = seen(control.frame()).await;
                             Started::Control { type_field, first }
                         }
                         Http3UnidirectionalStream::Push(stream) => {
                             let type_field = field_bytes(stream.type_field());
-                            let mut push = stream.into_stream();
+                            let push = stream
+                                .into_stream()
+                                .read_push_id()
+                                .await
+                                .map_err(after_type)?;
                             let push_id = push.push_id();
-                            let first = seen(push.frames().frame()).await;
+                            let mut frames = push
+                                .read_first_frame()
+                                .await
+                                .map_err(after_type)?
+                                .ok_or(Failed::PushEnded)?;
+                            let first = seen(frames.frame()).await;
                             Started::Push {
                                 type_field,
                                 push_id: push_id.get().get().get(),
@@ -303,6 +324,37 @@ fn a_control_stream_comes_back_at_its_first_frame_from_either_side() {
         // The type and the head of the first frame were read, nothing more.
         assert_eq!(rest, 1);
     }
+}
+
+#[test]
+fn a_stream_is_given_at_its_type_before_anything_after_it_arrives() {
+    for stream_type in Http3StreamType::ALL.map(Http3StreamType::value) {
+        let stopped = [stream_type.get() as u8];
+        assert_eq!(
+            PacedSlice::new(&stopped).sync_type_from_server_unpin(),
+            stream_type
+        );
+        // What is wrong after the type is not a failure of giving the stream.
+        let cut = [stream_type.get() as u8, 0x40];
+        let mut input = PacedSlice::new(&cut);
+        assert_eq!(input.sync_type_from_server_unpin(), stream_type);
+        assert_eq!(input.rest(), [0x40]);
+    }
+}
+
+/// The type of a stream a server opened, reading no more than it takes.
+#[call(sync)]
+async fn type_from_server<
+    F: Read<Error = PacedSliceError, Metadata = ()>,
+    A: ReceiverAccess<Family = F>,
+>(
+    io: &mut A,
+) -> VarInt {
+    ReceivedUnidirectionalStream::<Parts, ServerInitiatedUnidirectional, _, ()>::decode_from(io)
+        .await
+        .unwrap()
+        .type_field()
+        .get()
 }
 
 #[test]
@@ -433,11 +485,11 @@ fn an_empty_stream_has_no_type_and_a_cut_type_is_an_error_without_a_code() {
 fn a_control_stream_that_ends_before_its_first_frame_is_a_closed_critical_stream() {
     for read in [read_from_client, read_from_server] {
         let (started, _) = read(&[0x00], false);
-        let Failed::Part { code, name } = started.unwrap_err() else {
-            panic!("not a failure of the part");
+        let Failed::AfterType { code, name } = started.unwrap_err() else {
+            panic!("not a failure after the type");
         };
         assert_eq!(code, Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM));
-        assert!(name.contains("Control"), "{name}");
+        assert!(name.contains("Head"), "{name}");
     }
 }
 
@@ -466,8 +518,8 @@ fn the_first_frame_of_a_control_stream_is_checked_for_the_stream_and_the_receive
     for (wire, code) in cases {
         for read in [read_from_client, read_from_server] {
             let (started, _) = read(wire, false);
-            let Failed::Part { code: found, name } = started.unwrap_err() else {
-                panic!("{wire:?}: not a failure of the part");
+            let Failed::AfterType { code: found, name } = started.unwrap_err() else {
+                panic!("{wire:?}: not a failure after the type");
             };
             assert_eq!(found, code, "{wire:?}: {name}");
         }
@@ -477,33 +529,30 @@ fn the_first_frame_of_a_control_stream_is_checked_for_the_stream_and_the_receive
     // SETTINGS (see `control_stream.rs`). The client rejects the head.
     let wire = [0x00, 0x0d, 0x01, 0x00];
     let (started, _) = read_from_client(&wire, false);
-    let Failed::Part { code, name } = started.unwrap_err() else {
-        panic!("not a failure of the part");
+    let Failed::AfterType { code, name } = started.unwrap_err() else {
+        panic!("not a failure after the type");
     };
     assert_eq!(code, Some(ErrorCode::H3_MISSING_SETTINGS));
     assert!(name.contains("MissingSettings"), "{name}");
     let (started, _) = read_from_server(&wire, false);
-    let Failed::Part { code, name } = started.unwrap_err() else {
-        panic!("not a failure of the part");
+    let Failed::AfterType { code, name } = started.unwrap_err() else {
+        panic!("not a failure after the type");
     };
     assert_eq!(code, Some(ErrorCode::H3_FRAME_UNEXPECTED));
-    assert!(name.contains("Control"), "{name}");
+    assert!(name.contains("Head"), "{name}");
 }
 
 #[test]
 fn a_cut_push_id_or_a_push_stream_without_frames_is_an_error_without_a_code() {
-    for wire in [
-        &[0x01][..],
-        &[0x01, 0x40],
-        &[0x01, 0xc0, 0, 0],
-        &[0x01, 0x00],
-    ] {
+    for wire in [&[0x01][..], &[0x01, 0x40], &[0x01, 0xc0, 0, 0]] {
         let (started, _) = read_from_server(wire, false);
-        let Failed::Part { code, name } = started.unwrap_err() else {
-            panic!("{wire:?}: not a failure of the part");
+        let Failed::AfterType { code, name } = started.unwrap_err() else {
+            panic!("{wire:?}: not a failure after the type");
         };
         assert_eq!(code, None, "{wire:?}: {name}");
     }
+    let (started, _) = read_from_server(&[0x01, 0x00], false);
+    assert_eq!(started.unwrap_err(), Failed::PushEnded);
     // A frame that may not be on a push stream, and a cut head.
     let cases: [(&[u8], ErrorCode); 4] = [
         (
@@ -516,8 +565,8 @@ fn a_cut_push_id_or_a_push_stream_without_frames_is_an_error_without_a_code() {
     ];
     for (wire, code) in cases {
         let (started, _) = read_from_server(wire, false);
-        let Failed::Part { code: found, name } = started.unwrap_err() else {
-            panic!("{wire:?}: not a failure of the part");
+        let Failed::AfterType { code: found, name } = started.unwrap_err() else {
+            panic!("{wire:?}: not a failure after the type");
         };
         assert_eq!(found, Some(code), "{wire:?}: {name}");
     }
@@ -647,7 +696,7 @@ async fn control_frames<
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
-    let mut control = control.into_stream();
+    let mut control = control.into_stream().read_first_frame().await.unwrap();
     let mut types = vec![control.frame().frame_type().value().get()];
     loop {
         let next = if known {

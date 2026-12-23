@@ -323,7 +323,7 @@ async fn check_control_metadata<
         panic!("a control stream");
     };
     assert_eq!(control.type_metadata(), &Early(true));
-    let mut control = control.into_stream();
+    let mut control = control.into_stream().read_first_frame().await.unwrap();
     let frame = control.frame();
     assert_eq!(frame.frame_type().value(), Http3FrameType::Settings.value());
     assert_eq!(frame.type_metadata(), &Early(true));
@@ -361,13 +361,11 @@ async fn check_push_metadata<
         panic!("a push stream");
     };
     assert_eq!(push.type_metadata(), &Early(true));
-    let mut push = push.into_stream();
+    let push = push.into_stream().read_push_id().await.unwrap();
     assert_eq!(push.push_id().get().get().get(), 7);
     assert_eq!(push.push_id_metadata(), &Early(true));
-    let frame = push.frames().frame();
-    assert_eq!(frame.type_metadata(), &Early(false));
-    let (push_id, mut frames) = push.into_parts();
-    assert_eq!(push_id.metadata, Early(true));
+    let mut frames = push.read_first_frame().await.unwrap().expect("a frame");
+    assert_eq!(frames.frame().type_metadata(), &Early(false));
     assert_eq!(frames.frame().length().get().get(), 1);
 }
 

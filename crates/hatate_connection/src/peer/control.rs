@@ -12,7 +12,7 @@ use hatate_wire::{
         codec::SettingParameter,
         set::{SettingList as WireSettings, Settings},
     },
-    stream::http3::ControlStream,
+    stream::http3::UnreadControlStream,
 };
 use hatate_wire_qpack::QpackMaxTableCapacity;
 use nitori_call::{LentAccess, OnReceiver};
@@ -50,8 +50,11 @@ fn header<T: Copy + Into<VarInt> + TryFrom<VarInt>, F: Copy, P, M: Clone>(
     }
 }
 
-type PeerControlStream<T, Y> =
-    ControlStream<Wires<T>, CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>, Metadata<Y>>;
+type PeerControlStream<T, Y> = UnreadControlStream<
+    Wires<T>,
+    CodelessReceiveStream<<Y as QuicLayer>::ReceiveStream>,
+    Metadata<Y>,
+>;
 
 /// Reads the control stream: the SETTINGS frame it starts with, and then the
 /// frames after it, until it fails.
@@ -63,7 +66,7 @@ type PeerControlStream<T, Y> =
 pub(super) async fn read<T, W>(
     role: Role,
     host: &mut impl LentAccess<Family = W>,
-    mut stream: PeerControlStream<T, LayerOf<T::Choices>>,
+    stream: PeerControlStream<T, LayerOf<T::Choices>>,
 ) -> Result<(), ConnectionError>
 where
     T: ConnectionComposition,
@@ -73,6 +76,12 @@ where
             Q: Composition<Priority = WakePriority>,
         >,
 {
+    let mut stream = stream
+        .read_first_frame::<OnReceiver, _>()
+        .await
+        .map_err(|error| ConnectionError::ControlStream {
+            code: code_or_closed(&error),
+        })?;
     let mut settings = Settings::<SettingList<T>>::new();
     let sender = match role {
         Role::Client => Role::Server,

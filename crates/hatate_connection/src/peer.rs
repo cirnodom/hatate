@@ -8,7 +8,7 @@ use hatate_wire::{
         ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
         codec::{DispatchedUnidirectionalStream, ReadUnidirectionalStreamError},
-        http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
+        http3::Http3UnidirectionalStream,
     },
 };
 use nitori_call::{LentAccess, OnReceiver, call};
@@ -48,24 +48,6 @@ pub(crate) fn code_or_closed<E: ErrorCodeOf<ErrorCode>>(error: &E) -> ErrorCode 
     error
         .error_code()
         .unwrap_or(ErrorCode::H3_CLOSED_CRITICAL_STREAM)
-}
-
-/// The failure of a stream that its type claimed, before the stream was
-/// handed over: a push stream, which a client never allows
-/// ([RFC 9114 §4.6]), or the first frame of the control stream.
-///
-/// [RFC 9114 §4.6]: https://www.rfc-editor.org/rfc/rfc9114.html#section-4.6
-fn claimed_stream_failure<E: ErrorCodeOf<ErrorCode>>(
-    failure: Http3UnidirectionalStreamError<E>,
-) -> ConnectionError {
-    match failure {
-        Http3UnidirectionalStreamError::Push { .. }
-        | Http3UnidirectionalStreamError::PushId { .. }
-        | Http3UnidirectionalStreamError::PushEnded => ConnectionError::PushNotAllowed,
-        failure => ConnectionError::ControlStream {
-            code: code_or_closed(&failure),
-        },
-    }
 }
 
 #[export_needs(export)]
@@ -202,7 +184,8 @@ macro_rules! read_class {
                         >,
                     >(source.into_inner())
                     {
-                        Ok(failure) => Err(claimed_stream_failure(failure)),
+                        // HTTP/3 reads nothing after the type before `claim`.
+                        Ok(failure) => failure,
                         Err(other) => other.error_code().map_or(Ok(FinishStart::End), |code| {
                             Err(ConnectionError::StreamStart { code })
                         }),
@@ -232,6 +215,9 @@ macro_rules! read_class {
                                 .await
                                 .map(|()| FinishStart::End)
                         }
+                        // This endpoint sends no MAX_PUSH_ID, so the type
+                        // alone breaks the rule ([RFC 9114 §4.6]), whatever
+                        // Push ID follows.
                         Ok(Http3UnidirectionalStream::Push(_)) => {
                             Err(ConnectionError::PushNotAllowed)
                         }

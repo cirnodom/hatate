@@ -77,7 +77,14 @@ macro_rules! start_log {
                     Sum1::Next(none) => match none {},
                     Sum1::V0(http3) => match http3.transpose() {
                         Http3UnidirectionalStream::Control(stream) => {
-                            let mut control = stream.into_stream();
+                            let mut control =
+                                match $w!(stream.into_stream().read_first_frame::<$how, _>()) {
+                                    Ok(control) => control,
+                                    Err(error) => {
+                                        log.push(format!("start error {:?}", error.error_code()));
+                                        return (log, None);
+                                    }
+                                };
                             {
                                 let mut frame = control.frame();
                                 let payload = $w!(read_payload(frame.payload(), 100))
@@ -103,13 +110,30 @@ macro_rules! start_log {
                             (log, Some(control.into_io()))
                         }
                         Http3UnidirectionalStream::Push(stream) => {
-                            let mut push = stream.into_stream();
+                            let push = match $w!(stream.into_stream().read_push_id::<$how, _>()) {
+                                Ok(push) => push,
+                                Err(error) => {
+                                    log.push(format!("start error {:?}", error.error_code()));
+                                    return (log, None);
+                                }
+                            };
                             log.push(format!("push id {}", push.push_id().get().get().get()));
+                            let mut frames = match $w!(push.read_first_frame::<$how, _>()) {
+                                Ok(Some(frames)) => frames,
+                                Ok(None) => {
+                                    log.push("no frame".to_string());
+                                    return (log, None);
+                                }
+                                Err(error) => {
+                                    log.push(format!("start error {:?}", error.error_code()));
+                                    return (log, None);
+                                }
+                            };
                             {
-                                let frames = push.frames();
+                                let frames = &mut frames;
                                 walk_stream!($w, frames, log, 100, false, usize::MAX);
                             }
-                            (log, Some(push.into_parts().1.into_io()))
+                            (log, Some(frames.into_io()))
                         }
                         Http3UnidirectionalStream::QpackEncoder(stream) => {
                             let mut encoder = stream.into_stream();
@@ -594,7 +618,11 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
     let Http3UnidirectionalStream::Control(stream) = http3.transpose() else {
         panic!("a control stream");
     };
-    let mut stream = stream.into_stream();
+    let stream = stream.into_stream();
+    assert_send(&stream);
+    let first = stream.read_first_frame::<OnReceiver, _>();
+    assert_send(&first);
+    let mut stream = run(first).0.unwrap();
     assert_send(&stream);
     let next = stream.next_frame::<OnReceiver, _>();
     assert_send(&next);
@@ -614,8 +642,16 @@ fn the_control_and_push_streams_and_their_reads_are_send_when_the_receiver_is() 
     let Http3UnidirectionalStream::Push(stream) = http3.transpose() else {
         panic!("a push stream");
     };
-    let mut stream = stream.into_stream();
+    let stream = stream.into_stream();
     assert_send(&stream);
-    let next = stream.frames().next_frame::<OnReceiver, _>();
+    let push_id = stream.read_push_id::<OnReceiver, _>();
+    assert_send(&push_id);
+    let stream = run(push_id).0.unwrap();
+    assert_send(&stream);
+    let first = stream.read_first_frame::<OnReceiver, _>();
+    assert_send(&first);
+    let mut frames = run(first).0.unwrap().expect("a frame");
+    assert_send(&frames);
+    let next = frames.next_frame::<OnReceiver, _>();
     assert_send(&next);
 }

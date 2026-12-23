@@ -17,16 +17,15 @@ use hatate_wire::{
     stream::{
         NextFrameError, ReceivedStream,
         class::{ClientInitiatedUnidirectional, ServerInitiatedUnidirectional},
-        codec::{ReadUnidirectionalStreamError, ReceivedUnidirectionalStream},
-        http3::ControlStreamError,
-        http3::{Http3UnidirectionalStream, Http3UnidirectionalStreamError},
+        codec::ReceivedUnidirectionalStream,
+        http3::{ControlStreamError, Http3UnidirectionalStream, ReadFirstControlFrameError},
     },
     test_support::{PacedSlice, PacedSliceError},
 };
 use hatate_wire_qpack::stream::CriticalStreamError;
 use nitori_call::{ReceiverAccess, call};
 use nitori_codec::DecodeFrom;
-use nitori_hetero::{List, sum::Sum1};
+use nitori_hetero::List;
 use nitori_io::{Read, Skip};
 
 type Parts = List![Part];
@@ -54,40 +53,31 @@ macro_rules! open {
         >(
             io: &mut A,
         ) -> Opened {
-            match ReceivedUnidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io).await
-            {
-                Ok(stream) => {
-                    let ReceivedStream::Known(known) = stream.transpose() else {
-                        panic!("not a stream of a part");
-                    };
-                    let http3 = known.transpose().extract();
-                    let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
-                        panic!("not a control stream");
-                    };
-                    Opened::Control(control.into_stream().frame().frame_type().value().get())
-                }
-                Err(ReadUnidirectionalStreamError::EndedBeforeType) => {
-                    panic!("the stream is empty")
-                }
-                Err(error @ ReadUnidirectionalStreamError::Part { .. }) => {
+            let stream =
+                ReceivedUnidirectionalStream::<Parts, $class, _, ()>::decode_from(&mut *io)
+                    .await
+                    .unwrap();
+            let ReceivedStream::Known(known) = stream.transpose() else {
+                panic!("not a stream of a part");
+            };
+            let http3 = known.transpose().extract();
+            let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
+                panic!("not a control stream");
+            };
+            match control.into_stream().read_first_frame().await {
+                Ok(mut control) => Opened::Control(control.frame().frame_type().value().get()),
+                Err(error) => {
                     let code = error.error_code();
-                    let ReadUnidirectionalStreamError::Part { source } = error else {
-                        unreachable!();
-                    };
-                    match source.into_inner() {
-                        Sum1::V0(Http3UnidirectionalStreamError::MissingSettings {
-                            frame_type,
-                        }) => Opened::MissingSettings {
-                            frame_type: frame_type.get(),
-                            code,
-                        },
-                        Sum1::V0(Http3UnidirectionalStreamError::Control { .. }) => {
-                            Opened::Head(code)
+                    match error {
+                        ReadFirstControlFrameError::MissingSettings { frame_type } => {
+                            Opened::MissingSettings {
+                                frame_type: frame_type.get(),
+                                code,
+                            }
                         }
-                        _ => panic!("another failure of the part"),
+                        ReadFirstControlFrameError::Head { .. } => Opened::Head(code),
                     }
                 }
-                Err(_) => panic!("not a failure of the part"),
             }
         }
     };
@@ -204,7 +194,7 @@ async fn drop_next<
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
-    let mut control = control.into_stream();
+    let mut control = control.into_stream().read_first_frame().await.unwrap();
     for polls in drops {
         let mut next = pin!(control.next_frame());
         let mut cx = Context::from_waker(Waker::noop());
@@ -302,7 +292,7 @@ async fn frames_after_the_first<
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
-    let mut control = control.into_stream();
+    let mut control = control.into_stream().read_first_frame().await.unwrap();
     let mut types = Vec::new();
     loop {
         let next = if known {

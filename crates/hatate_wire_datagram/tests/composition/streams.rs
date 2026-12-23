@@ -52,13 +52,16 @@ macro_rules! started_unidirectional {
             Ok(ReceivedStream::Known(known)) => {
                 let $known = known.into_stream();
                 match $http3 {
-                    Http3UnidirectionalStream::Control(mut control) => {
+                    Http3UnidirectionalStream::Control(control) => {
+                        let mut control = control.read_first_frame().await.unwrap();
                         Started::Control(control.frame().frame_type().value().get())
                     }
-                    Http3UnidirectionalStream::Push(mut push) => Started::Push(
-                        push.push_id().get().get().get(),
-                        push.frames().frame().frame_type().value().get(),
-                    ),
+                    Http3UnidirectionalStream::Push(push) => {
+                        let push = push.read_push_id().await.unwrap();
+                        let push_id = push.push_id().get().get().get();
+                        let mut frames = push.read_first_frame().await.unwrap().unwrap();
+                        Started::Push(push_id, frames.frame().frame_type().value().get())
+                    }
                     Http3UnidirectionalStream::QpackEncoder(_) => Started::QpackEncoder,
                     Http3UnidirectionalStream::QpackDecoder(_) => Started::QpackDecoder,
                 }

@@ -1,22 +1,153 @@
 //! The frames of the control stream and its SETTINGS requirement.
-use super::{CriticalStream, CriticalStreamError, FrameStream, TypedStream};
+use super::{FrameStream, TypedStream};
 use crate::{
+    Role,
     error_code::{ErrorCode, ErrorCodeOf},
     frame::{
         Frame, FrameType, Http3FrameType,
+        codec::ReadFrameHeadError,
         payload::{FramePayload, PayloadLimit},
         set::FrameSetOn,
     },
     poisonable::{Poisonable, PoisonableSource},
     registry::ClaimedValue,
-    stream::{NextFrame, NextFrameError, NextKnownFrame, kind::ControlStreamKind},
+    stream::{
+        FrameStreamState, NextFrame, NextFrameError, NextKnownFrame, ReadFirstFrameError,
+        ReadFrameStream, kind::ControlStreamKind,
+    },
     stream_type::Http3StreamType,
 };
+use core::{fmt, marker::PhantomData};
+use hatate_wire_qpack::stream::{CriticalStream, CriticalStreamError};
 use nitori_call::{AccessMode, AccessOperation, ReceiverAccess};
 use nitori_codec::staged::MapIo;
 use nitori_io::{Combine, Infinite, Min, Read, Skip};
 use sakuya_var_int::VarInt;
 use snafu::{ResultExt, Snafu};
+
+/// A control stream of the peer ([RFC 9114 §6.2.1]) at the byte after its
+/// type, before its first frame, in a connection whose list of parts is `L`.
+///
+/// Only one control stream per peer is permitted. The connection counts it
+/// here, before it reads the first frame.
+///
+/// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
+#[must_use = "a control stream is read, or fails the connection"]
+pub struct UnreadControlStream<L, I, M = ()> {
+    io: I,
+    role: Role,
+    marker: PhantomData<fn() -> (L, M)>,
+}
+
+impl<L, I, M> UnreadControlStream<L, I, M> {
+    /// The stream `io` received by an endpoint of role `role`.
+    pub(super) const fn new(io: I, role: Role) -> Self {
+        Self {
+            io,
+            role,
+            marker: PhantomData,
+        }
+    }
+
+    /// Reads the head of the first frame, which must be SETTINGS, and gives
+    /// the stream at that frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadFirstControlFrameError`]; the end of the stream is a failure of
+    /// the stream, [`CriticalStreamError::Closed`].
+    pub async fn read_first_frame<How: AccessMode, E>(
+        self,
+    ) -> Result<ControlStream<L, I, M>, ReadFirstControlFrameError<E>>
+    where
+        L: FrameSetOn<ControlStreamKind>,
+        for<'a> ReadFrameStream<L, ControlStreamKind, M>: AccessOperation<
+                &'a mut Poisonable<CriticalStream<I>>,
+                How,
+                Output = Result<
+                    Option<FrameStreamState<L, ControlStreamKind, M>>,
+                    ReadFirstFrameError<CriticalStreamError<E>>,
+                >,
+            >,
+    {
+        // invariant: a critical stream reports its end as a failure.
+        let frames = FrameStream::start(CriticalStream::new(self.io), self.role)
+            .await
+            .context(read_first_control_frame_error::HeadSnafu)?
+            .expect("a critical stream does not end");
+        // The first frame is SETTINGS; a reserved or unknown one is not.
+        let frame_type = frames.frame_type();
+        if !is_settings(frame_type) {
+            return read_first_control_frame_error::MissingSettingsSnafu {
+                frame_type: frame_type.value(),
+            }
+            .fail();
+        }
+        Ok(ControlStream { frames })
+    }
+
+    /// The access, giving up the stream.
+    pub fn into_io(self) -> I {
+        self.io
+    }
+}
+
+impl<L, I, M> MapIo for UnreadControlStream<L, I, M> {
+    type Io = I;
+    type With<U> = UnreadControlStream<L, U, M>;
+
+    fn map_io<U>(self, f: impl FnOnce(I) -> U) -> Self::With<U> {
+        UnreadControlStream::new(f(self.io), self.role)
+    }
+}
+
+impl<L, I, M> TypedStream for UnreadControlStream<L, I, M> {
+    fn stream_type(&self) -> VarInt {
+        Http3StreamType::Control.value()
+    }
+}
+
+impl<L, I, M> fmt::Debug for UnreadControlStream<L, I, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnreadControlStream")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failures of reading the first frame of a control stream.
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum ReadFirstControlFrameError<E> {
+    /// The head of the frame could not be read.
+    #[snafu(display("could not read the first frame of a control stream"))]
+    Head {
+        /// The failure of reading it.
+        source: ReadFrameHeadError<CriticalStreamError<E>>,
+    },
+    /// The first frame is not SETTINGS ([RFC 9114 §6.2.1]).
+    ///
+    /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
+    #[snafu(display(
+        "the first frame of a control stream has the type {frame_type:?}, not SETTINGS"
+    ))]
+    MissingSettings {
+        /// The type of the first frame.
+        frame_type: VarInt,
+    },
+}
+
+/// H3_CLOSED_CRITICAL_STREAM for a stream that ended, H3_MISSING_SETTINGS for
+/// one whose first frame is not SETTINGS, and the code of a frame head whose
+/// type is not allowed on a control stream. `None` when the stream fails.
+impl<E: ErrorCodeOf<ErrorCode>> ErrorCodeOf<ErrorCode> for ReadFirstControlFrameError<E> {
+    fn error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Head { source } => source.error_code(),
+            Self::MissingSettings { .. } => Some(ErrorCode::H3_MISSING_SETTINGS),
+        }
+    }
+}
 
 /// A control stream of the peer ([RFC 9114 §6.2.1]), which is critical: it
 /// is read through [`CriticalStream`], so its end, at a frame boundary or
@@ -25,7 +156,7 @@ use snafu::{ResultExt, Snafu};
 ///
 /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
 pub struct ControlStream<L: FrameSetOn<ControlStreamKind>, I, M = ()> {
-    pub(super) frames: FrameStream<L, ControlStreamKind, CriticalStream<I>, M>,
+    frames: FrameStream<L, ControlStreamKind, CriticalStream<I>, M>,
 }
 
 impl<L: FrameSetOn<ControlStreamKind>, I, M> MapIo for ControlStream<L, I, M> {
@@ -39,12 +170,11 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M> MapIo for ControlStream<L, I, M> {
     }
 }
 
-impl<L: FrameSetOn<ControlStreamKind>, I, M: core::fmt::Debug> core::fmt::Debug
-    for ControlStream<L, I, M>
+impl<L: FrameSetOn<ControlStreamKind>, I, M: fmt::Debug> fmt::Debug for ControlStream<L, I, M>
 where
-    L::FrameType: core::fmt::Debug,
+    L::FrameType: fmt::Debug,
 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlStream")
             .field("frames", &self.frames)
             .finish()
@@ -99,7 +229,9 @@ fn is_settings<C: ClaimedValue>(frame_type: FrameType<C>) -> bool {
 
 impl<L: FrameSetOn<ControlStreamKind>, I, M: Clone> ControlStream<L, I, M> {
     /// The current frame, as [`FrameStream::frame`] gives it. The first one
-    /// is SETTINGS ([RFC 9114 §6.2.1]): the stream is read only if it is.
+    /// is SETTINGS ([RFC 9114 §6.2.1]):
+    /// [`read_first_frame`](UnreadControlStream::read_first_frame) gives the
+    /// stream only if it is.
     ///
     /// [RFC 9114 §6.2.1]: https://www.rfc-editor.org/rfc/rfc9114.html#section-6.2.1
     pub fn frame(&mut self) -> ControlFrame<'_, L, I, M> {
@@ -245,7 +377,7 @@ impl<L: FrameSetOn<ControlStreamKind>, I, M> TypedStream for ControlStream<L, I,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Part, Role, frame::GoawayId, stream::FrameStreamParts, test_support::PacedSlice};
+    use crate::{Part, frame::GoawayId, stream::FrameStreamParts, test_support::PacedSlice};
     use nitori_call::__private::run_sync;
     use nitori_hetero::List;
     use nitori_io::Value;

@@ -156,10 +156,20 @@ fn unidirectional_failed<
             "type"
         }
         ReadUnidirectionalStreamError::Rejected { .. } => "rejected",
-        ReadUnidirectionalStreamError::Part { .. } => "part",
+        ReadUnidirectionalStreamError::Part { .. } => {
+            unreachable!("no part reads anything after the type")
+        }
     };
     Failed {
         kind,
+        code: error.error_code(),
+    }
+}
+
+/// A failure of reading a control or a push stream after its type.
+fn after_type<E: ErrorCodeOf<ErrorCode>>(error: E) -> Failed {
+    Failed {
+        kind: "after type",
         code: error.error_code(),
     }
 }
@@ -217,14 +227,26 @@ macro_rules! unidirectional {
                 }
                 ReceivedStream::Known(known) => match known.into_stream() {
                     Sum3::V0(known) => match known {
-                        Http3UnidirectionalStream::Control(mut control) => {
+                        Http3UnidirectionalStream::Control(control) => {
+                            let mut control =
+                                control.read_first_frame().await.map_err(after_type)?;
                             Started::Control(field, first_of(&control.frame()))
                         }
-                        Http3UnidirectionalStream::Push(mut push) => {
+                        Http3UnidirectionalStream::Push(push) => {
+                            let push = push.read_push_id().await.map_err(after_type)?;
                             let id = push.push_id();
                             let id_bytes =
                                 bytes_of(VarIntField::new(id.get().get(), id.width()).unwrap());
-                            let first = first_of(&push.frames().frame());
+                            // A push stream may end before its first frame.
+                            let Some(mut frames) =
+                                push.read_first_frame().await.map_err(after_type)?
+                            else {
+                                return Err(Failed {
+                                    kind: "after type",
+                                    code: None,
+                                });
+                            };
+                            let first = first_of(&frames.frame());
                             Started::Push(field, id.get().get().get(), id_bytes, first)
                         }
                         Http3UnidirectionalStream::QpackEncoder(_)
@@ -380,20 +402,21 @@ fn expected_unidirectional(
     let after = &wire[length..];
     match value {
         0 if after.is_empty() => (
-            failed("part", Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM)),
+            failed("after type", Some(ErrorCode::H3_CLOSED_CRITICAL_STREAM)),
             None,
         ),
         0 => match head(after, 1, receiver) {
             // The first frame of a control stream is SETTINGS (RFC 9114
             // §6.2.1).
-            Ok((_, first)) if first.frame_type != 0x04 => {
-                (failed("part", Some(ErrorCode::H3_MISSING_SETTINGS)), None)
-            }
+            Ok((_, first)) if first.frame_type != 0x04 => (
+                failed("after type", Some(ErrorCode::H3_MISSING_SETTINGS)),
+                None,
+            ),
             Ok((used, first)) => (
                 Ok(Some(Started::Control(field, first))),
                 Some(length + used),
             ),
-            Err(code) => (failed("part", code), None),
+            Err(code) => (failed("after type", code), None),
         },
         1 if !server_opened => (
             failed("rejected", Some(ErrorCode::H3_STREAM_CREATION_ERROR)),
@@ -401,11 +424,11 @@ fn expected_unidirectional(
         ),
         1 => {
             let Some((id_length, id)) = integer_at(after) else {
-                return (failed("part", None), None);
+                return (failed("after type", None), None);
             };
             let rest = &after[id_length..];
             if rest.is_empty() {
-                return (failed("part", None), None);
+                return (failed("after type", None), None);
             }
             match head(rest, 2, receiver) {
                 Ok((used, first)) => (
@@ -417,7 +440,7 @@ fn expected_unidirectional(
                     ))),
                     Some(length + id_length + used),
                 ),
-                Err(code) => (failed("part", code), None),
+                Err(code) => (failed("after type", code), None),
             }
         }
         2 | 3 => (Ok(Some(Started::Qpack(field))), Some(length)),

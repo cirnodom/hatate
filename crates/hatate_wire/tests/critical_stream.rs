@@ -331,7 +331,10 @@ async fn control_failure<
     let Http3UnidirectionalStream::Control(control) = http3.transpose() else {
         panic!("not a control stream");
     };
-    let mut control = control.into_stream();
+    let mut control = match control.into_stream().read_first_frame().await {
+        Ok(control) => control,
+        Err(error) => return error.error_code(),
+    };
     if let Then::Settings = then {
         let mut settings = Settings::<<Parts as SettingsOf>::Settings>::new();
         let mut frame = control.frame();
@@ -646,8 +649,18 @@ async fn push_ends<
     let Http3UnidirectionalStream::Push(push) = http3.transpose() else {
         panic!("not a push stream");
     };
-    let mut push = push.into_stream();
-    let frames = push.frames();
+    let push = push
+        .into_stream()
+        .read_push_id()
+        .await
+        .map_err(|error| error.error_code())?;
+    let Some(mut frames) = push
+        .read_first_frame()
+        .await
+        .map_err(|error| error.error_code())?
+    else {
+        return Ok(0);
+    };
     let mut count = 1;
     loop {
         match frames.next_frame().await {
