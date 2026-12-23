@@ -3,9 +3,13 @@
 use std::{
     cell::RefCell,
     num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -320,4 +324,44 @@ fn the_end_of_a_session_resets_the_streams_that_no_task_waits_on() {
         }
         assert_eq!(peer.reset_code(), Some(WT_SESSION_GONE), "{ends}");
     }
+}
+
+/// Panics the first time it is woken.
+#[derive(Default)]
+struct Panics(AtomicBool);
+
+impl Wake for Panics {
+    fn wake(self: Arc<Self>) {
+        assert!(self.0.swap(true, Ordering::Relaxed), "the task panics");
+    }
+}
+
+#[test]
+fn a_task_that_panics_leaves_no_other_stream_of_the_session_open() {
+    let pair = EstablishedPair::new();
+    let streams = pair.client_session.share();
+    pair.client.layer.limit_next_write(3);
+    let open = || {
+        let Poll::Ready(Ok(stream)) = poll(pin!(streams.open_unidirectional())) else {
+            panic!("the peer allows the stream");
+        };
+        stream
+    };
+    let (mut first, second) = (open(), open());
+    let peer = || pair.server.layer.accept_unidirectional().unwrap();
+    let (first_peer, second_peer) = (peer(), peer());
+    let waker = Waker::from(Arc::new(Panics::default()));
+    {
+        let mut write = pin!(Pin::new(&mut first).write_all(b"data".as_slice(), ()));
+        let cx = &mut Context::from_waker(&waker);
+        assert!(write.as_mut().poll(cx).is_pending());
+    }
+    let mut session = pin!(pair.client_session);
+    let ended = catch_unwind(AssertUnwindSafe(|| {
+        session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED)
+    }));
+    assert!(ended.is_err(), "the panic goes on to the caller");
+    assert_eq!(first_peer.reset_code(), Some(WT_SESSION_GONE));
+    assert_eq!(second_peer.reset_code(), Some(WT_SESSION_GONE));
+    drop(second);
 }

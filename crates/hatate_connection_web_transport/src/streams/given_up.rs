@@ -10,7 +10,7 @@ use sakuya_var_int::VarInt;
 use super::{ActiveStreams, Sending};
 use crate::arrivals::Arrived;
 
-/// Stops and resets the streams it has when it is dropped. The QUIC layer may
+/// The streams to stop and reset, which dropping it does. The QUIC layer may
 /// wake the tasks that wait on a stream from the very call that ends it, and
 /// their handles borrow the connection. Not stable.
 pub struct GivenUp<Y: WtLayer<R>, R>(Vec<Stream<Y, R>>);
@@ -24,7 +24,10 @@ enum Stream<Y: WtLayer<R>, R> {
         header_len: VarInt,
     },
     /// The application did not take it, and does not get it any more.
-    Arrived { stream: Arrived<Y>, code: ErrorCode },
+    Arrived {
+        stream: Option<Arrived<Y>>,
+        code: ErrorCode,
+    },
 }
 
 impl<Y: WtLayer<R>, R> Default for GivenUp<Y, R> {
@@ -43,21 +46,25 @@ impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
     }
 
     fn arrived(&mut self, stream: Arrived<Y>, code: ErrorCode) {
+        let stream = Some(stream);
         self.0.push(Stream::Arrived { stream, code });
     }
 }
 
-impl<Y: WtLayer<R>, R> Drop for GivenUp<Y, R> {
+/// Each by itself: a task that one wakes may panic, and the others end all the
+/// same.
+impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
     fn drop(&mut self) {
-        for stream in self.0.drain(..) {
-            match stream {
-                Stream::Read(mut end) => end.abort_reading(WT_SESSION_GONE),
-                // QUIC refuses it when the peer has acknowledged the end.
-                Stream::Write {
-                    mut end,
-                    header_len,
-                } => drop(end.reset_stream_at(WT_SESSION_GONE, header_len)),
-                Stream::Arrived { stream, code } => stream.reject(code),
+        match self {
+            Self::Read(end) => end.abort_reading(WT_SESSION_GONE),
+            // QUIC refuses it when the peer has acknowledged the end.
+            Self::Write { end, header_len } => {
+                drop(end.reset_stream_at(WT_SESSION_GONE, *header_len));
+            }
+            Self::Arrived { stream, code } => {
+                if let Some(stream) = stream.take() {
+                    stream.reject(*code);
+                }
             }
         }
     }

@@ -13,13 +13,46 @@ pub(in super::super) enum WriterEnd {
     Reset(ErrorCode),
 }
 
-/// Ends the directions it has when it is dropped. The QUIC layer may wake the
+/// The directions to end, which dropping it does. The QUIC layer may wake the
 /// tasks that wait on the stream from the very call that ends it, and they
-/// use the session.
+/// use the session. Each ends by itself: such a task may panic, and the other
+/// direction ends all the same.
 pub(super) struct GivenUpConnect<S: WebTransportConnection, R: RequestStreamRole> {
-    /// With the code to stop the peer with.
-    reader: Option<(RequestStreamReader<S, R>, ErrorCode)>,
-    writer: Option<(RequestStreamWriter<S, R>, WriterEnd)>,
+    // Dropped in this order.
+    reader: Option<StoppedReader<S, R>>,
+    writer: Option<EndedWriter<S, R>>,
+}
+
+/// Stops the peer when it is dropped.
+struct StoppedReader<S: WebTransportConnection, R: RequestStreamRole> {
+    reader: RequestStreamReader<S, R>,
+    code: ErrorCode,
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> Drop for StoppedReader<S, R> {
+    fn drop(&mut self) {
+        self.reader.stop_sending(self.code);
+    }
+}
+
+/// Finishes or resets the stream when it is dropped.
+struct EndedWriter<S: WebTransportConnection, R: RequestStreamRole> {
+    /// Ending it takes it.
+    writer: Option<RequestStreamWriter<S, R>>,
+    end: WriterEnd,
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> Drop for EndedWriter<S, R> {
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        match self.end {
+            // The writer resets the stream if it cannot finish it.
+            WriterEnd::Finish => drop(writer.finish()),
+            WriterEnd::Reset(code) => writer.reset(code),
+        }
+    }
 }
 
 impl<S: WebTransportConnection, R: RequestStreamRole> GivenUpConnect<S, R> {
@@ -39,7 +72,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> GivenUpConnect<S, R> {
             if let BodyReader::Stopping { reader, code } =
                 core::mem::replace(&mut work.reader, stopped)
             {
-                self.reader = Some((reader, code));
+                self.reader = Some(StoppedReader { reader, code });
             }
         }
         if let ConnectWriter::Ending(_, end) = &work.writer {
@@ -49,22 +82,9 @@ impl<S: WebTransportConnection, R: RequestStreamRole> GivenUpConnect<S, R> {
             };
             if let ConnectWriter::Ending(writer, end) = core::mem::replace(&mut work.writer, ended)
             {
-                self.writer = Some((writer, end));
+                let writer = Some(writer);
+                self.writer = Some(EndedWriter { writer, end });
             }
-        }
-    }
-}
-
-impl<S: WebTransportConnection, R: RequestStreamRole> Drop for GivenUpConnect<S, R> {
-    fn drop(&mut self) {
-        if let Some((mut reader, code)) = self.reader.take() {
-            reader.stop_sending(code);
-        }
-        match self.writer.take() {
-            // The writer resets the stream if it cannot finish it.
-            Some((writer, WriterEnd::Finish)) => drop(writer.finish()),
-            Some((writer, WriterEnd::Reset(code))) => writer.reset(code),
-            None => {}
         }
     }
 }
