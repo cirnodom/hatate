@@ -113,6 +113,8 @@ impl<S: SharedConnection> Borrow for Connection<'_, S> {
 struct Leaving<'a, T: ConnectionComposition> {
     driver: &'a mut ConnectionDriver<T>,
     released: &'a mut Option<Released<T>>,
+    /// How many holds there were when it began.
+    holds: usize,
     outcome: Outcome,
 }
 
@@ -129,7 +131,7 @@ impl<T: ConnectionComposition> Drop for Leaving<'_, T> {
     fn drop(&mut self) {
         *self.released = Some(match self.outcome {
             Outcome::Completed => self.driver.leave(),
-            Outcome::Caught => self.driver.leave_caught(),
+            Outcome::Caught => self.driver.leave_caught(self.holds),
             Outcome::Unwinds => self.driver.leave_unwound(),
         });
     }
@@ -141,10 +143,11 @@ fn operate_through<B: Borrow, R>(
 ) -> R {
     let mut released = None;
     let output = shared.borrow(|driver| {
-        driver.enter();
+        let holds = driver.enter();
         let mut leaving = Leaving {
             driver,
             released: &mut released,
+            holds,
             outcome: Outcome::Unwinds,
         };
         let output = catch(|| op(leaving.driver));

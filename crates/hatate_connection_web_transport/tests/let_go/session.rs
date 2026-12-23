@@ -305,7 +305,8 @@ fn a_panic_of_the_connection_unwinds_when_it_cannot_be_borrowed_again() {
 #[test]
 fn what_the_connection_keeps_when_it_panics_wakes_outside_the_state_of_the_session() {
     let mut panicked = 0;
-    for passes in 1.. {
+    // The first use has the connection keep its wakers.
+    for passes in 0.. {
         let Case { session, .. } = &mut Case::new();
         let streams = session.session.clone();
         let mut accepting = pin!(streams.accept_unidirectional());

@@ -235,8 +235,10 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     }
 
     /// Begins an operation, which ends with [`leave`](Self::leave).
-    pub(crate) fn enter(&mut self) {
+    /// Gives how many holds there are.
+    pub(crate) fn enter(&mut self) -> usize {
         self.entered = true;
+        self.held
     }
 
     /// Ends an operation: gives what is left to do when nothing borrows the
@@ -265,13 +267,15 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     pub(crate) fn leave_unwound(&mut self) -> Released<T> {
         // Who holds must not borrow the connection again to let go.
         self.released.wakes.note_unwind();
-        self.held = 0;
-        self.leave_caught()
+        self.leave_caught(0)
     }
 
-    /// Ends an operation that panicked. When it unwound through the driver, the
-    /// tree is not entered again here: the next operation tears it down.
-    pub(crate) fn leave_caught(&mut self) -> Released<T> {
+    /// Ends an operation that panicked, and that began with `holds` holds:
+    /// nobody lets go of one that it began itself. When it unwound through the
+    /// driver, the tree is not entered again here: the next operation tears it
+    /// down.
+    pub(crate) fn leave_caught(&mut self, holds: usize) -> Released<T> {
+        self.held = self.held.min(holds);
         if !self.unwound {
             return self.leave();
         }
