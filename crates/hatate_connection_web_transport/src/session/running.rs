@@ -358,14 +358,6 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         })
     }
 
-    pub(super) fn read<T>(
-        &self,
-        action: impl FnOnce(&mut Work<S, R>) -> T,
-        last: impl FnOnce(&mut Outcome<S>) -> T,
-    ) -> T {
-        self.with_connection(|state, later| state.visit(later, action).unwrap_or_else(last))
-    }
-
     /// As [`visit`](Self::visit), for an `action` that does not use the
     /// connection, which then need not be fit for use.
     pub(super) fn visit_only<T>(
@@ -379,8 +371,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         })
     }
 
-    /// As [`read`](Self::read), for an `action` that does not use the
-    /// connection.
+    /// As [`visit_only`](Self::visit_only), with `last` for a session that
+    /// ended, which may take its outcome.
     pub(super) fn read_only<T>(
         &self,
         action: impl FnOnce(&mut Work<S, R>) -> T,

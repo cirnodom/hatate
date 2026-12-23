@@ -3,6 +3,7 @@
 //! the connection, are woken and dropped when nothing borrows that state.
 use std::{
     cell::{Cell, RefCell},
+    num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
     rc::Rc,
@@ -17,11 +18,15 @@ use hatate_connection::{
 use hatate_connection_extended_connect::RequestStreamFrame;
 use hatate_connection_web_transport::{RunningSession, Session, SessionEnd, SessionEvent};
 use hatate_wire::error_code::ErrorCode;
+use nitori_call::DirectAccess;
+use nitori_io::ReadChunkHostExt as _;
 use nitori_sync::{LocalShare, SharedState, Synchronization};
 
 use super::{
     BORROW, DROPPED, Probe, WOKEN,
-    common::{self, End, Wt, complete, connect, default_pair, poll, response, settle},
+    common::{
+        self, End, Request, Wt, capsule, complete, connect, default_pair, poll, response, settle,
+    },
     reset, wait,
 };
 
@@ -126,14 +131,21 @@ struct Case {
     session: RunningSession<Connection, Server, Noting>,
 }
 
-impl Case {
+/// The same with a peer that writes the bytes of the CONNECT stream itself.
+struct RawCase {
+    client: End<Wt>,
+    server: End<Wt>,
+    request: Request<Wt, Client>,
+    session: RunningSession<Connection, Server, Noting>,
+}
+
+impl RawCase {
     fn new() -> Self {
         let (client, server) = default_pair();
         let ends = [&client, &server];
         settle(&client, &server);
         let mut request = complete(&ends, client.handle.open_request()).unwrap();
         complete(&ends, request.send.write_headers(connect("/session"))).unwrap();
-        let mut peer = Session::declare(request).unwrap();
         let handle = ConnectionHandle::new(Connection(server.shared.clone()));
         let mut accepted = complete(&ends, handle.accept_request()).unwrap();
         let head = complete(
@@ -143,6 +155,24 @@ impl Case {
         assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
         let mut session = Session::declare(accepted).unwrap();
         complete(&ends, session.write_response(response(200))).unwrap();
+        Self {
+            session: session.start().unwrap(),
+            client,
+            server,
+            request,
+        }
+    }
+}
+
+impl Case {
+    fn new() -> Self {
+        let RawCase {
+            client,
+            server,
+            request,
+            session,
+        } = RawCase::new();
+        let mut peer = Session::declare(request).unwrap();
         assert_eq!(common::read_response(&client, &server, &mut peer), 200);
         let shared = server.shared.clone();
         BORROW.set(Some(Rc::new(move || {
@@ -151,7 +181,7 @@ impl Case {
         })));
         let case = Self {
             peer: peer.start().unwrap(),
-            session: session.start().unwrap(),
+            session,
             client,
             server,
         };
@@ -280,6 +310,45 @@ fn a_reader_that_waits_does_not_use_a_poisoned_connection() {
     }));
     POISONED.set(false);
     assert!(unwound.is_err());
+}
+
+#[test]
+fn a_read_that_waits_for_a_frame_does_not_use_a_poisoned_connection() {
+    for dropped_in_the_task in [false, true] {
+        let RawCase {
+            client,
+            server,
+            request,
+            session,
+        } = &mut RawCase::new();
+        // The probes would use it.
+        BORROW.set(None);
+        let first = capsule(5, b"abc");
+        let (first, _) = first.split_at(first.len() - 2);
+        let ends = [&*client, &*server];
+        complete(&ends, request.send.write_data(DirectAccess(first))).unwrap();
+        assert!(poll(pin!(&mut session.driver)).is_pending());
+        let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
+            poll(pin!(session.reader.next_event()))
+        else {
+            panic!("the capsule arrived");
+        };
+        complete(&ends, value.payload.read_chunk_unpin(NonZeroUsize::MIN)).unwrap();
+        wait(
+            READING,
+            pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN)),
+        );
+        POISONED.set(true);
+        wait(
+            READING,
+            pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN)),
+        );
+        if dropped_in_the_task {
+            let unwound = catch_unwind(AssertUnwindSafe(|| drop(value)));
+            assert!(unwound.is_err(), "it interrupts the session");
+        }
+        POISONED.set(false);
+    }
 }
 
 #[test]

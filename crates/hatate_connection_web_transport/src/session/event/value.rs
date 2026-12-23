@@ -132,7 +132,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             &mut Context<'_>,
         ) -> Poll<Result<T, ReadRequestStreamError<ReceiveErrorOf<S>>>>,
     ) -> Poll<Result<T, ReadCapsuleValueError<ReceiveErrorOf<S>>>> {
-        let mut loan = ready!(self.reader.0.read(
+        let mut loan = ready!(self.reader.0.read_only(
             |work| {
                 if work.end().is_some() {
                     // A closing write or an outstanding poll can still
