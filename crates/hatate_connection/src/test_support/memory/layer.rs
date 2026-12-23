@@ -13,7 +13,10 @@ use bytes::Bytes;
 use hatate_wire::error_code::ErrorCode;
 use sakuya_var_int::VarInt;
 
-use super::pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe, lock};
+use super::{
+    locked::{Locked, lock},
+    pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe},
+};
 use crate::quic::{
     BidirectionalStream, DatagramFrameLimits, DatagramLayer, LayerEnd, QuicLayer,
     ResetStreamAtLayer, SendDatagramError, StreamDirection, StreamId,
@@ -81,6 +84,14 @@ struct World {
     peer_reset_stream_at: [bool; ENDS],
     /// Local configuration for any peer-initiated bidirectional stream.
     reliable_replies: [bool; ENDS],
+    /// The tasks to wake once the world is not locked.
+    woken: Vec<Waker>,
+}
+
+impl Locked for World {
+    fn woken(&mut self) -> &mut Vec<Waker> {
+        &mut self.woken
+    }
 }
 
 impl Default for World {
@@ -110,6 +121,7 @@ impl Default for World {
             receiving_datagrams: Default::default(),
             peer_reset_stream_at: [true; ENDS],
             reliable_replies: [false; ENDS],
+            woken: Vec::new(),
         }
     }
 }
@@ -192,6 +204,7 @@ impl World {
             pipe.layer_closed = true;
             pipe.wake_reader();
             pipe.wake_writers();
+            self.woken.append(pipe.woken());
         }
     }
 
@@ -248,9 +261,13 @@ impl MemoryLayer {
     pub fn reject_zero_rtt(&self) {
         let mut world = lock(&self.world);
         world.rejected[self.end] = true;
-        for pipe in world.pipes.iter().filter_map(alloc::sync::Weak::upgrade) {
-            lock(&pipe).reject_writer(self.end);
+        let pipes = core::mem::take(&mut world.pipes);
+        for pipe in pipes.iter().filter_map(alloc::sync::Weak::upgrade) {
+            let mut pipe = lock(&pipe);
+            pipe.reject_writer(self.end);
+            world.woken.append(pipe.woken());
         }
+        world.pipes = pipes;
         let waiting = world.take_credit_waiters(self.end, None);
         let mut waiting = world.take_all(waiting);
         drop(world);
@@ -654,7 +671,9 @@ impl DatagramLayer for MemoryLayer {
             world.dropped_datagrams[peer] += 1;
         } else {
             world.received_datagrams[peer].push_back(payload);
-            wake(&mut world.receiving_datagrams[peer]);
+            let mut waiting = core::mem::take(&mut world.receiving_datagrams[peer]);
+            drop(world);
+            wake(&mut waiting);
         }
         Ok(())
     }

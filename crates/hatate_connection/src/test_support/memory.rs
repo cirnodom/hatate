@@ -1,5 +1,6 @@
 //! The in-memory pair of QUIC layers.
 mod layer;
+mod locked;
 mod pipe;
 #[cfg(test)]
 mod tests;

@@ -13,7 +13,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use bytes::{BufMut, Bytes};
 use hatate_wire::error_code::{ErrorCode, ErrorCodeOf};
@@ -22,6 +22,8 @@ use nitori_io::{ChunkSegment, Read, ReadChunk, ReadSegment, Skip, Write, WriteSe
 use sakuya_var_int::VarInt;
 use snafu::Snafu;
 
+use super::locked::Locked;
+pub(super) use super::locked::lock;
 use crate::quic::{AbortReading, ReceiveStream, ResetStreamAt, SendStream, StreamId};
 use nitori_sync::{IntoShared, IsExclusive, SatisfiesShare};
 
@@ -100,6 +102,8 @@ pub(super) struct Pipe {
     senders: alloc::sync::Weak<()>,
     wake_during_poll: bool,
     observer: Option<Waker>,
+    /// The tasks to wake once the pipe is not locked.
+    woken: Vec<Waker>,
 }
 
 impl Pipe {
@@ -133,7 +137,7 @@ impl Pipe {
         }
         self.abandoned.get_or_insert(code);
         self.take(self.data.len());
-        wake_all(core::mem::take(&mut self.readers));
+        self.wake_all_readers();
     }
 
     /// Whether the reader is at the end of a finished stream, which the
@@ -214,11 +218,10 @@ impl Pipe {
     }
 
     pub(super) fn wake_writers(&mut self) {
-        if let Some(w) = self.observer.take() {
-            w.wake();
-        }
+        self.woken.extend(self.observer.take());
         if let Some(budget) = &mut self.budget {
-            wake_all(core::mem::take(&mut budget.waiting));
+            let waiting = budget.waiting.drain(..);
+            self.woken.extend(waiting.map(|(_, waker)| waker));
         }
     }
 
@@ -332,17 +335,22 @@ impl Pipe {
         if self.prefix.pending() && !self.layer_closed && self.transport_failure.is_none() {
             return;
         }
-        wake_all(core::mem::take(&mut self.readers));
+        self.wake_all_readers();
+    }
+
+    fn wake_all_readers(&mut self) {
+        let readers = self.readers.drain(..);
+        self.woken.extend(readers.map(|(_, waker)| waker));
+    }
+}
+
+impl Locked for Pipe {
+    fn woken(&mut self) -> &mut Vec<Waker> {
+        &mut self.woken
     }
 }
 
 pub(super) type SharedPipe = Arc<Mutex<Pipe>>;
-
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// Why a [`MemoryReceiveStream`] reads no more.
 ///
@@ -833,7 +841,7 @@ impl MemorySendStream {
             return;
         }
         pipe.data.extend(bytes);
-        wake_all(core::mem::take(&mut pipe.readers));
+        pipe.wake_all_readers();
     }
 
     /// Has the transport fail the reading end of the stream with `code`:
