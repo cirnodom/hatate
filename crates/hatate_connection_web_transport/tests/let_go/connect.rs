@@ -114,7 +114,12 @@ fn the_end_of_a_session_wakes_a_blocked_capsule_outside_its_state() {
             Ends::Driver => drop(driver),
             Ends::Write => drop(writing),
         }
-        assert_ne!(WOKEN.get()[WRITING], 0, "{ends:?}");
+        let woken = WOKEN.get()[WRITING];
+        assert_ne!(woken, 0, "{ends:?}");
+        if let Ends::Write = ends {
+            // By the layer, and not by the session.
+            assert_eq!(woken, 1);
+        }
     }
 }
 

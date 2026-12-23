@@ -231,6 +231,47 @@ fn a_dropped_driver_wakes_the_tasks_of_a_session_outside_its_state() {
 }
 
 #[test]
+fn a_driver_that_is_dropped_does_not_wake_its_task() {
+    let Case {
+        client: _client,
+        server: _server,
+        peer: _peer,
+        mut session,
+    } = Case::new();
+    wait(DRIVING, pin!(&mut session.driver));
+    drop(session.driver);
+    assert_eq!(WOKEN.get(), [0; 3]);
+}
+
+#[test]
+fn a_capsule_that_is_dropped_does_not_wake_its_task() {
+    let RawCase {
+        client,
+        server,
+        mut request,
+        mut session,
+    } = RawCase::new();
+    let wire = capsule(5, b"abc");
+    let (first, _) = wire.split_at(wire.len() - 2);
+    let ends = [&client, &server];
+    complete(&ends, request.send.write_data(DirectAccess(first))).unwrap();
+    assert!(poll(pin!(&mut session.driver)).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
+        poll(pin!(session.reader.next_event()))
+    else {
+        panic!("the capsule arrived");
+    };
+    complete(&ends, value.payload.read_chunk_unpin(NonZeroUsize::MIN)).unwrap();
+    reset();
+    wait(
+        READING,
+        pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN)),
+    );
+    drop(value);
+    assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 1));
+}
+
+#[test]
 fn an_event_wakes_the_reader_outside_the_state_of_the_session() {
     let Case {
         client,

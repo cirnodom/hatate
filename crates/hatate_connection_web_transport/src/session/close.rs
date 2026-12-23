@@ -218,6 +218,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 if let Turn::Polling(writer) = core::mem::replace(&mut self.turn, Turn::Waiting) {
                     work.writer.returned(writer);
                 }
+                work.waits.forget(Task::Writing);
                 if matches!(work.life, Life::Live | Life::LocalClose) {
                     work.interrupt(Outcome::End(SessionEnd::WriteCancelled), WT_SESSION_GONE);
                 } else {

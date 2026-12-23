@@ -483,17 +483,28 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     for SessionDriver<S, R, Y>
 {
     fn drop(&mut self) {
-        let _ = self.0.visit(|work| {
-            // A completed operation may still be waiting for an application
-            // poll to return. Preserve its result and termination code.
-            let cause = match work.life {
-                Life::Done(_) => return,
-                // Stop waiting for FIN without revoking the peer close
-                // that the writer can already observe.
-                Life::PeerClose => SessionEnd::PeerClosed,
-                Life::Live | Life::LocalClose => SessionEnd::DriverDropped,
+        self.0.with_connection(|state, later| {
+            let _ = state.visit(later, |work| {
+                // The task that drives the session drops this.
+                work.waits.forget(Task::Resident);
+                // A completed operation may still be waiting for an application
+                // poll to return. Preserve its result and termination code.
+                let cause = match work.life {
+                    Life::Done(_) => return,
+                    // Stop waiting for FIN without revoking the peer close
+                    // that the writer can already observe.
+                    Life::PeerClose => SessionEnd::PeerClosed,
+                    Life::Live | Life::LocalClose => SessionEnd::DriverDropped,
+                };
+                work.interrupt(Outcome::End(cause), WT_SESSION_GONE);
+            });
+            let outer = match state {
+                State::Running(driver) => driver.take_outer(),
+                State::Ended(_) => later.tree.as_mut().and_then(Resident::take_outer),
             };
-            work.interrupt(Outcome::End(cause), WT_SESSION_GONE);
+            if let Some(waker) = outer {
+                later.wakes.discard(waker);
+            }
         });
     }
 }

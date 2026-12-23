@@ -224,6 +224,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     fn drop(&mut self) {
         if let Some(reader) = self.owner.take() {
             let _ = reader.0.visit(|work| {
+                work.waits.forget(Task::NextFrame);
+                work.waits.forget(Task::Reading);
                 if work.end().is_none() {
                     work.interrupt(Outcome::End(SessionEnd::ReadCancelled), WT_SESSION_GONE);
                 }
