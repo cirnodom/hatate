@@ -38,7 +38,7 @@ use snafu::Snafu;
 use super::{
     InactiveSessionError, MetadataOf, ReceiveErrorOf, SessionCapsuleType, SessionReader,
     TerminatedSessionError,
-    running::{Life, Outcome, ReadTurn, Work, wake},
+    running::{Life, Outcome, ReadTurn, Task, Work},
 };
 use nitori_sync::Synchronization;
 mod value;
@@ -363,20 +363,20 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     ) -> Poll<()> {
         if matches!(self.life, Life::Done(_)) {
             if self.polling() {
-                self.resident = Some(cx.waker().clone());
+                self.waits.wait(Task::Resident, cx.waker());
                 return Poll::Pending;
             }
             return Poll::Ready(());
         }
-        self.resident = Some(cx.waker().clone());
+        self.waits.wait(Task::Resident, cx.waker());
         if matches!(self.life, Life::LocalClose) {
             return Poll::Pending;
         }
         let mut progress = progress.project();
         match &mut self.read {
             ReadTurn::Offered(_) | ReadTurn::Drain(_) => return Poll::Pending,
-            ReadTurn::Taken { next } => {
-                if next.is_some() {
+            ReadTurn::Taken => {
+                if self.waits.waits(Task::NextFrame) {
                     debug_assert_ne!(self.unread, 0);
                     let mut frames = self.reader.data_frames();
                     let mut view = pin!(Pin::new(&mut frames).view());
@@ -391,7 +391,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                         Err(source) => Err(source),
                     };
                     match end {
-                        Ok(false) => wake(next),
+                        Ok(false) => self.waits.wake(Task::NextFrame),
                         Ok(true) => {
                             self.interrupt(
                                 Outcome::Failure(NextEventError::Truncated),
@@ -436,18 +436,18 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
                 Poll::Ready(ControlFlow::Continue(Notice::Uninterpreted(header))) => {
                     self.unread = header.length().get();
                     self.read = ReadTurn::Offered(header);
-                    wake(&mut self.reading);
+                    self.waits.wake(Task::Reading);
                     return Poll::Pending;
                 }
                 Poll::Ready(ControlFlow::Continue(Notice::DrainRequested(header))) => {
                     self.read = ReadTurn::Drain(header);
-                    wake(&mut self.reading);
+                    self.waits.wake(Task::Reading);
                     return Poll::Pending;
                 }
                 Poll::Ready(ControlFlow::Continue(Notice::CloseReceived)) => {
                     self.close_directions();
                     self.life = Life::PeerClose;
-                    wake(&mut self.writing);
+                    self.waits.wake(Task::Writing);
                 }
                 Poll::Ready(ControlFlow::Break(end)) => {
                     match end {
@@ -490,7 +490,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 {
     fn drop(&mut self) {
         let _ = self.0.0.visit(|work| {
-            work.reading = None;
+            work.waits.forget(Task::Reading);
         });
     }
 }
@@ -518,21 +518,21 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                         // A closing write is already terminal for new handoffs.
                         // Its final cause and a peer close's details may still
                         // need the active poll or the peer FIN to complete.
-                        work.reading = Some(cx.waker().clone());
+                        work.waits.wait(Task::Reading, cx.waker());
                         return Poll::Pending;
                     }
                     match core::mem::replace(&mut work.read, ReadTurn::Driver) {
                         ReadTurn::Offered(header) => {
-                            work.read = ReadTurn::Taken { next: None };
+                            work.read = ReadTurn::Taken;
                             Poll::Ready(Ok(Handoff::Value(header)))
                         }
                         ReadTurn::Drain(header) => {
-                            wake(&mut work.resident);
+                            work.waits.wake(Task::Resident);
                             Poll::Ready(Ok(Handoff::Drain(header)))
                         }
                         other => {
                             work.read = other;
-                            work.reading = Some(cx.waker().clone());
+                            work.waits.wait(Task::Reading, cx.waker());
                             Poll::Pending
                         }
                     }

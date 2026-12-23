@@ -10,6 +10,7 @@
 //! ([`nitori_sync::SharedState`]). The host spawns the future on the wrapper,
 //! not on the connection itself.
 use core::{
+    fmt,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -18,8 +19,8 @@ use core::{
 use nitori_sync::SharedState;
 
 use crate::{
-    ConnectionComposition, ConnectionDriver, composition::Released, config::ConnectionChoices,
-    error::ConnectionEnd,
+    ConnectionComposition, ConnectionDriver, ConnectionHandle, composition::Released,
+    config::ConnectionChoices, error::ConnectionEnd, wakes::Wakes,
 };
 
 /// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
@@ -136,6 +137,45 @@ fn operate_through<B: Borrow, R>(
     });
     drop(released);
     output
+}
+
+/// Keeps the wakers that operations on a connection are done with, and wakes
+/// and drops them when it is dropped. For a caller that uses the connection
+/// while it borrows other state, which the tasks of the wakers borrow too: it
+/// lets go of that state first. Not stable.
+///
+/// Once an operation on the connection unwound, nothing is kept any more:
+/// this could not take it out without borrowing the connection again, which
+/// may panic then.
+#[must_use = "the wakers are kept only while this lives"]
+pub struct HeldWakes<'a, S: SharedConnection> {
+    shared: &'a S,
+    connection: Wakes,
+}
+
+impl<'a, S: SharedConnection> HeldWakes<'a, S> {
+    /// Keeps those of the connection of `handle` from now on.
+    pub fn new(handle: &'a ConnectionHandle<S>) -> Self {
+        let shared = handle.shared();
+        Self {
+            shared,
+            connection: shared.operate(ConnectionDriver::hold),
+        }
+    }
+}
+
+impl<S: SharedConnection> fmt::Debug for HeldWakes<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldWakes").finish_non_exhaustive()
+    }
+}
+
+impl<S: SharedConnection> Drop for HeldWakes<'_, S> {
+    fn drop(&mut self) {
+        if !self.connection.is_unwound() {
+            self.shared.operate(ConnectionDriver::let_go);
+        }
+    }
 }
 
 /// The future that drives a connection in a wrapper

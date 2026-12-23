@@ -28,7 +28,7 @@ use snafu::{ResultExt as _, Snafu};
 use super::{
     FinishSessionError, InactiveSessionError, SendErrorOf, SessionEnd, SessionWriter,
     TerminatedSessionError, finish_session_error,
-    running::{Life, Outcome, Work, wake},
+    running::{Life, Outcome, Task, Work},
 };
 use crate::connection::WebTransportConnection;
 use hatate_wire::error_code::ErrorCode;
@@ -221,8 +221,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 if matches!(work.life, Life::Live | Life::LocalClose) {
                     work.interrupt(Outcome::End(SessionEnd::WriteCancelled), WT_SESSION_GONE);
                 } else {
-                    wake(&mut work.reading);
-                    wake(&mut work.resident);
+                    work.waits.wake(Task::Reading);
+                    work.waits.wake(Task::Resident);
                 }
             });
         }
@@ -287,7 +287,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 } else if !close || !matches!(work.life, Life::LocalClose) {
                     work.active()?;
                 }
-                work.writing = Some(cx.waker().clone());
+                work.waits.wait(Task::Writing, cx.waker());
                 Ok::<_, TerminatedSessionError>(work.writer.take_for_poll())
             });
             let writer = start.and_then(core::convert::identity).map_err(&inactive)?;
@@ -310,12 +310,12 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 if (!close || !matches!(work.life, Life::LocalClose))
                     && let Some(end) = work.end()
                 {
-                    wake(&mut work.resident);
-                    wake(&mut work.reading);
+                    work.waits.wake(Task::Resident);
+                    work.waits.wake(Task::Reading);
                     return Err(inactive(TerminatedSessionError { end }));
                 }
                 if poll.is_ready() {
-                    work.writing = None;
+                    work.waits.forget(Task::Writing);
                     if matches!(&poll, Poll::Ready(Err(_))) {
                         work.interrupt(Outcome::End(SessionEnd::WriteFailed), WT_SESSION_GONE);
                     } else {

@@ -24,19 +24,22 @@ pub struct Wakes {
     dropped: Vec<Waker>,
 }
 
-/// What the components of one connection share. They are reached only while
-/// the connection is borrowed, which orders the accesses.
+/// What the components of one connection share. Only `unwound` is read while
+/// the connection is not borrowed; the borrows order the other accesses.
 #[derive(Debug, Default)]
 struct Marks {
     /// A component has wakers for the operation to take.
     any: AtomicBool,
     /// The calls of the driver run.
     driving: AtomicBool,
+    /// An operation on the connection unwound.
+    unwound: AtomicBool,
 }
 
 impl Wakes {
-    /// For the first component of a connection. For tests of the parts of
-    /// extensions; not stable.
+    /// For the first component of a connection, or for other state that an
+    /// operation borrows and whose wakers it takes with
+    /// [`collect`](Self::collect). Not stable.
     #[doc(hidden)]
     pub fn of_connection() -> Self {
         Self::marking(Some(Arc::default()))
@@ -112,6 +115,21 @@ impl Wakes {
         self.connection.as_ref().is_some_and(|marks| {
             marks.any.load(Ordering::Relaxed) && marks.any.swap(false, Ordering::Relaxed)
         })
+    }
+
+    /// Notes that an operation on the connection unwound.
+    pub(crate) fn set_unwound(&self) {
+        if let Some(marks) = &self.connection {
+            marks.unwound.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether an operation on the connection ever unwound. Also for one that
+    /// does not borrow the connection.
+    pub(crate) fn is_unwound(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|marks| marks.unwound.load(Ordering::Relaxed))
     }
 
     /// Notes whether the calls of the driver run.

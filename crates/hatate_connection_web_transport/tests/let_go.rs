@@ -3,6 +3,8 @@
 //! once, or be all that keeps the task, and the handles in the task borrow
 //! the connection.
 mod common;
+#[path = "let_go/session.rs"]
+mod session;
 
 use std::{
     cell::{Cell, RefCell},
@@ -92,12 +94,14 @@ fn an_arrival_and_the_end_wake_what_waits_for_a_stream_outside_the_connection() 
 thread_local! {
     /// Borrows the connection of the test.
     static BORROW: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    static WOKEN: Cell<usize> = const { Cell::new(0) };
+    /// How often each task was woken.
+    static WOKEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
     static DROPPED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A waker that needs the connection when it is woken and when it is dropped.
-struct Probe;
+/// The waker of a task, by its index in [`WOKEN`]. It needs the connection
+/// when it is woken and when it is dropped.
+struct Probe(usize);
 
 impl Probe {
     fn borrow() {
@@ -111,7 +115,9 @@ impl Probe {
 impl Wake for Probe {
     fn wake(self: Arc<Self>) {
         Self::borrow();
-        WOKEN.set(WOKEN.get() + 1);
+        let mut woken = WOKEN.get();
+        woken[self.0] += 1;
+        WOKEN.set(woken);
     }
 }
 
@@ -122,10 +128,15 @@ impl Drop for Probe {
     }
 }
 
-/// Polls `future`, which waits, with a new [`Probe`].
-fn wait<F: Future + ?Sized>(future: Pin<&mut F>) {
-    let waker = Waker::from(Arc::new(Probe));
+/// Polls `future`, which waits, with a new [`Probe`] of `task`.
+fn wait<F: Future + ?Sized>(task: usize, future: Pin<&mut F>) {
+    let waker = Waker::from(Arc::new(Probe(task)));
     assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+}
+
+fn reset() {
+    WOKEN.set([0; 3]);
+    DROPPED.set(0);
 }
 
 #[test]
@@ -138,13 +149,13 @@ fn several_tasks_that_wait_for_a_stream_are_woken_outside_the_connection() {
     let streams = pair.server_session.share();
     let mut first = pin!(streams.accept_unidirectional());
     let mut second = pin!(streams.accept_unidirectional());
-    wait(first.as_mut());
-    wait(second.as_mut());
+    wait(0, first.as_mut());
+    wait(1, second.as_mut());
     let stream = pair.client.layer.open_unidirectional();
     stream.write(&[0x40, 0x54]);
     stream.write(&var_int(session.get().get()));
     assert!(poll(pin!(&mut driver)).is_pending());
-    assert_eq!((WOKEN.get(), DROPPED.get()), (2, 2));
+    assert_eq!((WOKEN.get(), DROPPED.get()), ([1, 1, 0], 2));
 }
 
 #[test]
@@ -164,17 +175,19 @@ fn a_read_of_a_stream_is_woken_or_let_go_outside_the_connection() {
             panic!("the stream arrived");
         };
         let mut read = Box::pin(stream.read_chunk_unpin(NonZeroUsize::MIN));
-        wait(read.as_mut());
+        wait(0, read.as_mut());
         // The stream drops its waker, and the connection has the last.
         peer.write(&[0]);
-        WOKEN.set(0);
-        DROPPED.set(0);
+        reset();
         if ended {
             drop(driver);
         } else {
             drop(read);
             drop(stream);
         }
-        assert_eq!((WOKEN.get(), DROPPED.get()), (usize::from(ended), 1));
+        assert_eq!(
+            (WOKEN.get(), DROPPED.get()),
+            ([usize::from(ended), 0, 0], 1)
+        );
     }
 }

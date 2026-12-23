@@ -7,10 +7,12 @@ use super::{
 use core::{
     fmt,
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 use hatate_connection::{
-    DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole, quic::StreamId,
+    ConnectionHandle, DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
+    driver_declarations::{HeldWakes, Wakes},
+    quic::StreamId,
 };
 use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
 use hatate_wire::error_code::ErrorCode;
@@ -20,7 +22,9 @@ use nitori_sync::{SharedState as _, Synchronization};
 use snafu::Snafu;
 
 mod tree;
+mod waits;
 use tree::Resident;
+pub(super) use waits::{Task, Waits};
 
 /// The shared session and the three owners of CONNECT. Poll the driver until it
 /// returns, even when neither application direction currently needs work.
@@ -105,6 +109,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
         else {
             unreachable!("only a rejected session can have lent its body")
         };
+        let connection = reader.connection_handle().clone();
         let work = Work {
             reader: BodyReader::Ready(reader),
             writer: self.writer,
@@ -113,16 +118,17 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> Session<S, R> {
             life: Life::Live,
             read: ReadTurn::Driver,
             unread: 0,
-            resident: None,
-            reading: None,
-            writing: None,
+            waits: Waits::new(),
         };
-        let shared = Y::share(State::Running(Resident::new(work)));
+        let shared = Shared {
+            state: Y::share(State::Running(Resident::new(work))),
+            connection,
+        };
         Ok(RunningSession {
             session,
-            driver: SessionDriver(Shared(shared.clone())),
-            reader: SessionReader(Shared(shared.clone())),
-            writer: SessionWriter(Shared(shared)),
+            driver: SessionDriver(shared.clone()),
+            reader: SessionReader(shared.clone()),
+            writer: SessionWriter(shared),
         })
     }
 }
@@ -137,9 +143,7 @@ pub(super) struct Work<S: WebTransportConnection, R: RequestStreamRole> {
     pub(super) life: Life<S>,
     pub(super) read: ReadTurn<MetadataOf<S>>,
     pub(super) unread: u64,
-    pub(super) resident: Option<Waker>,
-    pub(super) reading: Option<Waker>,
-    pub(super) writing: Option<Waker>,
+    pub(super) waits: Waits,
 }
 
 // A poll of the capsule payload may call application code. While the
@@ -205,8 +209,9 @@ pub(super) enum ReadTurn<M> {
     Driver,
     Offered(CapsuleHeader<M>),
     Drain(CapsuleHeader<M>),
-    // A blocked application read can ask the resident for the next frame.
-    Taken { next: Option<Waker> },
+    // A blocked application read can ask the resident for the next frame
+    // ([`Task::NextFrame`]).
+    Taken,
 }
 
 pub(super) enum Life<S: WebTransportConnection> {
@@ -237,11 +242,6 @@ impl<S: WebTransportConnection> Outcome<S> {
         core::mem::replace(self, Self::End(end))
     }
 }
-pub(super) fn wake(slot: &mut Option<Waker>) {
-    if let Some(w) = slot.take() {
-        w.wake();
-    }
-}
 impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     pub(super) fn end(&self) -> Option<SessionEnd> {
         match &self.life {
@@ -262,12 +262,14 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
     }
     pub(super) fn done(&mut self, result: Outcome<S>) {
         self.life = Life::Done(result);
-        if let ReadTurn::Taken { next } = &mut self.read {
-            wake(next);
+        for task in [
+            Task::NextFrame,
+            Task::Reading,
+            Task::Writing,
+            Task::Resident,
+        ] {
+            self.waits.wake(task);
         }
-        wake(&mut self.reading);
-        wake(&mut self.writing);
-        wake(&mut self.resident);
     }
     pub(super) fn interrupt(&mut self, result: Outcome<S>, code: ErrorCode) {
         self.close_directions();
@@ -285,18 +287,59 @@ pub(super) struct Shared<
     S: WebTransportConnection + 'static,
     R: RequestStreamRole,
     Y: Synchronization,
->(Y::SharedState<State<S, R>>);
+> {
+    state: Y::SharedState<State<S, R>>,
+    connection: ConnectionHandle<S>,
+}
+
+impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization> Clone
+    for Shared<S, R, Y>
+{
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            connection: self.connection.clone(),
+        }
+    }
+}
+
+/// What an operation leaves to do when nothing borrows the session.
+struct Later<S: WebTransportConnection + 'static, R: RequestStreamRole> {
+    /// The tree of a session that ended, to drop.
+    tree: Option<Resident<S, R>>,
+    wakes: Wakes,
+}
 
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronization>
     Shared<S, R, Y>
 {
+    /// Waking a task may run it there and then, and dropping a waker may drop
+    /// its task, which uses the session. So neither happens while the session
+    /// is borrowed, also not to the wakers that the connection is done with.
+    fn with<T>(&self, op: impl FnOnce(&mut State<S, R>, &mut Later<S, R>) -> T) -> T {
+        let mut later = Later {
+            tree: None,
+            wakes: Wakes::of_connection(),
+        };
+        let held = HeldWakes::new(&self.connection);
+        let output = self.state.with(|state| op(state, &mut later));
+        if let Some(mut tree) = later.tree.take() {
+            // The waker that the resident call left in the tree does nothing
+            // once the tree is gone.
+            later.wakes.wake_all(tree.take_outer());
+            // The ends of the CONNECT stream use the connection here.
+            drop(tree);
+        }
+        drop(held);
+        output
+    }
     pub(super) fn visit<T>(
         &self,
         action: impl FnOnce(&mut Work<S, R>) -> T,
     ) -> Result<T, TerminatedSessionError> {
-        self.0.with(|state| {
+        self.with(|state, later| {
             state
-                .visit(action)
+                .visit(later, action)
                 .map_err(|out| TerminatedSessionError { end: out.end() })
         })
     }
@@ -305,15 +348,15 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
         action: impl FnOnce(&mut Work<S, R>) -> T,
         last: impl FnOnce(&mut Outcome<S>) -> T,
     ) -> T {
-        self.0
-            .with(|state| state.visit(action).unwrap_or_else(last))
+        self.with(|state, later| state.visit(later, action).unwrap_or_else(last))
     }
 }
 impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
     // Never return a borrow into the tree. Transfer the single result to
-    // the outside before dropping the tree and both of its stream ends.
+    // the outside before the tree and both of its stream ends are dropped.
     fn visit<T>(
         &mut self,
+        later: &mut Later<S, R>,
         action: impl FnOnce(&mut Work<S, R>) -> T,
     ) -> Result<T, &mut Outcome<S>> {
         if let Self::Running(driver) = self {
@@ -326,22 +369,29 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole> State<S, R> {
                 } else {
                     None
                 };
+                later.wakes.collect(work.waits.wakes_mut());
                 (value, finished)
             });
             if let Some((value, done)) = result {
                 if let Some(out) = done {
-                    *self = Self::Ended(out);
+                    self.end(out, later);
                 }
                 return Ok(value);
             }
             // The root has no removal requests. Its only other exit is
             // the driver's recovery after unwinding through an operation.
-            *self = Self::Ended(Outcome::End(SessionEnd::DriverDropped));
+            self.end(Outcome::End(SessionEnd::DriverDropped), later);
         }
         let Self::Ended(out) = self else {
             unreachable!("the only running arm returned above")
         };
         Err(out)
+    }
+
+    fn end(&mut self, out: Outcome<S>, later: &mut Later<S, R>) {
+        if let Self::Running(tree) = core::mem::replace(self, Self::Ended(out)) {
+            later.tree = Some(tree);
+        }
     }
 }
 
@@ -350,16 +400,20 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
 {
     type Output = SessionEnd;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.0.with(|state| {
+        self.0.with(|state, later| {
             if let State::Running(driver) = state {
-                driver.advance(cx);
-                let _ = state.visit(|work| {
+                driver.advance(cx, &mut later.wakes);
+                let _ = state.visit(later, |work| {
                     if matches!(work.life, Life::Done(_)) && work.polling() {
                         // The last poll to return must wake the task that
                         // is now driving the session.
-                        work.resident = Some(cx.waker().clone());
+                        work.waits.wait(Task::Resident, cx.waker());
                     }
                 });
+            }
+            if let Some(waker) = later.tree.as_mut().and_then(Resident::take_outer) {
+                // This poll tells its task that the session ended.
+                later.wakes.discard(waker);
             }
             match state {
                 State::Running(_) => Poll::Pending,

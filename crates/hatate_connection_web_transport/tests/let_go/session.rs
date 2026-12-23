@@ -1,0 +1,254 @@
+//! The same for the state of a session, which its driver, its reader and its
+//! writer share: the wakers that its operations are done with, also those of
+//! the connection, are woken and dropped when nothing borrows that state.
+use std::{
+    cell::{Cell, RefCell},
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::pin,
+    rc::Rc,
+    task::Poll,
+};
+
+use hatate_connection::{
+    Client, ConnectionDriver, ConnectionHandle, LayerChoices, Server, SharedConnection,
+    test_support::MemoryLayer,
+};
+use hatate_connection_extended_connect::RequestStreamFrame;
+use hatate_connection_web_transport::{RunningSession, Session, SessionEnd, SessionEvent};
+use hatate_wire::error_code::ErrorCode;
+use nitori_sync::{LocalShare, SharedState, Synchronization};
+
+use super::{
+    BORROW, DROPPED, WOKEN,
+    common::{self, End, Wt, complete, connect, default_pair, poll, response, settle},
+    reset, wait,
+};
+
+const DRIVING: usize = 0;
+const READING: usize = 1;
+const ACCEPTING: usize = 2;
+
+thread_local! {
+    /// Whether the state of a session is borrowed.
+    static BORROWED: Cell<bool> = const { Cell::new(false) };
+    /// How the connection panics when an operation of a session uses it.
+    static PANICS: Cell<Option<Panics>> = const { Cell::new(None) };
+    /// Whether the connection cannot be borrowed since it panicked.
+    static POISONED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+enum Panics {
+    /// Before the operation on the connection.
+    Before,
+    /// Inside it, and at every later one, as a mutex whose poison the host
+    /// does not take.
+    Inside,
+}
+
+/// Notes while the state of a session is borrowed.
+enum Noting {}
+
+impl Synchronization for Noting {
+    type SharedState<T> = Noted<T>;
+    type DefaultShare = LocalShare;
+
+    fn share<T>(state: T) -> Noted<T> {
+        Noted(Rc::new(RefCell::new(state)))
+    }
+}
+
+struct Noted<T>(Rc<RefCell<T>>);
+
+impl<T> Clone for Noted<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> SharedState for Noted<T> {
+    type State = T;
+
+    fn with<R>(&self, op: impl FnOnce(&mut T) -> R) -> R {
+        struct Borrowed;
+        impl Drop for Borrowed {
+            fn drop(&mut self) {
+                BORROWED.set(false);
+            }
+        }
+        let mut state = self.0.borrow_mut();
+        BORROWED.set(true);
+        let _borrowed = Borrowed;
+        op(&mut state)
+    }
+}
+
+#[derive(Clone)]
+struct Connection(common::Shared<Wt>);
+
+impl SharedConnection for Connection {
+    type Choices = LayerChoices<MemoryLayer>;
+    type Composition = Wt;
+
+    fn with<R>(&self, op: impl FnOnce(&mut ConnectionDriver<Wt>) -> R) -> R {
+        assert!(!POISONED.get(), "the connection is poisoned");
+        let panics = BORROWED.get().then(|| PANICS.take()).flatten();
+        if let Some(Panics::Before) = panics {
+            panic!("in an operation of the session");
+        }
+        SharedConnection::with(&self.0, |driver| {
+            let output = op(driver);
+            if let Some(Panics::Inside) = panics {
+                POISONED.set(true);
+                panic!("in an operation of the connection");
+            }
+            output
+        })
+    }
+}
+
+struct Case {
+    client: End<Wt>,
+    server: End<Wt>,
+    peer: RunningSession<common::Shared<Wt>, Client, common::Sync>,
+    session: RunningSession<Connection, Server, Noting>,
+}
+
+impl Case {
+    fn new() -> Self {
+        let (client, server) = default_pair();
+        let ends = [&client, &server];
+        settle(&client, &server);
+        let mut request = complete(&ends, client.handle.open_request()).unwrap();
+        complete(&ends, request.send.write_headers(connect("/session"))).unwrap();
+        let mut peer = Session::declare(request).unwrap();
+        let handle = ConnectionHandle::new(Connection(server.shared.clone()));
+        let mut accepted = complete(&ends, handle.accept_request()).unwrap();
+        let head = complete(
+            &ends,
+            accepted.receive.next_frame::<RequestStreamFrame<_>>(),
+        );
+        assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
+        let mut session = Session::declare(accepted).unwrap();
+        complete(&ends, session.write_response(response(200))).unwrap();
+        assert_eq!(common::read_response(&client, &server, &mut peer), 200);
+        let shared = server.shared.clone();
+        BORROW.set(Some(Rc::new(move || {
+            assert!(!BORROWED.get(), "the state of the session is borrowed");
+            SharedConnection::with(&shared, |_| ());
+        })));
+        let case = Self {
+            peer: peer.start().unwrap(),
+            session: session.start().unwrap(),
+            client,
+            server,
+        };
+        reset();
+        case
+    }
+}
+
+#[test]
+fn an_abort_wakes_the_tasks_of_a_session_outside_its_state() {
+    let Case { session, .. } = &mut Case::new();
+    let streams = session.session.clone();
+    let mut accepting = pin!(streams.accept_unidirectional());
+    // A second task takes over the driver from the first.
+    wait(DRIVING, pin!(&mut session.driver));
+    wait(DRIVING, pin!(&mut session.driver));
+    wait(ACCEPTING, accepting.as_mut());
+    let mut reading = pin!(session.reader.next_event());
+    wait(READING, reading.as_mut());
+    reset();
+    session
+        .writer
+        .abort(ErrorCode::H3_REQUEST_CANCELLED)
+        .unwrap();
+    let [driving, reading, accepting] = WOKEN.get();
+    assert_ne!(driving, 0);
+    assert_eq!((reading, accepting), (1, 1));
+}
+
+#[test]
+fn a_dropped_driver_wakes_the_tasks_of_a_session_outside_its_state() {
+    let Case { session, .. } = Case::new();
+    let mut accepting = pin!(session.session.accept_unidirectional());
+    let mut reader = session.reader;
+    let mut reading = pin!(reader.next_event());
+    wait(ACCEPTING, accepting.as_mut());
+    wait(READING, reading.as_mut());
+    drop(session.driver);
+    assert_eq!(WOKEN.get(), [0, 1, 1]);
+}
+
+#[test]
+fn an_event_wakes_the_reader_outside_the_state_of_the_session() {
+    let Case {
+        client,
+        server,
+        peer,
+        session,
+    } = &mut Case::new();
+    let mut reading = pin!(session.reader.next_event());
+    wait(DRIVING, pin!(&mut session.driver));
+    wait(READING, reading.as_mut());
+    complete(&[client, server], peer.writer.request_drain()).unwrap();
+    reset();
+    wait(DRIVING, pin!(&mut session.driver));
+    assert_eq!(WOKEN.get()[READING], 1);
+    assert!(matches!(
+        poll(reading.as_mut()),
+        Poll::Ready(Ok(SessionEvent::DrainRequested { .. }))
+    ));
+}
+
+#[test]
+fn a_wait_for_an_event_lets_go_of_its_waker_outside_the_state_of_the_session() {
+    let Case { session, .. } = &mut Case::new();
+    let mut reading = Box::pin(session.reader.next_event());
+    wait(READING, reading.as_mut());
+    wait(READING, reading.as_mut());
+    assert_eq!(DROPPED.get(), 1);
+    drop(reading);
+    assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 2));
+}
+
+#[test]
+fn what_follows_a_panic_wakes_the_reader_outside_the_state_of_the_session() {
+    for by_driver in [false, true] {
+        let Case { session, .. } = &mut Case::new();
+        // A task that nothing wakes: the tree of the session wakes it itself
+        // when an operation unwinds, inside the borrow.
+        assert!(poll(pin!(&mut session.driver)).is_pending());
+        let mut reading = pin!(session.reader.next_event());
+        wait(READING, reading.as_mut());
+        PANICS.set(Some(Panics::Before));
+        let writer = &mut session.writer;
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _ = writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
+        }));
+        assert!(unwound.is_err());
+        if by_driver {
+            assert_eq!(
+                poll(pin!(&mut session.driver)),
+                Poll::Ready(SessionEnd::DriverDropped)
+            );
+        } else {
+            let ended = writer.abort(ErrorCode::H3_REQUEST_CANCELLED).unwrap_err();
+            assert_eq!(ended.end, SessionEnd::DriverDropped);
+        }
+        assert_eq!((WOKEN.get(), DROPPED.get()), ([0, 1, 0], 1));
+    }
+}
+
+#[test]
+fn a_panic_of_the_connection_unwinds_when_it_cannot_be_borrowed_again() {
+    let Case { session, .. } = &mut Case::new();
+    PANICS.set(Some(Panics::Inside));
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = session.writer.abort(ErrorCode::H3_REQUEST_CANCELLED);
+    }));
+    assert!(unwound.is_err());
+    // For the destructors, which use the connection as well.
+    POISONED.set(false);
+}

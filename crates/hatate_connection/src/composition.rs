@@ -310,6 +310,9 @@ pub struct ConnectionDriver<T: ConnectionComposition> {
     released: Released<T>,
     /// Whether an operation runs whose caller takes `released`.
     entered: bool,
+    /// How many [`HeldWakes`](crate::shared::HeldWakes) there are. While there
+    /// is one, `released` stays here when an operation ends.
+    held: usize,
     /// Whether an operation unwound through the driver, whose tree is to be
     /// torn down and not entered again.
     unwound: bool,
@@ -397,6 +400,7 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             opening: Vec::new(),
             released: Released::new(wakes),
             entered: false,
+            held: 0,
             unwound: false,
             completed: false,
         }

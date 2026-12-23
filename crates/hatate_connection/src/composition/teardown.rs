@@ -258,18 +258,41 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             }
             self.released.wakes.collect(&mut wakes);
         }
-        self.entered = false;
-        self.released.take()
+        self.over()
     }
 
     /// Ends an operation that unwound. When it unwound through the driver, the
     /// tree is not entered again here: the next operation tears it down.
     pub(crate) fn leave_unwound(&mut self) -> Released<T> {
+        self.released.wakes.set_unwound();
         if !self.unwound {
             return self.leave();
         }
+        self.over()
+    }
+
+    /// Notes that no operation runs, and gives what is to be done now.
+    fn over(&mut self) -> Released<T> {
         self.entered = false;
-        self.released.take()
+        if self.held == 0 || self.released.wakes.is_unwound() {
+            self.released.take()
+        } else {
+            Released::new(Wakes::default())
+        }
+    }
+
+    /// Keeps what operations leave for later, until as many calls of
+    /// [`let_go`](Self::let_go), or until an operation unwinds. The wakes
+    /// this gives are empty, and tell of the latter.
+    pub(crate) fn hold(&mut self) -> Wakes {
+        self.held += 1;
+        self.released.wakes.sibling()
+    }
+
+    /// Ends one [`hold`](Self::hold). The operation that calls this gives
+    /// what was kept.
+    pub(crate) const fn let_go(&mut self) {
+        self.held -= 1;
     }
 
     /// Runs `op` for a caller that has the driver itself.

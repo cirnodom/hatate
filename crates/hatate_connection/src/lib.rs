@@ -354,6 +354,7 @@ pub mod driver_declarations {
             streams::{NotRequest, StreamReady},
         },
         quic::StreamId,
+        shared::HeldWakes,
         structure::{
             Connection, ConnectionStart, PeerStart, PeerUnidirectional, RequestStart,
             RequestStream, WakePriority,

@@ -1,9 +1,12 @@
 //! A single value lent by the reader. The application can keep it until
 //! it has made its decision, without blocking the writer.
-use super::super::{SessionEnd, running::Life};
+use super::super::{
+    SessionEnd,
+    running::{Life, Task},
+};
 use super::{
     NextEventError, Outcome, ReadTurn, ReceiveErrorOf, SessionReader, TerminatedSessionError,
-    WebTransportConnection, wake,
+    WebTransportConnection,
 };
 use bytes::BufMut;
 use core::{
@@ -73,8 +76,9 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
         if let Some(reader) = self.owner.take() {
             let _ = reader.0.visit(|work| {
                 work.read = ReadTurn::Driver;
-                work.reading = None;
-                wake(&mut work.resident);
+                work.waits.forget(Task::NextFrame);
+                work.waits.forget(Task::Reading);
+                work.waits.wake(Task::Resident);
             });
         }
     }
@@ -98,7 +102,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 if matches!(work.life, Life::Live) {
                     work.interrupt(Outcome::End(SessionEnd::ReadCancelled), WT_SESSION_GONE);
                 } else {
-                    wake(&mut work.resident);
+                    work.waits.wake(Task::Resident);
                 }
             });
         }
@@ -133,26 +137,27 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 if work.end().is_some() {
                     // A closing write or an outstanding poll can still
                     // affect the final result.
-                    work.reading = Some(cx.waker().clone());
+                    work.waits.wait(Task::Reading, cx.waker());
                     return Poll::Pending;
                 }
-                let ReadTurn::Taken { next } = &mut work.read else {
+                let ReadTurn::Taken = work.read else {
                     unreachable!("an application value holds the read turn")
                 };
                 let mut frames = work.reader.data_frames();
                 if work.unread != 0
-                    && (next.is_some()
+                    && (work.waits.waits(Task::NextFrame)
                         || DataFramesSource::<S>::next_segment(
                             pin!(Pin::new(&mut frames).view()).as_ref(),
                         )
                         .is_some())
                 {
-                    if next.replace(cx.waker().clone()).is_none() {
-                        wake(&mut work.resident);
+                    if !work.waits.waits(Task::NextFrame) {
+                        work.waits.wake(Task::Resident);
                     }
+                    work.waits.wait(Task::NextFrame, cx.waker());
                     return Poll::Pending;
                 }
-                work.reading = None;
+                work.waits.forget(Task::Reading);
                 Poll::Ready(Ok(Reading {
                     owner: self.reader,
                     input: Some(work.reader.take_for_poll()),
@@ -184,11 +189,11 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 .returned(loan.input.take().expect("the poll returns the reader once"));
             work.unread = loan.unread;
             if let Life::Done(out) = &work.life {
-                wake(&mut work.resident);
+                work.waits.wake(Task::Resident);
                 return Some(out.end());
             }
             match &result {
-                Poll::Pending => work.reading = Some(cx.waker().clone()),
+                Poll::Pending => work.waits.wait(Task::Reading, cx.waker()),
                 Poll::Ready(Err(_)) if matches!(work.life, Life::Live) => {
                     work.interrupt(Outcome::End(SessionEnd::ReadFailed), WT_SESSION_GONE);
                 }
