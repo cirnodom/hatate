@@ -139,27 +139,37 @@ fn operate_through<B: Borrow, R>(
     output
 }
 
-/// Keeps the wakers that operations on a connection are done with, and wakes
-/// and drops them when it is dropped. For a caller that uses the connection
-/// while it borrows other state, which the tasks of the wakers borrow too: it
-/// lets go of that state first. Not stable.
+/// Keeps the wakers that operations on a connection are done with, and what
+/// is left of a connection that ends. When the last of these is dropped, the
+/// wakers are woken and dropped. For a caller that uses the connection while
+/// it borrows other state, which the tasks of the wakers borrow too: it lets
+/// go of that state first. Not stable.
 ///
-/// Once an operation on the connection unwound, nothing is kept any more:
-/// this could not take it out without borrowing the connection again, which
-/// may panic then.
+/// An operation on the connection that unwinds ends all of these, and wakes
+/// what was kept there and then, although the caller may still borrow its
+/// other state. To take it out later, this would borrow the connection again,
+/// which may panic after an unwind, as a poisoned mutex does.
 #[must_use = "the wakers are kept only while this lives"]
 pub struct HeldWakes<'a, S: SharedConnection> {
     shared: &'a S,
     connection: Wakes,
+    /// How many operations had unwound when this began.
+    unwinds: usize,
 }
 
 impl<'a, S: SharedConnection> HeldWakes<'a, S> {
     /// Keeps those of the connection of `handle` from now on.
     pub fn new(handle: &'a ConnectionHandle<S>) -> Self {
         let shared = handle.shared();
+        let (connection, unwinds) = shared.operate(|driver| {
+            let connection = driver.hold();
+            let unwinds = connection.unwinds();
+            (connection, unwinds)
+        });
         Self {
             shared,
-            connection: shared.operate(ConnectionDriver::hold),
+            connection,
+            unwinds,
         }
     }
 }
@@ -172,8 +182,8 @@ impl<S: SharedConnection> fmt::Debug for HeldWakes<'_, S> {
 
 impl<S: SharedConnection> Drop for HeldWakes<'_, S> {
     fn drop(&mut self) {
-        if !self.connection.is_unwound() {
-            self.shared.operate(ConnectionDriver::let_go);
+        if self.connection.unwinds() == self.unwinds {
+            self.shared.operate(|driver| driver.let_go(self.unwinds));
         }
     }
 }

@@ -489,7 +489,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     for Waiting<'_, S, R, Y>
 {
     fn drop(&mut self) {
-        let _ = self.0.0.visit(|work| {
+        let _ = self.0.0.visit_only(|work| {
             work.waits.forget(Task::Reading);
         });
     }
@@ -512,7 +512,7 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     ) -> Result<SessionEvent<'_, S, R, Y>, NextEventError<ReceiveErrorOf<S>>> {
         let wait = Waiting(&*self);
         let handoff = poll_fn(|cx| {
-            wait.0.0.read(
+            wait.0.0.read_only(
                 |work| {
                     if !matches!(work.life, Life::Live) {
                         // A closing write is already terminal for new handoffs.

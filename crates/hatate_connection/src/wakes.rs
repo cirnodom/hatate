@@ -2,7 +2,7 @@
 //! borrowed: tasks to wake, and wakers to drop.
 use alloc::{sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::Waker,
 };
 
@@ -24,7 +24,7 @@ pub struct Wakes {
     dropped: Vec<Waker>,
 }
 
-/// What the components of one connection share. Only `unwound` is read while
+/// What the components of one connection share. Only `unwinds` is read while
 /// the connection is not borrowed; the borrows order the other accesses.
 #[derive(Debug, Default)]
 struct Marks {
@@ -32,8 +32,8 @@ struct Marks {
     any: AtomicBool,
     /// The calls of the driver run.
     driving: AtomicBool,
-    /// An operation on the connection unwound.
-    unwound: AtomicBool,
+    /// How many operations on the connection unwound.
+    unwinds: AtomicUsize,
 }
 
 impl Wakes {
@@ -118,18 +118,18 @@ impl Wakes {
     }
 
     /// Notes that an operation on the connection unwound.
-    pub(crate) fn set_unwound(&self) {
+    pub(crate) fn note_unwind(&self) {
         if let Some(marks) = &self.connection {
-            marks.unwound.store(true, Ordering::Relaxed);
+            marks.unwinds.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Whether an operation on the connection ever unwound. Also for one that
-    /// does not borrow the connection.
-    pub(crate) fn is_unwound(&self) -> bool {
+    /// How many operations on the connection unwound so far. Also for one
+    /// that does not borrow the connection.
+    pub(crate) fn unwinds(&self) -> usize {
         self.connection
             .as_ref()
-            .is_some_and(|marks| marks.unwound.load(Ordering::Relaxed))
+            .map_or(0, |marks| marks.unwinds.load(Ordering::Relaxed))
     }
 
     /// Notes whether the calls of the driver run.

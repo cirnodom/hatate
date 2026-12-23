@@ -74,7 +74,7 @@ impl<'a, S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchroni
     /// The driver will skip the remainder before reading the next header.
     pub fn finish(mut self) {
         if let Some(reader) = self.owner.take() {
-            let _ = reader.0.visit(|work| {
+            let _ = reader.0.visit_only(|work| {
                 work.read = ReadTurn::Driver;
                 work.waits.forget(Task::NextFrame);
                 work.waits.forget(Task::Reading);

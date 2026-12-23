@@ -1,5 +1,11 @@
-use super::{EstablishedPair, Local, SessionEnd, Signal};
-use std::{pin::pin, sync::Arc, task::Poll};
+use super::{
+    EstablishedPair, Local, Session, SessionEnd, SessionEvent, Signal, capsule, complete, connect,
+    default_pair, poll, request_streams, response,
+};
+use hatate_connection_web_transport::FinishCapsule as _;
+use nitori_call::DirectAccess;
+use nitori_io::prelude::*;
+use std::{num::NonZeroUsize, pin::pin, sync::Arc, task::Poll};
 
 #[test]
 fn finishing_the_writer_wakes_the_driver_waiting_for_peer_input() {
@@ -16,4 +22,44 @@ fn finishing_the_writer_wakes_the_driver_waiting_for_peer_input() {
         resident.poll(driver.as_mut()),
         Poll::Ready(SessionEnd::LocallyClosed)
     );
+}
+
+#[test]
+fn a_wait_for_the_next_frame_ends_with_its_capsule() {
+    let (client, server) = default_pair();
+    let ends = [&client, &server];
+    let mut streams = request_streams(&client, &server, connect("/frames"));
+    let mut session = Session::declare(streams.server).unwrap();
+    complete(&ends, session.write_response(response(200))).unwrap();
+    let mut running = session.start::<Local>().unwrap();
+    let mut driver = pin!(running.driver);
+    let first = capsule(5, b"abc");
+    let (first, rest) = first.split_at(first.len() - 2);
+    complete(&ends, streams.client.send.write_data(DirectAccess(first))).unwrap();
+    assert!(poll(driver.as_mut()).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
+        poll(pin!(running.reader.next_event()))
+    else {
+        panic!("the first capsule arrived");
+    };
+    complete(&ends, value.payload.read_chunk_unpin(NonZeroUsize::MIN)).unwrap();
+    // It asks the driver for the next frame.
+    assert!(poll(pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN))).is_pending());
+    value.finish();
+    let rest = [rest, &capsule(6, b"")].concat();
+    complete(
+        &ends,
+        streams.client.send.write_data(DirectAccess(&rest[..])),
+    )
+    .unwrap();
+    assert!(poll(driver.as_mut()).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(value))) =
+        poll(pin!(running.reader.next_event()))
+    else {
+        panic!("the second capsule arrived");
+    };
+    // Nothing asks for a frame of the second.
+    assert!(poll(driver.as_mut()).is_pending());
+    value.finish();
+    assert!(poll(driver.as_mut()).is_pending());
 }

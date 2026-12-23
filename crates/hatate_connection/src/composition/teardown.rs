@@ -264,7 +264,9 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// Ends an operation that unwound. When it unwound through the driver, the
     /// tree is not entered again here: the next operation tears it down.
     pub(crate) fn leave_unwound(&mut self) -> Released<T> {
-        self.released.wakes.set_unwound();
+        // Who holds must not borrow the connection again to let go.
+        self.released.wakes.note_unwind();
+        self.held = 0;
         if !self.unwound {
             return self.leave();
         }
@@ -274,25 +276,28 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
     /// Notes that no operation runs, and gives what is to be done now.
     fn over(&mut self) -> Released<T> {
         self.entered = false;
-        if self.held == 0 || self.released.wakes.is_unwound() {
+        if self.held == 0 {
             self.released.take()
         } else {
             Released::new(Wakes::default())
         }
     }
 
-    /// Keeps what operations leave for later, until as many calls of
-    /// [`let_go`](Self::let_go), or until an operation unwinds. The wakes
-    /// this gives are empty, and tell of the latter.
+    /// Keeps what operations leave for later, until every hold was
+    /// [let go](Self::let_go), or an operation unwinds, which ends them all.
+    /// The wakes this gives are empty, and count the unwinds.
     pub(crate) fn hold(&mut self) -> Wakes {
         self.held += 1;
         self.released.wakes.sibling()
     }
 
-    /// Ends one [`hold`](Self::hold). The operation that calls this gives
-    /// what was kept.
-    pub(crate) const fn let_go(&mut self) {
-        self.held -= 1;
+    /// Ends one [`hold`](Self::hold), which began after `unwinds` operations
+    /// had unwound. The operation that calls this gives what was kept when it
+    /// was the last.
+    pub(crate) fn let_go(&mut self, unwinds: usize) {
+        if self.released.wakes.unwinds() == unwinds {
+            self.held -= 1;
+        }
     }
 
     /// Runs `op` for a caller that has the driver itself.
