@@ -40,6 +40,34 @@ impl Header {
     }
 }
 
+/// How a sending direction ends, when nothing borrows the connection: the QUIC
+/// layer may wake a task from the very call that ends it, also one that waits
+/// on another stream.
+#[derive(Clone, Copy)]
+pub(super) enum Ending {
+    Finish,
+    /// A reset with this code, which keeps the header of this size.
+    Reset(ErrorCode, VarInt),
+    /// The transport took no more of the header.
+    Abandon,
+}
+
+impl Ending {
+    /// The transport refuses the first two if the peer has acknowledged an end,
+    /// or if a STOP_SENDING came before the header was whole, and it has reset
+    /// the stream itself.
+    pub(super) fn end<W: ResetStreamAt>(self, writer: &mut W) {
+        match self {
+            Self::Finish => drop(writer.finish()),
+            Self::Reset(code, header) => drop(writer.reset_stream_at(code, header)),
+            // The rest never goes out, and nothing may go out in its place. The
+            // reset does nothing if the direction is over, which is the usual
+            // reason.
+            Self::Abandon => writer.reset(ErrorCode::H3_INTERNAL_ERROR),
+        }
+    }
+}
+
 /// What follows the header.
 #[derive(Clone, Copy)]
 enum Next {
@@ -49,6 +77,8 @@ enum Next {
     Fin { let_go: bool },
     /// A reset with this code, which keeps the header.
     Reset(ErrorCode),
+    /// The transport took no more of the header.
+    Abandon,
 }
 
 /// A header that the transport did not take whole at once.
@@ -89,8 +119,21 @@ impl<W, O> Heading<W, O> {
         match &mut self.next {
             Next::Data => self.reset(StreamErrorCode::new(0).http_code()),
             Next::Fin { let_go } => *let_go = true,
-            Next::Reset(_) => {}
+            Next::Reset(_) | Next::Abandon => {}
         }
+    }
+}
+
+impl<W: ResetStreamAt + Clone, O> Heading<W, O> {
+    /// The writer, and how to end it, once the header is done.
+    pub(super) fn ending(&self) -> Option<(W, Ending)> {
+        let ending = match self.next {
+            Next::Data => return None,
+            Next::Fin { .. } => Ending::Finish,
+            Next::Reset(code) => Ending::Reset(code, self.header.size()),
+            Next::Abandon => Ending::Abandon,
+        };
+        Some((self.writer.clone(), ending))
     }
 }
 
@@ -107,9 +150,10 @@ impl<W, O> Duty for Heading<W, O>
 where
     W: ResetStreamAt<Family: Write<O>>,
 {
-    /// Writes the rest of the header, and then does what follows it. If the
-    /// transport takes no more, it resets the stream instead: the operations
-    /// of the application then find out why from the transport.
+    /// Writes the rest of the header. What follows it is the caller's to do
+    /// ([`ending`](Self::ending)). If the transport takes no more, that is a
+    /// reset: the operations of the application then find out why from the
+    /// transport.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         while self.written < self.header.length {
             let mut rest = &self.header.bytes[self.written.into()..self.header.length.into()];
@@ -125,23 +169,9 @@ where
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(_))) => self.written = self.header.length - left,
                 Poll::Ready(Ok(None) | Err(_)) => {
-                    // The rest never goes out, and nothing may go out in its
-                    // place. The reset does nothing if the direction is over,
-                    // which is the usual reason.
-                    self.writer.reset(ErrorCode::H3_INTERNAL_ERROR);
+                    self.next = Next::Abandon;
                     return Poll::Ready(());
                 }
-            }
-        }
-        // The transport refuses either if a STOP_SENDING came before the
-        // header was whole, and has reset the stream itself then.
-        match self.next {
-            Next::Data => {}
-            Next::Fin { .. } => {
-                let _ = self.writer.finish();
-            }
-            Next::Reset(code) => {
-                let _ = self.writer.reset_stream_at(code, self.header.size());
             }
         }
         Poll::Ready(())

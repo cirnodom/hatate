@@ -10,15 +10,17 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use hatate_connection::{SharedConnection as _, quic::QuicLayer};
+use hatate_connection::{SharedConnection as _, SharedConnectionDriver, quic::QuicLayer};
 use hatate_connection_web_transport::{OpenError, StreamAccessError};
 use hatate_wire::error_code::ErrorCode;
-use hatate_wire_web_transport::WT_SESSION_GONE;
+use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
 use nitori_io::ReadChunkHostExt as _;
+use sakuya_var_int::VarInt;
 
 use super::{
-    BORROW, WOKEN,
+    BORROW, GONE, WOKEN,
     common::{EstablishedPair, poll},
+    quic::start,
     reset, wait,
 };
 
@@ -65,6 +67,52 @@ fn the_header_of_a_stream_wakes_its_reader_outside_the_connection() {
         let streams = pair.client_session.share();
         assert!(poll(pin!(streams.open_unidirectional())).is_ready());
         assert_eq!(WOKEN.get(), [1, 0, 0]);
+    }
+}
+
+/// How the application ends a stream before its header is whole.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    Finish,
+    Reset,
+    Drop,
+    /// The session ends.
+    Session,
+}
+
+#[test]
+fn what_follows_a_header_wakes_a_task_outside_the_connection() {
+    for ends in [Ends::Finish, Ends::Reset, Ends::Drop, Ends::Session] {
+        let pair = EstablishedPair::new();
+        let streams = pair.client_session.share();
+        pair.client.layer.limit_next_write(1);
+        let Poll::Ready(Ok(mut send)) = poll(pin!(streams.open_unidirectional())) else {
+            panic!("the peer allows the stream");
+        };
+        let peer = pair.server.layer.accept_unidirectional().unwrap();
+        let (mut reading, shared) = (peer.clone(), pair.client.shared.clone());
+        // The write of the header wakes it as well, as nothing but this layer
+        // does: it uses the connection at the end only.
+        start(
+            Box::pin(async move {
+                while let Ok(Some(_)) = reading.read_chunk_unpin(NonZeroUsize::MIN).await {}
+                shared.with(|_| ());
+            }),
+            true,
+        );
+        match ends {
+            Ends::Finish => send.finish().unwrap(),
+            Ends::Reset => send
+                .reset_at(StreamErrorCode::new(1), VarInt::ZERO)
+                .unwrap(),
+            Ends::Drop => drop(send),
+            Ends::Session => drop(pair.client_session),
+        }
+        peer.grant_write(2);
+        assert!(!GONE.get(), "{ends:?}: the header is not whole");
+        let mut driver = SharedConnectionDriver::new(pair.client.shared.clone());
+        assert!(poll(pin!(&mut driver)).is_pending());
+        assert!(GONE.get(), "{ends:?}: the stream ended");
     }
 }
 

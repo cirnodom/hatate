@@ -181,6 +181,9 @@ impl<S: WebTransportConnection> Begun<S> {
         let waits = heading
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending();
+        if let Some((mut writer, ending)) = heading.ending().filter(|_| !waits) {
+            ending.end(&mut writer);
+        }
         Ok(Self {
             writer,
             size,

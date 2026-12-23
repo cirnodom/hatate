@@ -4,16 +4,16 @@ use alloc::vec::Vec;
 
 use hatate_connection::{
     driver_declarations::Steps,
-    quic::{AbortReading, ResetStreamAt, SharedRead, SharedWrite, WtLayer},
+    quic::{AbortReading, SharedRead, SharedWrite, WtLayer},
 };
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use sakuya_var_int::VarInt;
 
-use super::{ActiveStreams, Sending};
+use super::{ActiveStreams, Sending, heading::Ending};
 use crate::arrivals::Arrived;
 
-/// The streams to stop and reset, which dropping it does. The QUIC layer may
+/// The streams to stop, finish and reset, which dropping it does. The QUIC layer may
 /// wake the tasks that wait on a stream from the very call that ends it, and
 /// their handles borrow the connection. Not stable.
 pub struct GivenUp<Y: WtLayer<R>, R>(Vec<Stream<Y, R>>);
@@ -21,10 +21,10 @@ pub struct GivenUp<Y: WtLayer<R>, R>(Vec<Stream<Y, R>>);
 enum Stream<Y: WtLayer<R>, R> {
     /// The session of the receiving end ended.
     Read(SharedRead<Y, R>),
-    /// The session of the sending end ended.
+    /// The session of the sending end ended, or the driver wrote its header.
     Write {
         end: SharedWrite<Y, R>,
-        header_len: VarInt,
+        ending: Ending,
     },
     /// The application did not take it, and does not get it any more.
     Arrived {
@@ -56,8 +56,13 @@ impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
         self.0.push(Stream::Read(end));
     }
 
+    /// Resets `end`, whose session ended.
     fn write(&mut self, end: SharedWrite<Y, R>, header_len: VarInt) {
-        self.0.push(Stream::Write { end, header_len });
+        self.end_write(end, Ending::Reset(WT_SESSION_GONE, header_len));
+    }
+
+    pub(super) fn end_write(&mut self, end: SharedWrite<Y, R>, ending: Ending) {
+        self.0.push(Stream::Write { end, ending });
     }
 
     fn arrived(&mut self, stream: Arrived<Y>, code: ErrorCode) {
@@ -70,10 +75,7 @@ impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
     fn drop(&mut self) {
         match self {
             Self::Read(end) => end.abort_reading(WT_SESSION_GONE),
-            // QUIC refuses it when the peer has acknowledged the end.
-            Self::Write { end, header_len } => {
-                drop(end.reset_stream_at(WT_SESSION_GONE, *header_len));
-            }
+            Self::Write { end, ending } => ending.end(end),
             Self::Arrived { stream, code } => {
                 if let Some(stream) = stream.take() {
                     stream.reject(*code);

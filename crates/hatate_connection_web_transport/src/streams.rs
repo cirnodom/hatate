@@ -241,8 +241,13 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             if let Some(Sending { end, .. }) = self.writes.get_mut(&id).and_then(Option::as_mut) {
                 end.wake(&mut self.wakes);
             }
+            // The end comes after this turn: the observer only waits for it.
             if let Some(observer) = heading.observer() {
                 self.detached.push(id, observer);
+            }
+            if let Some((writer, ending)) = heading.ending() {
+                self.given_up.end_write(writer, ending);
+                self.wakes.note_later();
             }
         });
         self.detached.poll(cx, |_, _| {});

@@ -85,7 +85,7 @@ fn task(pair: &EstablishedPair, waits: Waits) -> Task {
 }
 
 /// Has the task wait, whose waker runs it there and then, or drops it.
-fn start(task: Task, runs: bool) {
+pub(super) fn start(task: Task, runs: bool) {
     GONE.set(false);
     TASK.set(Some(task));
     run(Arc::new(Owner { runs }));
