@@ -36,6 +36,7 @@ pub(crate) mod given_up;
 mod heading;
 mod lend;
 use given_up::GivenUp;
+use heading::{Ending, ResetKind};
 pub(crate) mod opening;
 mod sending;
 mod shared;
@@ -98,7 +99,7 @@ impl<E> StreamError<E> {
 }
 
 pub use sending::{AwaitCommitError, Commitment, ResetError, Send};
-use sending::{SendPhase, WriteFailure, WriteFamily};
+use sending::{SendPhase, WriteFailure, WriteFamily, catch_up};
 pub use shared::SharedSession;
 
 // A data stream refers to its session without retaining the application's
@@ -153,12 +154,20 @@ impl<E> End<E> {
 struct Sending<W> {
     end: End<W>,
     header_len: VarInt,
-    /// The end asked for while the header was not whole, once the driver is
-    /// done with the header. The driver carries it out when nothing borrows
-    /// the connection. A write or a finish that comes before carries it out
-    /// itself, or it would get ahead of that end. It is not taken out when the
-    /// driver is first: once more does nothing.
-    ending: Option<heading::Ending>,
+    /// The transport took no more of the header. The stream is reset, or is
+    /// about to be, and nothing can keep the header in a reset.
+    refused: bool,
+}
+
+/// How far the header of a sending direction is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderState {
+    /// The driver has the rest of it.
+    Waits,
+    /// The transport took all of it, or there is none.
+    Whole,
+    /// The transport took no more of it.
+    Refused,
 }
 
 /// The session's copies of the live QUIC ends. A copy interrupts a
@@ -232,6 +241,24 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
         Some(sending)
     }
 
+    /// No task waits on the sending end of `stream` any more.
+    fn waits_no_more(&mut self, stream: StreamId) {
+        if let Some(Some(Sending { end, .. })) = self.writes.get_mut(&stream) {
+            end.waits_no_more(&mut self.wakes);
+        }
+    }
+
+    /// How far the header of `stream` is, whose writer the application holds.
+    fn header_state(&mut self, stream: StreamId) -> HeaderState {
+        if self.headings.get_mut(stream).is_some() {
+            return HeaderState::Waits;
+        }
+        match self.writes.get(&stream) {
+            Some(Some(Sending { refused: true, .. })) => HeaderState::Refused,
+            _ => HeaderState::Whole,
+        }
+    }
+
     /// Return the offending stream to the connection on a shared send
     /// failure. Otherwise poll only newly detached or notified writers.
     pub(crate) fn poll_connection(&mut self, cx: &mut Context<'_>) -> Option<StreamId> {
@@ -244,19 +271,21 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             self.driver = Some(cx.waker().clone())
         }
         self.headings.poll(cx, |id, heading| {
-            let ending = heading.ending();
+            let reset = heading.reset_kind();
             if let Some(sending) = self.writes.get_mut(&id).and_then(Option::as_mut) {
-                sending.ending = ending.as_ref().map(|(_, ending)| *ending);
+                sending.refused = reset == Some(ResetKind::Refused);
                 sending.end.wake(&mut self.wakes);
+            }
+            if reset == Some(ResetKind::Asked) {
+                // As for a reset that finds the header whole.
+                self.writes.remove(&id);
             }
             // The end comes after this turn: the observer only waits for it.
             if let Some(observer) = heading.observer() {
                 self.detached.push(id, observer);
             }
-            if let Some((writer, ending)) = ending {
-                self.given_up.end_write(writer, ending);
-                self.wakes.note_later();
-            }
+            self.given_up.headed(heading);
+            self.wakes.note_later();
         });
         self.detached.poll(cx, |_, _| {});
         None
@@ -415,7 +444,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             Some(Sending {
                 end: End::new(io.clone()),
                 header_len: head,
-                ending: None,
+                refused: false,
             }),
         );
         Send {
@@ -423,6 +452,7 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             io,
             head,
             phase: SendPhase::Open,
+            asked: None,
             awaited: false,
         }
     }

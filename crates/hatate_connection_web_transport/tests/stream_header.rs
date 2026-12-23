@@ -244,8 +244,46 @@ fn a_writer_that_is_dropped_after_its_reset_leaves_nothing_of_the_stream() {
     opened.send.reset_at(app_code(8), VarInt::ZERO).unwrap();
     opened.complete_header();
     opened.assert_reset(app_code(8).http_code());
+    // The session needs its handle no more.
+    assert_eq!(opened.peer.sending_handles(), 1);
     drop(opened.send);
     assert_eq!(opened.peer.sending_handles(), 0);
+}
+
+#[test]
+fn a_reset_before_the_header_lets_go_of_a_write_that_was_given_up() {
+    let mut opened = Opened::new(1);
+    let signal = Arc::new(Signal::default());
+    {
+        let mut write = pin!(Pin::new(&mut opened.send).write_all(b"data".as_slice(), ()));
+        assert!(signal.poll(write.as_mut()).is_pending());
+    }
+    opened.send.reset_at(app_code(8), VarInt::ZERO).unwrap();
+    assert_eq!(Arc::strong_count(&signal), 1);
+    opened.complete_header();
+    assert!(!signal.take());
+}
+
+#[test]
+fn a_wait_that_ends_with_the_session_leaves_no_waker_to_the_transport() {
+    for (taken, waited) in [(1, false), (3, false), (3, true)] {
+        let mut opened = Opened::new(taken);
+        opened.send.finish().unwrap();
+        let signal = Arc::new(Signal::default());
+        let mut commit = pin!(opened.send.all_data_committed());
+        if waited {
+            assert!(signal.poll(commit.as_mut()).is_pending());
+        }
+        pin!(opened.pair.client_session)
+            .abort(ErrorCode::H3_REQUEST_CANCELLED)
+            .unwrap();
+        signal.take();
+        assert!(matches!(
+            signal.poll(commit.as_mut()),
+            Poll::Ready(Err(AwaitCommitError::Ended { .. }))
+        ));
+        assert_eq!(Arc::strong_count(&signal), 1, "{taken} {waited}");
+    }
 }
 
 #[test]

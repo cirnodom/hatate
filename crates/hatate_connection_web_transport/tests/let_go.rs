@@ -5,6 +5,8 @@
 mod common;
 #[path = "let_go/connect.rs"]
 mod connect;
+#[path = "let_go/ending.rs"]
+mod ending;
 #[path = "let_go/opening.rs"]
 mod opening;
 #[path = "let_go/quic.rs"]

@@ -386,6 +386,45 @@ fn tasks_that_panic_leave_no_stream_of_the_session_open_and_no_task_waiting() {
 }
 
 #[test]
+fn a_task_that_panics_at_the_end_of_a_stream_leaves_it_ended() {
+    BORROW.set(None);
+    for resets in [false, true] {
+        let pair = EstablishedPair::new();
+        let streams = pair.client_session.share();
+        let Poll::Ready(Ok(mut stream)) = poll(pin!(streams.open_unidirectional())) else {
+            panic!("the peer allows the stream");
+        };
+        let mut peer = pair.server.layer.accept_unidirectional().unwrap();
+        assert_eq!(peer.read_available(), [0x40, 0x54, 0]);
+        let waker = Waker::from(Arc::new(Panicking::default()));
+        let cx = &mut Context::from_waker(&waker);
+        if resets {
+            stream.finish().unwrap();
+            assert!(pin!(stream.all_data_committed()).poll(cx).is_pending());
+        } else {
+            let read = pin!(peer.read_chunk_unpin(NonZeroUsize::MIN));
+            assert!(read.poll(cx).is_pending());
+        }
+        let code = StreamErrorCode::new(5);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            if resets {
+                drop(stream.reset_at(code, VarInt::ZERO));
+            } else {
+                drop(stream.finish());
+            }
+        }));
+        assert!(ended.is_err(), "the panic goes on to the caller");
+        // It waits for the acknowledgement of the end that it asked for.
+        assert!(poll(pin!(stream.all_data_committed())).is_pending());
+        drop(stream);
+        assert_eq!(peer.finished(), !resets);
+        assert_eq!(peer.reset_code(), resets.then(|| code.http_code()));
+        // The driver observes a FIN until the peer has acknowledged it.
+        assert_eq!(peer.sending_handles(), usize::from(!resets));
+    }
+}
+
+#[test]
 fn a_blocked_response_lets_go_of_a_waker_outside_the_connection() {
     let (client, server) = default_pair();
     settle(&client, &server);

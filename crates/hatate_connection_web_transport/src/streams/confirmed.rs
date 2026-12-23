@@ -174,9 +174,8 @@ impl<T: Duty> Duties<T> {
         fresh.chain(parked.into_values().map(|entry| entry.duty))
     }
 
-    /// Polls what is new or was notified. `done` gets each duty that is done
-    /// before it is dropped.
-    pub(super) fn poll(&mut self, cx: &Context<'_>, mut done: impl FnMut(StreamId, &mut T)) {
+    /// Polls what is new or was notified. `done` gets each duty that is done.
+    pub(super) fn poll(&mut self, cx: &Context<'_>, mut done: impl FnMut(StreamId, T)) {
         if self.parked.is_empty() && self.fresh.is_empty() {
             return;
         }
@@ -191,14 +190,13 @@ impl<T: Duty> Duties<T> {
                 head: AtomicU64::new(EMPTY),
                 outer: cx.waker().clone(),
             });
-            self.parked.retain(|&id, entry| {
+            let ready = self.parked.extract_if(.., |&id, entry| {
                 entry.mark = Mark::new(id, &current);
-                let waits = entry.still_pending();
-                if !waits {
-                    done(id, &mut entry.duty);
-                }
-                waits
+                !entry.still_pending()
             });
+            for (id, entry) in ready {
+                done(id, entry.duty);
+            }
             self.current = Some(current);
         } else {
             // Detach one batch before polling so an early wake never
@@ -218,8 +216,7 @@ impl<T: Duty> Duties<T> {
                 let entry = slot.get_mut();
                 top = entry.mark.link.swap(POLLING, SeqCst);
                 if !entry.still_pending() {
-                    done(id, &mut entry.duty);
-                    slot.remove();
+                    done(id, slot.remove().duty);
                 }
             }
         }
@@ -233,7 +230,7 @@ impl<T: Duty> Duties<T> {
             if entry.still_pending() {
                 self.parked.insert(id, entry);
             } else {
-                done(id, &mut entry.duty);
+                done(id, entry.duty);
             }
         }
         if self.parked.is_empty() {

@@ -124,16 +124,17 @@ impl<S: WebTransportConnection> SessionAddress<S> {
         let Begun {
             mut writer,
             size,
-            rest,
+            header,
+            // Dropped outside the connection, if it has ended.
+            mut rest,
         } = begun;
-        let whole = rest.is_none();
         let kept = lend_sessions(&self.connection, |loan| {
             let ConnectionLoan::Live(list_pat![sessions, _, _]) = loan else {
                 return None;
             };
             let live = sessions.state(self.session) != SessionState::Rejected;
             let book = &mut sessions.streams;
-            if let Some(mut heading) = rest {
+            if let Some(mut heading) = rest.take() {
                 if !live {
                     heading.reset(WT_SESSION_GONE);
                 }
@@ -141,10 +142,13 @@ impl<S: WebTransportConnection> SessionAddress<S> {
             }
             live.then(|| {
                 let send = self.send(book, writer.clone(), size);
+                if let Some(Some(sending)) = book.live.writes.get_mut(&writer.stream_id()) {
+                    sending.refused = header == HeaderState::Refused;
+                }
                 keep(book, send)
             })
         });
-        if kept.is_none() && whole {
+        if kept.is_none() && header == HeaderState::Whole {
             let _ = writer.reset_stream_at(WT_SESSION_GONE, size);
         }
         kept.ok_or(StreamAccessError::Ended {
@@ -153,12 +157,37 @@ impl<S: WebTransportConnection> SessionAddress<S> {
     }
 }
 
+/// Resets a new sending direction when it is dropped, for a header that the
+/// transport refuses or that wakes a task which panics.
+struct Unwritten<W: ResetStreamAt>(Option<W>);
+
+impl<W: ResetStreamAt> Drop for Unwritten<W> {
+    fn drop(&mut self) {
+        if let Some(mut writer) = self.0.take() {
+            Ending::Abandon.end(&mut writer);
+        }
+    }
+}
+
+/// Stops a new receiving direction with this code when it is dropped, unless
+/// the session took it.
+struct Untaken<R: ReceiveStream>(Option<R>, ErrorCode);
+
+impl<R: ReceiveStream> Drop for Untaken<R> {
+    fn drop(&mut self) {
+        if let Some(mut receive) = self.0.take() {
+            receive.stop_sending(self.1);
+        }
+    }
+}
+
 /// A new sending direction, of whose header the transport took what it had
 /// room for.
 struct Begun<S: WebTransportConnection> {
     writer: Writer<S>,
     size: VarInt,
-    /// The header, if a part of it is left.
+    header: HeaderState,
+    /// The header, if it waits.
     rest: Option<Heading<Writer<S>, Options<S>>>,
 }
 
@@ -176,17 +205,26 @@ impl<S: WebTransportConnection> Begun<S> {
             return Err(source);
         }
         let writer = writer.into_shared();
+        let mut unwritten = Unwritten(Some(writer.clone()));
         let mut heading = Heading::new(writer.clone(), header, options);
         // The driver polls it again, with a waker of its own.
         let waits = heading
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending();
-        if let Some((mut writer, ending)) = heading.ending().filter(|_| !waits) {
-            ending.end(&mut writer);
+        let header = if waits {
+            HeaderState::Waits
+        } else if heading.reset_kind().is_some() {
+            HeaderState::Refused
+        } else {
+            HeaderState::Whole
+        };
+        if header != HeaderState::Refused {
+            unwritten.0 = None;
         }
         Ok(Self {
             writer,
             size,
+            header,
             rest: waits.then_some(heading),
         })
     }
@@ -285,27 +323,20 @@ impl<S: WebTransportConnection> SessionAddress<S> {
                 core::pin::pin!(layer.open_bidirectional()),
             )
             .await?;
-        let BidirectionalStream { mut receive, send } =
+        let BidirectionalStream { receive, send } =
             hatate_connection::protocol::take_bidirectional(pair)
                 .map_err(|source| OpenError::Shared { source })?;
-        let begun = match Begun::<S>::new(send, header, options) {
-            Ok(begun) => begun,
-            Err(source) => {
-                receive.stop_sending(ErrorCode::H3_INTERNAL_ERROR);
-                return Err(OpenError::Prefix { source });
-            }
-        };
-        let mut receive = Some(receive);
+        let mut receive = Untaken(Some(receive), ErrorCode::H3_INTERNAL_ERROR);
+        let begun = Begun::<S>::new(send, header, options)
+            .map_err(|source| OpenError::Prefix { source })?;
+        receive.1 = WT_SESSION_GONE;
         let kept = self.keep(begun, |b, send| {
-            let receive = receive.take()?;
+            let receive = receive.0.take()?;
             Some(BidirectionalStream {
                 receive: self.receive(b, receive, None),
                 send,
             })
         });
-        if let Some(mut receive) = receive {
-            receive.stop_sending(WT_SESSION_GONE);
-        }
         kept?.ok_or_else(|| {
             StreamAccessError::Ended {
                 source: StreamsEndedError,

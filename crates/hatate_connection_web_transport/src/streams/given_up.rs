@@ -4,13 +4,16 @@ use alloc::vec::Vec;
 
 use hatate_connection::{
     driver_declarations::Steps,
-    quic::{AbortReading, SharedRead, SharedWrite, WtLayer},
+    quic::{AbortReading, PrefixOptions, SharedRead, SharedWrite, WtLayer},
 };
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use sakuya_var_int::VarInt;
 
-use super::{ActiveStreams, Sending, heading::Ending};
+use super::{
+    ActiveStreams, Sending,
+    heading::{Ending, Heading},
+};
 use crate::arrivals::Arrived;
 
 /// The streams to stop, finish and reset, which dropping it does. The QUIC layer may
@@ -21,11 +24,14 @@ pub struct GivenUp<Y: WtLayer<R>, R>(Vec<Stream<Y, R>>);
 enum Stream<Y: WtLayer<R>, R> {
     /// The session of the receiving end ended.
     Read(SharedRead<Y, R>),
-    /// The session of the sending end ended, or the driver wrote its header.
+    /// The session of the sending end ended. The header has this size.
     Write {
         end: SharedWrite<Y, R>,
-        ending: Ending,
+        header_len: VarInt,
     },
+    /// The driver is done with the header. The options of the header can run
+    /// code of the QUIC layer when they are dropped.
+    Headed(Heading<SharedWrite<Y, R>, PrefixOptions<Y>>),
     /// The application did not take it, and does not get it any more.
     Arrived {
         stream: Option<Arrived<Y>>,
@@ -58,11 +64,12 @@ impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
 
     /// Resets `end`, whose session ended.
     fn write(&mut self, end: SharedWrite<Y, R>, header_len: VarInt) {
-        self.end_write(end, Ending::Reset(WT_SESSION_GONE, header_len));
+        self.0.push(Stream::Write { end, header_len });
     }
 
-    pub(super) fn end_write(&mut self, end: SharedWrite<Y, R>, ending: Ending) {
-        self.0.push(Stream::Write { end, ending });
+    /// Ends the stream of `heading` as asked for.
+    pub(super) fn headed(&mut self, heading: Heading<SharedWrite<Y, R>, PrefixOptions<Y>>) {
+        self.0.push(Stream::Headed(heading));
     }
 
     fn arrived(&mut self, stream: Arrived<Y>, code: ErrorCode) {
@@ -75,7 +82,10 @@ impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
     fn drop(&mut self) {
         match self {
             Self::Read(end) => end.abort_reading(WT_SESSION_GONE),
-            Self::Write { end, ending } => ending.end(end),
+            Self::Write { end, header_len } => {
+                Ending::Reset(WT_SESSION_GONE, *header_len).end(end);
+            }
+            Self::Headed(heading) => heading.end(),
             Self::Arrived { stream, code } => {
                 if let Some(stream) = stream.take() {
                     stream.reject(*code);
@@ -115,13 +125,13 @@ impl<Y: WtLayer<R>, R> ActiveStreams<Y, R> {
             let Some(Sending {
                 mut end,
                 header_len: head,
-                ..
+                refused,
             }) = sending
             else {
                 continue;
             };
             end.wake(&mut self.wakes);
-            if self.headings.get_mut(id).is_none() {
+            if !refused && self.headings.get_mut(id).is_none() {
                 self.given_up.write(end.quic, head);
             }
         }

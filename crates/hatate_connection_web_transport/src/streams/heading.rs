@@ -55,7 +55,7 @@ pub(super) enum Ending {
 impl Ending {
     /// The transport refuses the first two if the peer has acknowledged an end,
     /// or if a STOP_SENDING came before the header was whole, and it has reset
-    /// the stream itself.
+    /// the stream itself. Once more does nothing.
     pub(super) fn end<W: ResetStreamAt>(self, writer: &mut W) {
         match self {
             Self::Finish => drop(writer.finish()),
@@ -79,6 +79,15 @@ enum Next {
     Reset(ErrorCode),
     /// The transport took no more of the header.
     Abandon,
+}
+
+/// Why a header is followed by a reset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResetKind {
+    /// The application or the end of the session asked for it.
+    Asked,
+    /// The transport took no more of the header.
+    Refused,
 }
 
 /// A header that the transport did not take whole at once.
@@ -114,6 +123,15 @@ impl<W, O> Heading<W, O> {
         self.next = Next::Reset(code);
     }
 
+    /// Whether the header is followed by a reset, and by which.
+    pub(super) fn reset_kind(&self) -> Option<ResetKind> {
+        match self.next {
+            Next::Data | Next::Fin { .. } => None,
+            Next::Reset(_) => Some(ResetKind::Asked),
+            Next::Abandon => Some(ResetKind::Refused),
+        }
+    }
+
     /// The application no longer holds the writer.
     pub(super) fn let_go(&mut self) {
         match &mut self.next {
@@ -124,16 +142,16 @@ impl<W, O> Heading<W, O> {
     }
 }
 
-impl<W: ResetStreamAt + Clone, O> Heading<W, O> {
-    /// The writer, and how to end it, once the header is done.
-    pub(super) fn ending(&self) -> Option<(W, Ending)> {
+impl<W: ResetStreamAt, O> Heading<W, O> {
+    /// Ends the stream as asked for, once the header is done.
+    pub(super) fn end(&mut self) {
         let ending = match self.next {
-            Next::Data => return None,
+            Next::Data => return,
             Next::Fin { .. } => Ending::Finish,
             Next::Reset(code) => Ending::Reset(code, self.header.size()),
             Next::Abandon => Ending::Abandon,
         };
-        Some((self.writer.clone(), ending))
+        ending.end(&mut self.writer);
     }
 }
 
@@ -151,7 +169,7 @@ where
     W: ResetStreamAt<Family: Write<O>>,
 {
     /// Writes the rest of the header. What follows it is the caller's to do
-    /// ([`ending`](Self::ending)). If the transport takes no more, that is a
+    /// ([`end`](Self::end)). If the transport takes no more, that is a
     /// reset: the operations of the application then find out why from the
     /// transport.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {

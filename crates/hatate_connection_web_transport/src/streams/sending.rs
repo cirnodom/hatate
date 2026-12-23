@@ -1,5 +1,7 @@
 //! The application's end of a sending direction: writing, ending it and
 //! waiting for the end to be acknowledged.
+use core::mem;
+
 use super::*;
 
 /// Why a reliable reset could not be requested.
@@ -108,8 +110,36 @@ pub struct Send<S: WebTransportConnection> {
     pub(super) io: Writer<S>,
     pub(super) head: VarInt,
     pub(super) phase: SendPhase,
+    /// The end asked for while the header was not whole.
+    pub(super) asked: Option<Ending>,
     /// Whether the layer can have the waker of a wait for the acknowledgement.
     pub(super) awaited: bool,
+}
+
+/// The result of a wait for the acknowledgement, without a waker for the layer
+/// to keep. It drops the one it has. Not inside the connection, for that.
+fn without_waker<W: Committed>(writer: &mut W) -> Poll<Result<quic::CommittedEnd, W::Error>> {
+    writer.poll_committed(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Has an operation of the application go after the end of the stream that
+/// follows its header. Once the header is done, the driver ends the stream when
+/// nothing borrows the connection. An operation can come before that, and then
+/// ends the stream itself. Not inside the connection: the layer can wake a task
+/// at once.
+pub(super) fn catch_up<W: ResetStreamAt>(
+    header: HeaderState,
+    asked: &mut Option<Ending>,
+    writer: &mut W,
+) {
+    let ending = match header {
+        HeaderState::Waits => return,
+        HeaderState::Whole => asked.take(),
+        HeaderState::Refused => Some(Ending::Abandon),
+    };
+    if let Some(ending) = ending {
+        ending.end(writer);
+    }
 }
 
 impl<S: WebTransportConnection> Unpin for Send<S> {}
@@ -144,9 +174,10 @@ impl<S: WebTransportConnection> Send<S> {
             // The driver ends a direction whose header is not whole after it,
             // and wakes this task then. The transport has nothing to confirm
             // before.
-            let after_header = self.streams.on(|b| {
-                if b.live.headings.get_mut(id).is_none() {
-                    return false;
+            let header = self.streams.on(|b| {
+                let header = b.live.header_state(id);
+                if header != HeaderState::Waits {
+                    return header;
                 }
                 if let Some(Sending { end, .. }) =
                     b.live.writes.get_mut(&id).and_then(Option::as_mut)
@@ -154,15 +185,21 @@ impl<S: WebTransportConnection> Send<S> {
                     let _ = end.observe(cx, Poll::<()>::Pending, &mut b.live.wakes);
                     waiting.key.arm();
                 }
-                true
+                header
             });
             // Outside the connection: a waker can be dropped at once.
-            let status = match after_header {
-                Ok(true) => return Poll::Pending,
-                // The result of a session that ended may be there already.
-                Ok(false) | Err(_) => self.io.poll_committed(cx),
+            let status = match header {
+                Ok(HeaderState::Waits) => return Poll::Pending,
+                Ok(header) => {
+                    catch_up(header, &mut self.asked, &mut self.io);
+                    self.io.poll_committed(cx)
+                }
+                // The result of a session that ended may be there already. If
+                // not, this ends all the same, and the transport must not wake
+                // the task later.
+                Err(_) => without_waker(&mut self.io),
             };
-            self.awaited = status.is_pending();
+            self.awaited = header.is_ok() && status.is_pending();
             let ready = if status.is_ready() {
                 Poll::Ready(())
             } else {
@@ -189,7 +226,13 @@ impl<S: WebTransportConnection> Send<S> {
                 // Retain a completed result if the session ended before the
                 // task got scheduled. A different end cannot confirm a FIN.
                 (Poll::Ready(Ok(observed)), _) => Poll::Ready(Ok(observed)),
-                (_, Err(source)) => Poll::Ready(Err(AwaitCommitError::Ended { source })),
+                (_, Err(source)) => {
+                    if mem::take(&mut self.awaited) {
+                        // The session ended just now.
+                        let _ = without_waker(&mut self.io);
+                    }
+                    Poll::Ready(Err(AwaitCommitError::Ended { source }))
+                }
                 (Poll::Ready(Err(source)), Ok(())) => {
                     Poll::Ready(Err(AwaitCommitError::Stream { source }))
                 }
@@ -229,40 +272,33 @@ impl<S: WebTransportConnection> Send<S> {
     /// [`StreamError`] if the session ended or the stream could not finish.
     pub fn finish(&mut self) -> Result<(), StreamError<quic::SendError<Layer<S>>>> {
         let id = self.id();
-        let after_header = self.streams.on(|b| {
-            let Some(heading) = b.live.headings.get_mut(id) else {
-                return false;
-            };
-            heading.finish();
-            if self.phase == SendPhase::Open
-                && let Some(Sending { end, .. }) =
-                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
-            {
-                end.waits_no_more(&mut b.live.wakes);
+        let header = self.streams.on(|b| {
+            if let Some(heading) = b.live.headings.get_mut(id) {
+                heading.finish();
+                if self.phase == SendPhase::Open {
+                    b.live.waits_no_more(id);
+                }
             }
-            true
+            b.live.header_state(id)
         })?;
-        if after_header {
+        if header == HeaderState::Waits {
             if self.phase == SendPhase::Open {
                 self.phase = SendPhase::Finished;
+                self.asked = Some(Ending::Finish);
             }
             return Ok(());
         }
-        let ending = self.streams.on(|b| {
-            let sending = b.live.writes.get_mut(&id).and_then(Option::as_mut);
-            sending.and_then(|sending| sending.ending.take())
-        })?;
-        // Outside the connection: the layer can wake a task at once.
-        if let Some(ending) = ending {
-            ending.end(&mut self.io);
-        }
+        // Outside the connection: the layer can wake a task at once. If that
+        // task panics, the stream has ended all the same.
+        catch_up(header, &mut self.asked, &mut self.io);
+        let before = mem::replace(&mut self.phase, SendPhase::Finished);
         let finished = self.io.finish();
+        if finished.is_err() {
+            self.phase = before;
+        }
         let live = self.streams.on(|b| {
-            if finished.is_ok()
-                && let Some(Sending { end, .. }) =
-                    b.live.writes.get_mut(&id).and_then(Option::as_mut)
-            {
-                end.waits_no_more(&mut b.live.wakes);
+            if finished.is_ok() {
+                b.live.waits_no_more(id);
             }
         });
         if let Err(source) = finished {
@@ -270,7 +306,6 @@ impl<S: WebTransportConnection> Send<S> {
             live?;
             return Err(StreamError::classify(source, Layer::<S>::stop_code));
         }
-        self.phase = SendPhase::Finished;
         Ok(())
     }
     /// Reset with this application code while retaining the first
@@ -292,22 +327,28 @@ impl<S: WebTransportConnection> Send<S> {
         let reliable =
             VarInt::new(self.head.get() + offset.get()).map_err(|_| ResetError::Offset)?;
         let id = self.id();
-        let after_header = self.streams.on(|b| {
-            let Some(heading) = b.live.headings.get_mut(id) else {
-                return Ok(false);
-            };
-            if offset > VarInt::ZERO {
-                return Err(ResetError::Unwritten);
+        let header = self.streams.on(|b| {
+            if let Some(heading) = b.live.headings.get_mut(id) {
+                if offset > VarInt::ZERO {
+                    return Err(ResetError::Unwritten);
+                }
+                heading.reset(code.http_code());
+                b.live.waits_no_more(id);
             }
-            heading.reset(code.http_code());
-            Ok(true)
+            Ok(b.live.header_state(id))
         })??;
-        if after_header {
+        if header == HeaderState::Waits {
             self.phase = SendPhase::Reset;
+            self.asked = Some(Ending::Reset(code.http_code(), reliable));
             return Ok(());
         }
-        // Outside the connection: the layer can wake a task at once.
+        // As for a finish.
+        catch_up(header, &mut self.asked, &mut self.io);
+        let before = mem::replace(&mut self.phase, SendPhase::Reset);
         let reset = self.io.reset_stream_at(code.http_code(), reliable);
+        if reset.is_err() {
+            self.phase = before;
+        }
         let live = self.streams.on(|b| {
             if reset.is_ok() {
                 b.live.remove_write(id);
@@ -318,7 +359,6 @@ impl<S: WebTransportConnection> Send<S> {
             live?;
             return Err(ResetError::Stream { source });
         }
-        self.phase = SendPhase::Reset;
         Ok(())
     }
 }
@@ -351,61 +391,47 @@ where
     }
 }
 
+/// The driver is behind this in ending a stream whose header was not whole, and
+/// ends it as asked for before.
 impl<S: WebTransportConnection> Drop for Send<S> {
     fn drop(&mut self) {
-        let id = self.id();
-        let after_header = self.streams.on(|b| {
-            let Some(heading) = b.live.headings.get_mut(id) else {
-                return false;
-            };
-            heading.let_go();
-            b.live.remove_write(id);
-            true
-        });
-        if !matches!(after_header, Ok(false)) {
-            // The driver does the rest, or the end of the session did.
-            return;
+        if self.awaited {
+            // Has the layer drop the waker now. It would else wake a task that
+            // waits no more, or drop it when the driver takes over, inside the
+            // connection.
+            let _ = without_waker(&mut self.io);
         }
-        match self.phase {
-            SendPhase::Open => {
-                // A STOP can have caused QUIC to reset already, including
-                // with a different code. Either way the app has let go.
-                if let Ok(Some(Sending {
-                    mut end,
-                    header_len: head,
-                    ..
-                })) = self.streams.on(|b| b.live.remove_write(id))
-                {
-                    let _ = end
-                        .quic
-                        .reset_stream_at(StreamErrorCode::new(0).http_code(), head);
-                }
+        let id = self.id();
+        let sending = self.streams.on(|b| {
+            if let Some(heading) = b.live.headings.get_mut(id) {
+                heading.let_go();
+                b.live.remove_write(id);
+                return None;
             }
-            SendPhase::Finished => {
-                if self.awaited {
-                    // Has the layer drop the waker now. It would do so when
-                    // the driver takes over, inside the connection.
-                    let noop = &mut Context::from_waker(Waker::noop());
-                    let _ = self.io.poll_committed(noop);
-                }
-                let _ = self.streams.on(|b| {
-                    if let Some(Sending {
-                        end,
-                        header_len: head,
-                        ..
-                    }) = b.live.remove_write(id)
-                    {
-                        b.live
-                            .detached
-                            .push(id, confirmed::Observer::new(end.quic, head));
-                        b.live.wake_driver();
-                    }
-                });
+            // It is still there after a reset whose task panicked.
+            let sending = b.live.remove_write(id)?;
+            if sending.refused || self.phase == SendPhase::Reset {
+                return None;
             }
-            SendPhase::Reset => {
-                // It is still there if the driver reset it after its header.
-                let _ = self.streams.on(|b| drop(b.live.remove_write(id)));
+            if self.phase == SendPhase::Open {
+                return Some(sending);
             }
+            let observer = confirmed::Observer::new(sending.end.quic, sending.header_len);
+            b.live.detached.push(id, observer);
+            b.live.wake_driver();
+            None
+        });
+        if let Ok(Some(Sending {
+            mut end,
+            header_len: head,
+            ..
+        })) = sending
+        {
+            // A STOP can have caused QUIC to reset already, including
+            // with a different code. Either way the app has let go.
+            let _ = end
+                .quic
+                .reset_stream_at(StreamErrorCode::new(0).http_code(), head);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! A stream header that the transport takes none of for now: what it then
 //! refuses for good, and what the end of the session asks of it.
 use super::super::*;
+use hatate_connection::SharedConnectionDriver;
 use hatate_connection_web_transport::Send;
 use hatate_wire_web_transport::{StreamErrorCode, WT_SESSION_GONE};
 use nitori_io::calls::WriteAllHostExt as _;
@@ -56,17 +57,29 @@ struct Stalled {
     peer: MemoryReceiveStream,
 }
 
+/// An established session.
+fn established() -> Rig {
+    let mut rig = Rig::declared();
+    rig.window.borrow_mut().remaining = SUCCESS.len();
+    complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
+    while rig.peer.accept_unidirectional().is_some() {}
+    rig
+}
+
+/// Opens a stream whose transport takes nothing of the header for now.
+fn stalled(rig: &Rig) -> (Rc<RefCell<Script>>, Send<Shared>, MemoryReceiveStream) {
+    let script = Rc::new(RefCell::new(Script::default()));
+    rig.window.borrow_mut().opened.script = Some(script.clone());
+    let send = complete(&rig.driver, rig.session.share().open_unidirectional()).unwrap();
+    let peer = rig.peer.accept_unidirectional().unwrap();
+    assert!(script.borrow().waiting.is_some());
+    (script, send, peer)
+}
+
 impl Stalled {
     fn new() -> Self {
-        let mut rig = Rig::declared();
-        rig.window.borrow_mut().remaining = SUCCESS.len();
-        complete(&rig.driver, rig.session.write_response(response(200))).unwrap();
-        while rig.peer.accept_unidirectional().is_some() {}
-        let script = Rc::new(RefCell::new(Script::default()));
-        rig.window.borrow_mut().opened.script = Some(script.clone());
-        let send = complete(&rig.driver, rig.session.share().open_unidirectional()).unwrap();
-        let peer = rig.peer.accept_unidirectional().unwrap();
-        assert!(script.borrow().waiting.is_some());
+        let rig = established();
+        let (script, send, peer) = stalled(&rig);
         Self {
             rig,
             script,
@@ -76,14 +89,19 @@ impl Stalled {
     }
 }
 
-/// The transport goes on with the header.
-fn go_on(script: &RefCell<Script>, driver: &Shared, then: Then) {
+/// The transport can go on with the header.
+fn wake(script: &RefCell<Script>, then: Then) {
     let waker = {
         let mut script = script.borrow_mut();
         script.then = then;
         script.waiting.take().expect("the header is waiting")
     };
     waker.wake();
+}
+
+/// The transport goes on with the header.
+fn go_on(script: &RefCell<Script>, driver: &Shared, then: Then) {
+    wake(script, then);
     assert!(poll(Pin::new(&mut *driver.borrow_mut())).is_pending());
 }
 
@@ -121,8 +139,164 @@ fn a_header_that_the_transport_refuses_for_good_resets_the_stream() {
                 Poll::Ready(Err(_))
             ));
             assert!(peer.read_available().is_empty());
+            // Nor is a reset asked for that keeps the header.
+            drop(stalled.send);
+            assert_eq!(stalled.script.borrow().resets, []);
+            assert_eq!(peer.sending_handles(), 0);
             assert_eq!(stalled.rig.peer.closed(), None);
         }
+    }
+}
+
+#[test]
+fn a_header_that_the_transport_refuses_at_once_is_never_kept_in_a_reset() {
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        /// The session, inside the write of the header.
+        Meanwhile,
+        /// The session, later.
+        Session,
+        LetGo,
+    }
+    for then in [Then::TakesNothing, Then::Fails] {
+        for ends in [Ends::Meanwhile, Ends::Session, Ends::LetGo] {
+            let rig = established();
+            let streams = rig.session.share();
+            let running = rig.session.start::<RefCellSynchronization>().unwrap();
+            let mut running = Some(running.driver);
+            let script = Rc::new(RefCell::new(Script {
+                then,
+                ..Script::default()
+            }));
+            rig.window.borrow_mut().opened.script = Some(script.clone());
+            if let Ends::Meanwhile = ends {
+                let running = running.take();
+                script.borrow_mut().during = Some(Box::new(move || drop(running)));
+            }
+            let opened = complete(&rig.driver, streams.open_unidirectional());
+            let peer = rig.peer.accept_unidirectional().unwrap();
+            assert_eq!(peer.reset_code(), Some(ErrorCode::H3_INTERNAL_ERROR));
+            match ends {
+                Ends::Meanwhile => assert!(opened.is_err()),
+                Ends::Session => {
+                    let send = opened.unwrap();
+                    drop(running);
+                    drop(send);
+                }
+                Ends::LetGo => drop(opened.unwrap()),
+            }
+            assert_eq!(script.borrow().resets, [], "{then:?} {ends:?}");
+            assert_eq!(peer.sending_handles(), 0);
+        }
+    }
+}
+
+thread_local! {
+    static WOKEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Does once what [`WOKEN`] has, when it is woken.
+struct Does;
+
+impl std::task::Wake for Does {
+    fn wake(self: std::sync::Arc<Self>) {
+        if let Some(what) = WOKEN.take() {
+            what();
+        }
+    }
+}
+
+#[test]
+fn a_reset_after_a_header_that_was_refused_does_not_go_before_the_end_of_the_stream() {
+    let rig = established();
+    let (first_script, mut first, mut first_peer) = stalled(&rig);
+    let (script, mut send, peer) = stalled(&rig);
+    first
+        .reset_at(StreamErrorCode::new(1), VarInt::ZERO)
+        .unwrap();
+    // The end of the first stream wakes a task that resets the second.
+    let result = Rc::new(RefCell::new(None));
+    let what = {
+        let (result, peer) = (result.clone(), peer.clone());
+        move || {
+            assert_eq!(peer.reset_code(), None);
+            let reset = send.reset_at(StreamErrorCode::new(9), VarInt::ZERO);
+            *result.borrow_mut() = Some(reset.is_err());
+            assert_eq!(peer.reset_code(), Some(ErrorCode::H3_INTERNAL_ERROR));
+        }
+    };
+    let waker = Waker::from(std::sync::Arc::new(Does));
+    let mut driver = pin!(SharedConnectionDriver::new(rig.driver.clone()));
+    // The header of the first is whole before that of the second is refused.
+    wake(&script, Then::TakesNothing);
+    wake(&first_script, Then::Writes);
+    // The rest of the header wakes the reader of the first as well, while the
+    // driver has the connection. It reads on.
+    let again = waker.clone();
+    let mut read = Box::pin(async move {
+        use nitori_io::ReadChunkHostExt as _;
+        while let Ok(Some(_)) = first_peer
+            .read_chunk_unpin(std::num::NonZeroUsize::MIN)
+            .await
+        {}
+    });
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    WOKEN.set(Some(Box::new(move || {
+        WOKEN.set(Some(Box::new(what)));
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(&again))
+                .is_pending()
+        );
+    })));
+    assert!(poll(driver.as_mut()).is_pending());
+    assert_eq!(result.take(), Some(true));
+}
+
+#[test]
+fn the_options_of_a_header_are_dropped_outside_the_connection() {
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Written,
+        Refused,
+        /// The connection, inside the first write of the header.
+        Connection,
+    }
+    for ends in [Ends::Written, Ends::Refused, Ends::Connection] {
+        let rig = established();
+        let streams = rig.session.share();
+        let mut driver = Some(Box::pin(SharedConnectionDriver::new(rig.driver.clone())));
+        let script = Rc::new(RefCell::new(Script::default()));
+        rig.window.borrow_mut().opened.script = Some(script.clone());
+        if let Ends::Connection = ends {
+            let driver = driver.take();
+            script.borrow_mut().during = Some(Box::new(move || drop(driver)));
+        }
+        let dropped = Rc::new(RefCell::new(false));
+        let options = {
+            let (dropped, shared) = (dropped.clone(), rig.driver.clone());
+            OnDrop(Some(Box::new(move || {
+                *dropped.borrow_mut() = shared.try_borrow_mut().is_ok();
+            })))
+        };
+        let opened = poll(pin!(streams.open_unidirectional_with(options)));
+        let Poll::Ready(opened) = opened else {
+            panic!("only stream credit delays an open")
+        };
+        match ends {
+            Ends::Written => wake(&script, Then::Writes),
+            Ends::Refused => wake(&script, Then::TakesNothing),
+            Ends::Connection => assert!(opened.is_err()),
+        }
+        if let Some(driver) = &mut driver {
+            assert!(!*dropped.borrow());
+            assert!(poll(driver.as_mut()).is_pending());
+        }
+        assert!(*dropped.borrow(), "{ends:?}");
     }
 }
 

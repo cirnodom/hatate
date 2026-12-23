@@ -134,12 +134,14 @@ impl<S: WebTransportConnection> Writing<'_, S> {
         if let Some(Sending {
             mut end,
             header_len: head,
-            ..
+            refused,
         }) = self.end.take()
         {
             // The session ended while this direction was lent. QUIC has
             // decided what the fill kept and released the writable region.
-            let _ = end.quic.reset_stream_at(WT_SESSION_GONE, head);
+            if !refused {
+                let _ = end.quic.reset_stream_at(WT_SESSION_GONE, head);
+            }
             false
         } else {
             true
@@ -164,25 +166,25 @@ impl<S: WebTransportConnection> Send<S> {
     {
         let stream = self.id();
         let held = self.streams.on(|b| {
-            let heading = b.live.headings.get_mut(stream).is_some();
+            let header = b.live.header_state(stream);
             let Some(slot) = b.live.writes.get_mut(&stream) else {
-                return Poll::Ready(None);
+                return Poll::Ready((header, None));
             };
             // Nothing is written before the header. An empty write writes
             // nothing, so it goes on at once, and without the copy of the
             // session: if the session ends meanwhile, that copy must not be
             // reset before the header is whole.
-            if heading {
+            if header == HeaderState::Waits {
                 if empty {
-                    return Poll::Ready(None);
+                    return Poll::Ready((header, None));
                 }
                 if let Some(Sending { end, .. }) = slot {
                     return end.observe(cx, Poll::Pending, &mut b.live.wakes);
                 }
             }
-            Poll::Ready(slot.take())
+            Poll::Ready((header, slot.take()))
         });
-        let held = match held {
+        let (header, held) = match held {
             Ok(Poll::Ready(held)) => held,
             Ok(Poll::Pending) => return Poll::Pending,
             Err(source) => return Poll::Ready(Err(StreamError::Ended { source })),
@@ -193,9 +195,7 @@ impl<S: WebTransportConnection> Send<S> {
             end: held,
         };
         // Outside the connection: the layer can wake a task at once.
-        if let Some(ending) = lent.end.as_mut().and_then(|held| held.ending.take()) {
-            ending.end(&mut self.io);
-        }
+        catch_up(header, &mut self.asked, &mut self.io);
         let result = operation(&mut self.io, cx);
         let result = match &mut lent.end {
             Some(Sending { end, .. }) => end.observe(cx, result, &mut Wakes::default()),

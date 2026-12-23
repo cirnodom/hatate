@@ -18,7 +18,7 @@ pub(crate) struct Held {
 }
 
 impl RequirePrefix for LimitedSend {
-    type PrefixOptions = ();
+    type PrefixOptions = OnDrop;
     type PrefixError = <MemorySendStream as RequirePrefix>::PrefixError;
     fn require_prefix(&mut self, end: sakuya_var_int::VarInt) -> Result<(), Self::PrefixError> {
         self.inner.require_prefix(end)

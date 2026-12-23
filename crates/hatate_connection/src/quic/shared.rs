@@ -148,7 +148,9 @@ pub trait StreamCredit: QuicLayer {
 /// of a direction that was not ended, reset it with the whole prefix as the
 /// reliable size. A STOP_SENDING that arrives before is answered by the write
 /// that completes the prefix, with the code of the first one. Until then the
-/// direction stays open and takes writes as if it had not arrived.
+/// direction stays open and takes writes as if it had not arrived. No byte
+/// follows the prefix then, so that reset gives nothing back that a write on
+/// another stream waits for, and the write wakes no such task.
 ///
 /// What the holder asks for is done as asked: [`reset`](SendStream::reset)
 /// keeps no prefix, and

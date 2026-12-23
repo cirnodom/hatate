@@ -57,6 +57,35 @@ struct LimitedSend {
 
 family_receiver!(impl [] for LimitedSend);
 
+/// Options of a stream header, which run something when they are dropped.
+#[derive(Default)]
+struct OnDrop(Option<Box<dyn FnOnce()>>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            run();
+        }
+    }
+}
+
+impl Write<OnDrop> for LimitedSend {
+    type Error = MemoryWriteError;
+    type Report = ();
+
+    fn poll_write<'v, B: Buf + ?Sized>(
+        host: Pin<&mut Self::ReceiverView<'v>>,
+        cx: &mut Context<'_>,
+        input: &mut B,
+        _options: &OnDrop,
+    ) -> Poll<Result<Option<WriteSegment<()>>, Self::Error>>
+    where
+        Self: 'v,
+    {
+        <Self as Write<()>>::poll_write(host, cx, input, &())
+    }
+}
+
 impl Write<()> for LimitedSend {
     type Error = MemoryWriteError;
     type Report = ();
