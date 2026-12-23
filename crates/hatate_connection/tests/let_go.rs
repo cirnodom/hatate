@@ -356,3 +356,57 @@ fn a_blocked_read_is_woken_or_let_go_outside_the_connection() {
         assert_eq!(DROPPED.get(), 1, "{then:?}");
     }
 }
+
+/// The waker of a task that panics when it is woken.
+struct PanicsWoken;
+
+impl Wake for PanicsWoken {
+    fn wake(self: Arc<Self>) {
+        std::panic::panic_any("woken");
+    }
+}
+
+/// All that keeps a task that panics when it is dropped.
+struct PanicsDropped;
+
+#[expect(clippy::manual_noop_waker, reason = "dropping it is what matters")]
+impl Wake for PanicsDropped {
+    fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for PanicsDropped {
+    fn drop(&mut self) {
+        std::panic::panic_any("dropped");
+    }
+}
+
+#[test]
+fn a_driver_that_is_dropped_lets_go_of_its_task_although_another_one_panics() {
+    BORROW.set(None);
+    let (peer, layer) = memory_layers();
+    let shared = Rc::new(RefCell::new(Driver::new(layer, Role::Server)));
+    let handle = ConnectionHandle::new(shared.clone());
+    let waiting = Waker::from(Arc::new(PanicsWoken));
+    let mut settings = Box::pin(handle.peer_settings(|_| ()));
+    assert!(
+        settings
+            .as_mut()
+            .poll(&mut Context::from_waker(&waiting))
+            .is_pending()
+    );
+    drop(settings);
+    drop(waiting);
+    drop(handle);
+    let mut driver = Rc::into_inner(shared).unwrap().into_inner();
+    let driving = Waker::from(Arc::new(PanicsDropped));
+    assert!(
+        Pin::new(&mut driver)
+            .poll(&mut Context::from_waker(&driving))
+            .is_pending()
+    );
+    drop(driving);
+    // The layer keeps no waker that would outlive the driver.
+    drop(peer);
+    let panic = catch_unwind(AssertUnwindSafe(|| drop(driver))).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"woken"));
+}

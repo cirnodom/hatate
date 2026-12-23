@@ -326,8 +326,11 @@ impl<T: ConnectionComposition> Unpin for ConnectionDriver<T> {}
 
 impl<T: ConnectionComposition> Drop for ConnectionDriver<T> {
     fn drop(&mut self) {
-        // Woken as `released` is dropped, after the tree.
+        // Woken and dropped as `released` is dropped, after the tree.
         self.released.wakes.wake_all(self.opening.drain(..));
+        if let Some(outer) = self.outer.take() {
+            self.released.wakes.discard(outer);
+        }
     }
 }
 

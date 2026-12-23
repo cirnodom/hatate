@@ -7,6 +7,9 @@
 //! on once nothing is borrowed and what it left is done.
 use core::fmt;
 
+#[cfg(test)]
+mod tests;
+
 /// A panic that was caught. Without the `std` feature there is none. Not
 /// stable.
 #[must_use = "the panic goes on only when it is resumed"]
@@ -74,20 +77,25 @@ impl Steps {
     /// unwinds, the panic that goes on already is the first, and a second one
     /// would abort the process.
     pub fn finish(self) {
-        #[cfg(feature = "std")]
-        if std::thread::panicking() {
-            return;
-        }
-        if let Some(panic) = self.0 {
-            panic.resume();
-        }
+        self.finish_with(Ok(()));
     }
 
     /// As [`finish`](Self::finish), after an operation that gave `output`
-    /// before any step.
-    pub fn finish_with<R>(self, output: Result<R, Panic>) -> R {
+    /// before any step. When the panic of a step goes on, `output` is dropped
+    /// before, as one more step.
+    pub fn finish_with<R>(mut self, output: Result<R, Panic>) -> R {
         let output = output.unwrap_or_else(|panic| panic.resume());
-        self.finish();
-        output
+        #[cfg(feature = "std")]
+        if std::thread::panicking() {
+            return output;
+        }
+        if self.0.is_none() {
+            return output;
+        }
+        self.run(|| drop(output));
+        match self.0 {
+            Some(panic) => panic.resume(),
+            None => unreachable!("no step takes the panic of another"),
+        }
     }
 }
