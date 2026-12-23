@@ -283,6 +283,22 @@ fn the_waker_of_a_payload_read_is_dropped_by_the_end_of_the_next_read() {
 }
 
 #[test]
+fn the_waker_of_a_payload_read_is_dropped_when_the_stream_cuts_the_frame_short() {
+    let (mut case, mut stream, peer) = requesting(&[1, 3, 0, 0, 0xd9, 0, 2]);
+    read_head(&mut case, &mut stream);
+    let frame = complete(
+        &mut case.driver,
+        stream.receive.next_frame::<RequestStreamFrame<_>>(),
+    );
+    let Ok(Some(RequestStreamFrame::Data(Data(mut payload)))) = frame else {
+        panic!("expected DATA");
+    };
+    let more = || peer.send.end();
+    let wakes = over(payload.read_chunk_unpin(MOST), Some(&more));
+    assert_eq!(Arc::strong_count(&wakes), 1);
+}
+
+#[test]
 fn the_waker_of_a_write_that_is_over_is_dropped() {
     for written in WRITES {
         let room = if written == Written::Headers {

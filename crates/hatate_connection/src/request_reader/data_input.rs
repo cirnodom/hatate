@@ -103,6 +103,7 @@ impl<S: SharedConnection> DataInput<'_, S> {
             Poll::Ready(Ok(None)) => {
                 *self.stage = Stage::Failed;
                 self.stream.done_borrowed();
+                self.cancellation.payload_read();
                 self.cancellation
                     .fail_connection(Breach::Truncated.connection_error());
             }
