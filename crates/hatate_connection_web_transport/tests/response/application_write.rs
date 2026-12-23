@@ -6,8 +6,10 @@ use crate::{
     grant,
 };
 use core::{
+    cell::Cell,
     pin::{Pin, pin},
-    task::Poll,
+    sync::atomic::{AtomicUsize, Ordering},
+    task::{Context, Poll, Waker},
 };
 use hatate_connection_web_transport::{
     SessionEnd, SessionEvent, TerminatedSessionError, WriteCapsuleError,
@@ -22,6 +24,7 @@ use nitori_io::{
 };
 use nitori_sync::RefCellSynchronization;
 use sakuya_var_int::VarInt;
+use std::{rc::Rc, sync::Arc, task::Wake};
 
 fn ready() -> Rig {
     let mut rig = Rig::declared();
@@ -427,4 +430,46 @@ fn writing_a_reply_keeps_the_read_error_that_ended_the_session() {
             end: SessionEnd::ReadFailed
         })
     );
+}
+
+#[derive(Default)]
+struct Count(AtomicUsize);
+
+impl Wake for Count {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_driver_that_is_dropped_while_the_writer_is_lent_does_not_wake_its_task() {
+    let rig = ready();
+    let running = rig.session.start::<RefCellSynchronization>().unwrap();
+    rig.window.borrow_mut().remaining = usize::MAX;
+    let mut driver = running.driver;
+    let count = Arc::new(Count::default());
+    let waker = Waker::from(count.clone());
+    let polled = Pin::new(&mut driver).poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
+    let at_drop = Rc::new(Cell::new(None));
+    let mut writer = running.writer;
+    let (seen, woken) = (at_drop.clone(), count.clone());
+    let capsule = Capsule::new(
+        kind(),
+        AfterWrite(move || {
+            drop(driver);
+            seen.set(Some(woken.0.load(Ordering::Relaxed)));
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        poll(pin!(writer.write_capsule(capsule))),
+        Poll::Ready(Err(WriteCapsuleError::Terminated {
+            source: TerminatedSessionError {
+                end: SessionEnd::DriverDropped
+            }
+        }))
+    ));
+    assert_eq!(at_drop.get(), Some(0));
+    assert_eq!(count.0.load(Ordering::Relaxed), 0);
 }
