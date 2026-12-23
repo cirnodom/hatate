@@ -50,7 +50,13 @@ impl Relay {
                 woken: AtomicBool::new(false),
             }),
         };
-        relayed.woken.store(false, Ordering::SeqCst);
+        // The waker of the poll before wakes nobody from now on: this poll
+        // sees what it was for, or leaves its own waker.
+        if let Some(kept) = &kept {
+            kept.polling.store(true, Ordering::SeqCst);
+        }
+        // Reads it too: this poll sees what an earlier wake was for.
+        relayed.woken.swap(false, Ordering::SeqCst);
         relayed.polling.store(true, Ordering::SeqCst);
         let polled = poll(&mut Context::from_waker(&Waker::from(relayed.clone())));
         relayed.polling.store(false, Ordering::SeqCst);

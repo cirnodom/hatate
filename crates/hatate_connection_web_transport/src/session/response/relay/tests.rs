@@ -65,3 +65,20 @@ fn a_task_is_woken_and_dropped_after_the_poll() {
     });
     assert_eq!((WOKEN.get(), DROPPED.get()), (2, 2));
 }
+
+#[test]
+fn a_poll_that_wakes_the_task_of_the_one_before_leaves_it_alone() {
+    let mut relay = Relay::default();
+    let mut layer: Option<Waker> = None;
+    poll(&mut relay, |cx| {
+        layer = Some(cx.waker().clone());
+        Poll::Pending
+    });
+    poll(&mut relay, |cx| {
+        // The layer wakes whom it has, and then keeps the new one.
+        layer.replace(cx.waker().clone()).unwrap().wake();
+        Poll::Pending
+    });
+    layer.unwrap().wake();
+    assert_eq!((WOKEN.get(), DROPPED.get()), (1, 1));
+}
