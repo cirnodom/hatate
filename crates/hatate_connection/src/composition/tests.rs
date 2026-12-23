@@ -1,3 +1,5 @@
+mod held_wakes;
+
 use alloc::vec::Vec;
 use core::{
     pin::Pin,
