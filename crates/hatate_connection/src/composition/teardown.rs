@@ -17,6 +17,7 @@ use crate::{
     protocol::{FindPartKept, PartKeeps, PartListKeeps, TrackRequestStreams},
     quic::QuicLayer,
     state::PeerSummary,
+    unwinding::Steps,
     wakes::Wakes,
 };
 
@@ -47,19 +48,32 @@ pub(super) enum Tree<T: ConnectionComposition> {
 }
 
 /// What an operation leaves for when nothing borrows the connection: dropping
-/// it does that. The parts act on their streams, the layer is closed, the tree
-/// that ended is dropped, and the tasks that wait are woken; each may run code
-/// of the application, whose handles borrow the connection.
+/// it does that. The parts act on the streams they gave up, then the
+/// connection does what it [kept](Kept). When the connection ended, the parts
+/// are in its tree, and act on their streams as the tree is dropped, after the
+/// layer closed: the peer then hears of the close alone. Each may run code of
+/// the application, whose handles borrow the connection, and which may panic:
+/// the others are done all the same.
 pub(crate) struct Released<T: ConnectionComposition> {
-    // Dropped in this order.
-    _parts: PartsLater<T>,
-    _kept: Kept<T>,
+    parts: PartsLater<T>,
+    kept: Kept<T>,
 }
 
-/// What the connection keeps of that until the operation is over. The parts
-/// keep theirs themselves.
+impl<T: ConnectionComposition> Drop for Released<T> {
+    fn drop(&mut self) {
+        let parts = mem::take(&mut self.parts);
+        let kept = self.kept.take();
+        let mut steps = Steps::new();
+        steps.run(|| drop(parts));
+        steps.run(|| drop(kept));
+        steps.finish();
+    }
+}
+
+/// What the connection keeps of that until the operation is over: dropping it
+/// closes the layer, drops the tree that ended, and wakes the tasks that wait,
+/// in this order. The parts keep theirs themselves.
 pub(super) struct Kept<T: ConnectionComposition> {
-    // Dropped in this order.
     layer: Option<Closed<LayerOf<T::Choices>>>,
     tree: Option<Driver<T::Driver>>,
     pub(super) wakes: Wakes,
@@ -77,6 +91,21 @@ struct Closed<Y: QuicLayer> {
 impl<Y: QuicLayer> Drop for Closed<Y> {
     fn drop(&mut self) {
         self.layer.close(self.code);
+    }
+}
+
+impl<T: ConnectionComposition> Drop for Kept<T> {
+    fn drop(&mut self) {
+        let mut steps = Steps::new();
+        if let Some(layer) = self.layer.take() {
+            steps.run(|| drop(layer));
+        }
+        if let Some(tree) = self.tree.take() {
+            steps.run(|| drop(tree));
+        }
+        let wakes = mem::take(&mut self.wakes);
+        steps.run(|| drop(wakes));
+        steps.finish();
     }
 }
 
@@ -282,8 +311,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             <T::Protocol as TrackRequestStreams<T>>::collect_later(self, &mut parts);
         }
         Released {
-            _parts: parts,
-            _kept: self.over(),
+            parts,
+            kept: self.over(),
         }
     }
 
@@ -304,8 +333,8 @@ impl<T: ConnectionComposition> ConnectionDriver<T> {
             return self.leave();
         }
         Released {
-            _parts: Default::default(),
-            _kept: self.over(),
+            parts: Default::default(),
+            kept: self.over(),
         }
     }
 

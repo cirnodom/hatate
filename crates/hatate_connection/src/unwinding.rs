@@ -48,3 +48,46 @@ pub fn catch<R>(op: impl FnOnce() -> R) -> Result<R, Panic> {
     #[cfg(not(feature = "std"))]
     Ok(op())
 }
+
+/// Things to do that may each run code of the application, which may panic.
+/// The others are done all the same, and the first panic goes on after the
+/// last of them. Without the `std` feature a panic unwinds through this, and
+/// ends it. Not stable.
+#[derive(Debug, Default)]
+#[must_use = "the first panic goes on when this finishes"]
+pub struct Steps(Option<Panic>);
+
+impl Steps {
+    /// None is done yet.
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Does `step`.
+    pub fn run(&mut self, step: impl FnOnce()) {
+        if let Err(panic) = catch(step) {
+            self.0.get_or_insert(panic);
+        }
+    }
+
+    /// Lets the first panic go on. In a destructor that runs while the thread
+    /// unwinds, the panic that goes on already is the first, and a second one
+    /// would abort the process.
+    pub fn finish(self) {
+        #[cfg(feature = "std")]
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(panic) = self.0 {
+            panic.resume();
+        }
+    }
+
+    /// As [`finish`](Self::finish), after an operation that gave `output`
+    /// before any step.
+    pub fn finish_with<R>(self, output: Result<R, Panic>) -> R {
+        let output = output.unwrap_or_else(|panic| panic.resume());
+        self.finish();
+        output
+    }
+}

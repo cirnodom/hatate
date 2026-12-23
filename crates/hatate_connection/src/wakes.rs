@@ -6,6 +6,11 @@ use core::{
     task::Waker,
 };
 
+use crate::unwinding::Steps;
+
+#[cfg(test)]
+mod tests;
+
 /// The wakers that one component of a connection is done with: of tasks to
 /// wake, and of tasks that wait no more.
 ///
@@ -15,7 +20,8 @@ use core::{
 /// and the operation that borrowed the connection takes them, and wakes and
 /// drops them after it gave the borrow back.
 ///
-/// What is left here when it is dropped is woken then. One that belongs to no
+/// What is left here when it is dropped is woken then, each task also when
+/// another one panics. One that belongs to no
 /// connection ([`Default`]) wakes and drops at once. Not stable.
 #[derive(Debug, Default)]
 pub struct Wakes {
@@ -153,8 +159,13 @@ impl Wakes {
 
 impl Drop for Wakes {
     fn drop(&mut self) {
+        let mut steps = Steps::new();
         for waker in self.woken.drain(..) {
-            waker.wake();
+            steps.run(|| waker.wake());
         }
+        for waker in self.dropped.drain(..) {
+            steps.run(|| drop(waker));
+        }
+        steps.finish();
     }
 }

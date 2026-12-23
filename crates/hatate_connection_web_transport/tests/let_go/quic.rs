@@ -331,42 +331,58 @@ fn the_end_of_a_session_resets_the_streams_that_no_task_waits_on() {
 
 /// Panics the first time it is woken.
 #[derive(Default)]
-struct Panics(AtomicBool);
+pub(super) struct Panicking(AtomicBool);
 
-impl Wake for Panics {
+impl Wake for Panicking {
     fn wake(self: Arc<Self>) {
         assert!(self.0.swap(true, Ordering::Relaxed), "the task panics");
     }
 }
 
 #[test]
-fn a_task_that_panics_leaves_no_other_stream_of_the_session_open() {
-    let pair = EstablishedPair::new();
-    let streams = pair.client_session.share();
-    pair.client.layer.limit_next_write(3);
-    let open = || {
-        let Poll::Ready(Ok(stream)) = poll(pin!(streams.open_unidirectional())) else {
-            panic!("the peer allows the stream");
-        };
-        stream
-    };
-    let (mut first, second) = (open(), open());
-    let peer = || pair.server.layer.accept_unidirectional().unwrap();
-    let (first_peer, second_peer) = (peer(), peer());
-    let waker = Waker::from(Arc::new(Panics::default()));
-    {
-        let mut write = pin!(Pin::new(&mut first).write_all(b"data".as_slice(), ()));
-        let cx = &mut Context::from_waker(&waker);
-        assert!(write.as_mut().poll(cx).is_pending());
+fn tasks_that_panic_leave_no_stream_of_the_session_open_and_no_task_waiting() {
+    for panicking in [1, 2] {
+        let pair = EstablishedPair::new();
+        let streams = pair.client_session.share();
+        let mut opened = [(); 2].map(|()| {
+            pair.client.layer.limit_next_write(3);
+            let Poll::Ready(Ok(stream)) = poll(pin!(streams.open_unidirectional())) else {
+                panic!("the peer allows the stream");
+            };
+            (stream, pair.server.layer.accept_unidirectional().unwrap())
+        });
+        let panics = || Waker::from(Arc::new(Panicking::default()));
+        for (stream, _) in &mut opened[..panicking] {
+            let mut write = pin!(Pin::new(stream).write_all(b"data".as_slice(), ()));
+            let waker = panics();
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        // The connection wakes these, after the streams ended.
+        let mut accepting = [(); 3].map(|()| Box::pin(streams.accept_unidirectional()));
+        let [first, second, last] = &mut accepting;
+        for accept in [first, second] {
+            let waker = panics();
+            let cx = &mut Context::from_waker(&waker);
+            assert!(accept.as_mut().poll(cx).is_pending());
+        }
+        BORROW.set(None);
+        wait(0, last.as_mut());
+        reset();
+        let mut session = pin!(pair.client_session);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED)
+        }));
+        assert!(ended.is_err(), "the panic goes on to the caller");
+        for (_, peer) in &opened {
+            assert_eq!(peer.reset_code(), Some(WT_SESSION_GONE), "{panicking}");
+        }
+        assert_eq!(WOKEN.get(), [1, 0, 0], "{panicking}");
     }
-    let mut session = pin!(pair.client_session);
-    let ended = catch_unwind(AssertUnwindSafe(|| {
-        session.as_mut().abort(ErrorCode::H3_REQUEST_CANCELLED)
-    }));
-    assert!(ended.is_err(), "the panic goes on to the caller");
-    assert_eq!(first_peer.reset_code(), Some(WT_SESSION_GONE));
-    assert_eq!(second_peer.reset_code(), Some(WT_SESSION_GONE));
-    drop(second);
 }
 
 #[test]

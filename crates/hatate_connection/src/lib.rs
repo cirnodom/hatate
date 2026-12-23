@@ -360,7 +360,7 @@ pub mod driver_declarations {
             Connection, ConnectionStart, PeerStart, PeerUnidirectional, RequestStart,
             RequestStream, WakePriority,
         },
-        unwinding::{Panic, catch},
+        unwinding::{Panic, Steps, catch},
         wakes::Wakes,
     };
 

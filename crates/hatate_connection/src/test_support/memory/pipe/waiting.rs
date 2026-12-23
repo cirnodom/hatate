@@ -5,6 +5,8 @@ use core::{
     task::{Context, Waker},
 };
 
+use super::super::locked::wake_each;
+
 /// The copies of an end that wait, each with the task that polled it last.
 pub(super) type Waiting = Vec<(u64, Waker)>;
 
@@ -16,9 +18,7 @@ pub(super) fn register(waiting: &mut Waiting, copy: &Copied, cx: &Context<'_>) {
 }
 
 pub(super) fn wake_all(waiting: Waiting) {
-    for (_, waker) in waiting {
-        waker.wake();
-    }
+    wake_each(waiting.into_iter().map(|(_, waker)| waker));
 }
 
 /// One copy of an end. The copies of the same end share `owners`; the peer

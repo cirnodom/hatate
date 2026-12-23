@@ -27,6 +27,7 @@ use super::{
     common::{
         self, End, Request, Wt, capsule, complete, connect, default_pair, poll, response, settle,
     },
+    quic::Panicking,
     reset, wait,
 };
 
@@ -148,9 +149,17 @@ struct RawCase {
 
 impl RawCase {
     fn new() -> Self {
+        Self::with_limit(None)
+    }
+
+    /// The peer can write `limit` bytes on the CONNECT stream.
+    fn with_limit(limit: Option<usize>) -> Self {
         let (client, server) = default_pair();
         let ends = [&client, &server];
         settle(&client, &server);
+        if let Some(limit) = limit {
+            client.layer.limit_next_write(limit);
+        }
         let mut request = complete(&ends, client.handle.open_request()).unwrap();
         complete(&ends, request.send.write_headers(connect("/session"))).unwrap();
         let handle = ConnectionHandle::new(Connection(server.shared.clone()));
@@ -301,6 +310,42 @@ fn a_wait_for_an_event_lets_go_of_its_waker_outside_the_state_of_the_session() {
     assert_eq!(DROPPED.get(), 1);
     drop(reading);
     assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 2));
+}
+
+#[test]
+fn tasks_that_panic_leave_no_direction_of_the_connect_stream_open_and_no_task_waiting() {
+    let RawCase {
+        client,
+        server,
+        request,
+        session,
+    } = RawCase::with_limit(Some(200));
+    let ends = [&client, &server];
+    let (mut send, mut receive) = (request.send, request.receive);
+    let head = complete(&ends, receive.next_frame::<RequestStreamFrame<_>>());
+    assert!(matches!(head, Ok(Some(RequestStreamFrame::Headers(_)))));
+    // Two tasks of the peer wait on the stream in the layer, which wakes them
+    // from the calls that end its two directions.
+    let panics = || Waker::from(Arc::new(Panicking::default()));
+    let mut writing = Box::pin(async { while send.write_data(*b"more").await.is_ok() {} });
+    let waker = panics();
+    let cx = &mut Context::from_waker(&waker);
+    assert!(writing.as_mut().poll(cx).is_pending());
+    let mut reading = Box::pin(receive.next_frame::<RequestStreamFrame<_>>());
+    let waker = panics();
+    let cx = &mut Context::from_waker(&waker);
+    assert!(reading.as_mut().poll(cx).is_pending());
+    BORROW.set(None);
+    let mut accepting = pin!(session.session.accept_unidirectional());
+    wait(ACCEPTING, accepting.as_mut());
+    reset();
+    let ended = catch_unwind(AssertUnwindSafe(|| drop(session.driver)));
+    assert!(ended.is_err(), "the panic goes on to the caller");
+    assert_eq!(WOKEN.get()[ACCEPTING], 1);
+    let read = complete(&ends, reading);
+    assert!(read.is_err(), "the session reset its side");
+    // Until the peer hears that it is to stop.
+    complete(&ends, writing);
 }
 
 #[test]

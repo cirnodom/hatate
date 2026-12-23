@@ -7,6 +7,17 @@ use core::{
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::unwinding::Steps;
+
+/// Wakes each of `wakers`, also when the task of another one panics.
+pub(super) fn wake_each(wakers: impl IntoIterator<Item = Waker>) {
+    let mut steps = Steps::new();
+    for waker in wakers {
+        steps.run(|| waker.wake());
+    }
+    steps.finish();
+}
+
 /// State behind a lock, with the tasks to wake once it is let go.
 pub(super) trait Locked {
     fn woken(&mut self) -> &mut Vec<Waker>;
@@ -35,8 +46,6 @@ impl<T: Locked> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         let woken = core::mem::take(self.woken());
         self.0 = None;
-        for waker in woken {
-            waker.wake();
-        }
+        wake_each(woken);
     }
 }

@@ -11,7 +11,7 @@ use core::{
 };
 use hatate_connection::{
     ConnectionHandle, DataFrames, ReadRequestStreamError, RequestStreamReader, RequestStreamRole,
-    driver_declarations::{HeldWakes, Wakes, catch},
+    driver_declarations::{HeldWakes, Steps, Wakes, catch},
     quic::StreamId,
 };
 use hatate_connection_datagram::{DatagramSender, DeferredDatagrams};
@@ -321,7 +321,8 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
     }
 }
 
-/// What an operation leaves to do when nothing borrows the session.
+/// What an operation leaves to do when nothing borrows the session, in this
+/// order.
 struct Later<'a, S: WebTransportConnection + 'static, R: RequestStreamRole> {
     /// The ends of the CONNECT stream, to stop, finish or reset.
     connect: GivenUpConnect<S, R>,
@@ -351,12 +352,18 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
             // once the tree is gone.
             later.wakes.wake_all(tree.take_outer());
         }
-        let connect = later.connect;
-        let ended = catch(|| drop(connect));
-        drop((later.held, later.tree, later.wakes));
-        let output = output.unwrap_or_else(|panic| panic.resume());
-        ended.unwrap_or_else(|panic| panic.resume());
-        output
+        let Later {
+            connect,
+            held,
+            tree,
+            wakes,
+        } = later;
+        let mut steps = Steps::new();
+        steps.run(|| drop(connect));
+        steps.run(|| drop(held));
+        steps.run(|| drop(tree));
+        steps.run(|| drop(wakes));
+        steps.finish_with(output)
     }
 
     /// As [`with`](Self::with), for an operation that uses the connection,

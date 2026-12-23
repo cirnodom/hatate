@@ -19,8 +19,12 @@ use core::{
 use nitori_sync::SharedState;
 
 use crate::{
-    ConnectionComposition, ConnectionDriver, ConnectionHandle, composition::Released,
-    config::ConnectionChoices, error::ConnectionEnd, unwinding::catch, wakes::Wakes,
+    ConnectionComposition, ConnectionDriver, ConnectionHandle,
+    composition::Released,
+    config::ConnectionChoices,
+    error::ConnectionEnd,
+    unwinding::{Steps, catch},
+    wakes::Wakes,
 };
 
 /// A [`ConnectionDriver`] in a [`SharedState`] wrapper that is cloned for
@@ -157,8 +161,9 @@ fn operate_through<B: Borrow, R>(
         };
         output
     });
-    drop(released);
-    output.unwrap_or_else(|panic| panic.resume())
+    let mut steps = Steps::new();
+    steps.run(|| drop(released));
+    steps.finish_with(output)
 }
 
 /// Keeps the wakers that operations on a connection are done with, and what

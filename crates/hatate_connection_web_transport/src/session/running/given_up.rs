@@ -1,6 +1,8 @@
 //! The ends of the CONNECT stream that a session is done with, for when nothing
 //! borrows its state.
-use hatate_connection::{RequestStreamReader, RequestStreamRole, RequestStreamWriter};
+use hatate_connection::{
+    RequestStreamReader, RequestStreamRole, RequestStreamWriter, driver_declarations::Steps,
+};
 use hatate_wire::error_code::ErrorCode;
 
 use super::{BodyReader, Work};
@@ -18,9 +20,18 @@ pub(in super::super) enum WriterEnd {
 /// use the session. Each ends by itself: such a task may panic, and the other
 /// direction ends all the same.
 pub(super) struct GivenUpConnect<S: WebTransportConnection, R: RequestStreamRole> {
-    // Dropped in this order.
     reader: Option<StoppedReader<S, R>>,
     writer: Option<EndedWriter<S, R>>,
+}
+
+impl<S: WebTransportConnection, R: RequestStreamRole> Drop for GivenUpConnect<S, R> {
+    fn drop(&mut self) {
+        let (reader, writer) = (self.reader.take(), self.writer.take());
+        let mut steps = Steps::new();
+        steps.run(|| drop(reader));
+        steps.run(|| drop(writer));
+        steps.finish();
+    }
 }
 
 /// Stops the peer when it is dropped.

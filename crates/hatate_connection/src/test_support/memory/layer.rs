@@ -14,7 +14,7 @@ use hatate_wire::error_code::ErrorCode;
 use sakuya_var_int::VarInt;
 
 use super::{
-    locked::{Locked, lock},
+    locked::{Locked, lock, wake_each},
     pipe::{MemoryReceiveStream, MemorySendStream, Pipe, SharedPipe},
 };
 use crate::quic::{
@@ -131,9 +131,7 @@ pub type MemoryBidirectionalStream = BidirectionalStream<MemoryReceiveStream, Me
 
 /// Wakes every waker of the list, and empties it.
 fn wake(wakers: &mut Vec<Waker>) {
-    for waker in wakers.drain(..) {
-        waker.wake();
-    }
+    wake_each(wakers.drain(..));
 }
 
 struct CreditWaiter {

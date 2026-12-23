@@ -2,7 +2,10 @@
 //! connection.
 use alloc::vec::Vec;
 
-use hatate_connection::quic::{AbortReading, ResetStreamAt, SharedRead, SharedWrite, WtLayer};
+use hatate_connection::{
+    driver_declarations::Steps,
+    quic::{AbortReading, ResetStreamAt, SharedRead, SharedWrite, WtLayer},
+};
 use hatate_wire::error_code::ErrorCode;
 use hatate_wire_web_transport::WT_SESSION_GONE;
 use sakuya_var_int::VarInt;
@@ -36,6 +39,18 @@ impl<Y: WtLayer<R>, R> Default for GivenUp<Y, R> {
     }
 }
 
+/// Each by itself: a task that one wakes may panic, and the others end all the
+/// same.
+impl<Y: WtLayer<R>, R> Drop for GivenUp<Y, R> {
+    fn drop(&mut self) {
+        let mut steps = Steps::new();
+        for stream in self.0.drain(..) {
+            steps.run(|| drop(stream));
+        }
+        steps.finish();
+    }
+}
+
 impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
     fn read(&mut self, end: SharedRead<Y, R>) {
         self.0.push(Stream::Read(end));
@@ -51,8 +66,6 @@ impl<Y: WtLayer<R>, R> GivenUp<Y, R> {
     }
 }
 
-/// Each by itself: a task that one wakes may panic, and the others end all the
-/// same.
 impl<Y: WtLayer<R>, R> Drop for Stream<Y, R> {
     fn drop(&mut self) {
         match self {
