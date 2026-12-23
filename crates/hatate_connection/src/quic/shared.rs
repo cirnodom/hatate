@@ -101,6 +101,9 @@ pub trait Committed: SendStream {
     /// Why the sending direction could not reach an acknowledged end.
     type Error: core::error::Error + 'static;
     /// Poll for acknowledgement of FIN or a reliable reset.
+    ///
+    /// It can be called before the direction is ended. It is pending then, and
+    /// the end that comes later wakes the task once it is acknowledged.
     fn poll_committed(
         &mut self,
         cx: &mut core::task::Context<'_>,
