@@ -428,6 +428,7 @@ impl<S: WebTransportConnection, R: RequestStreamRole> Work<S, R> {
             };
             match result {
                 Poll::Pending => {
+                    self.waits.replaced_in_layer();
                     if matches!(self.life, Life::PeerClose) {
                         self.writer.finish_later();
                     }

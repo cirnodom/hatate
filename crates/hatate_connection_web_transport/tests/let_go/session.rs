@@ -16,7 +16,9 @@ use hatate_connection::{
     test_support::MemoryLayer,
 };
 use hatate_connection_extended_connect::RequestStreamFrame;
-use hatate_connection_web_transport::{RunningSession, Session, SessionEnd, SessionEvent};
+use hatate_connection_web_transport::{
+    FinishCapsule as _, RunningSession, Session, SessionEnd, SessionEvent,
+};
 use hatate_wire::error_code::ErrorCode;
 use nitori_call::DirectAccess;
 use nitori_io::ReadChunkHostExt as _;
@@ -278,6 +280,43 @@ fn a_capsule_that_is_dropped_does_not_wake_its_task() {
     );
     drop(value);
     assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 1));
+}
+
+#[test]
+fn a_read_that_is_given_up_lets_go_of_its_waker_outside_the_state_of_the_session() {
+    let RawCase {
+        client,
+        server,
+        mut request,
+        mut session,
+    } = RawCase::with_limit(Some(200));
+    let ends = [&client, &server];
+    // The value ends in the middle of a DATA frame, whose rest the reader of
+    // the value waits for in the layer.
+    let wire = capsule(5, &[7; 300]);
+    let mut writing = pin!(request.send.write_data(DirectAccess(wire.as_slice())));
+    assert!(poll(writing.as_mut()).is_pending());
+    assert!(poll(pin!(&mut session.driver)).is_pending());
+    let Poll::Ready(Ok(SessionEvent::UninterpretedCapsuleReceived(mut value))) =
+        poll(pin!(session.reader.next_event()))
+    else {
+        panic!("the capsule arrived");
+    };
+    complete(&ends, value.payload.read_chunk_unpin(NonZeroUsize::MAX)).unwrap();
+    BORROW.set(Some(Rc::new(|| {
+        assert!(!BORROWED.get(), "the state of the session is borrowed");
+    })));
+    reset();
+    for _ in 0..2 {
+        wait(
+            READING,
+            pin!(value.payload.read_chunk_unpin(NonZeroUsize::MIN)),
+        );
+    }
+    value.finish();
+    assert_eq!(DROPPED.get(), 1, "the layer still has the second");
+    assert!(poll(pin!(&mut session.driver)).is_pending());
+    assert_eq!((WOKEN.get(), DROPPED.get()), ([0; 3], 2));
 }
 
 #[test]

@@ -20,6 +20,11 @@ pub(in super::super) enum Task {
 /// gone after a panic.
 pub(in super::super) struct Waits {
     tasks: [Option<Waker>; 4],
+    /// The waker that a read of the application left in the QUIC layer, also
+    /// when the application gave up the read. The layer drops it when the
+    /// driver waits there next, which is while the session is borrowed: this
+    /// one is not the last then.
+    in_layer: Option<Waker>,
     wakes: Wakes,
 }
 
@@ -27,6 +32,7 @@ impl Waits {
     pub(super) fn new() -> Self {
         Self {
             tasks: [const { None }; 4],
+            in_layer: None,
             wakes: Wakes::of_connection(),
         }
     }
@@ -58,10 +64,26 @@ impl Waits {
             self.wakes.discard(waker);
         }
     }
+
+    /// A read of the application waits in the QUIC layer with `waker`.
+    pub(in super::super) fn left_in_layer(&mut self, waker: &Waker) {
+        match &mut self.in_layer {
+            Some(kept) => self.wakes.replace(kept, waker),
+            none => *none = Some(waker.clone()),
+        }
+    }
+
+    /// The driver waits in the QUIC layer, which has its waker instead.
+    pub(in super::super) fn replaced_in_layer(&mut self) {
+        if let Some(waker) = self.in_layer.take() {
+            self.wakes.discard(waker);
+        }
+    }
 }
 
 impl Drop for Waits {
     fn drop(&mut self) {
+        self.replaced_in_layer();
         self.wakes
             .wake_all(self.tasks.iter_mut().filter_map(Option::take));
     }

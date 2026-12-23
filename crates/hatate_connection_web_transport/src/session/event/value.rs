@@ -193,7 +193,10 @@ impl<S: WebTransportConnection + 'static, R: RequestStreamRole, Y: Synchronizati
                 return Some(out.end());
             }
             match &result {
-                Poll::Pending => work.waits.wait(Task::Reading, cx.waker()),
+                Poll::Pending => {
+                    work.waits.wait(Task::Reading, cx.waker());
+                    work.waits.left_in_layer(cx.waker());
+                }
                 Poll::Ready(Err(_)) if matches!(work.life, Life::Live) => {
                     work.interrupt(Outcome::End(SessionEnd::ReadFailed), WT_SESSION_GONE);
                 }
